@@ -354,6 +354,7 @@ export const openActOnAcceptedEnabled=(env=process.env)=>/^(1|true|on)$/i.test(S
  * `settle()` waits for FINALIZED on every noted stage (through `finalize`, which throws
  * when one did not finalize as accepted) and ends early returns for the rest of the pass.
  * It resolves true when it had something to finalize, and the caller reads the record again.
+ * When it throws, nothing is pending any more: the pass has failed and reads finalized state.
  */
 export function openAcceptedStages({enabled=false,finalize}){
  const open=new Map();
@@ -365,11 +366,33 @@ export function openAcceptedStages({enabled=false,finalize}){
   async settle(){
    active=false;
    if(!open.size)return false;
-   for(const [stage,call] of [...open]){await finalize(stage,call);open.delete(stage);}
+   // Taken out first: a stage that fails to finalize is not waited for a second time in this pass.
+   const stages=[...open];
+   open.clear();
+   for(const [stage,call] of stages)await finalize(stage,call);
    return true;
   },
   abandon(){active=false;open.clear();},
  };
+}
+
+/**
+ * A report whose record was read from accepted state (`recordAcceptedOnly`), at the end
+ * of a failed pass. With a finalized registration the record is read again from finalized
+ * state ('confirmed'). With a registration that finalized as failed the record is dropped
+ * ('dropped'): it described a state that no longer exists, and without it the failure is
+ * the registration rejection it would be with the switch off. Otherwise the registration
+ * is still not final and the marked record stays for the next pass ('pending').
+ */
+export async function settleOpenAcceptedRecord({report,readFinal,save}){
+ if(report.recordAcceptedOnly!==true)return null;
+ const register=report.transactions?.register;
+ if(register?.receipt!=null){await readFinal();return 'confirmed';}
+ if(register?.failedReceipt==null)return 'pending';
+ delete report.record;delete report.recordAcceptedOnly;
+ report.status='registration-pending';
+ await save();
+ return 'dropped';
 }
 
 /**
@@ -415,12 +438,14 @@ export async function runOpenV6Decision({id,report,claim,native,tx,recordState,w
  deferWindow=false,now=Date.now,beforeAdjudicate,settle}){
  const witness=report.evidenceJSON;
  let record=await recordState();
+ // `settle` is set when this pass may hold results that Studio has ACCEPTED and not yet
+ // FINALIZED. Such a pass may send the first review of a freshly registered claim and end
+ // at the open window, nothing else: before any other step (a later round's
+ // begin_adjudication included) every such result is finalized and the record is read
+ // again from finalized state. settle() resolves true when it had something to finalize.
+ if(settle&&!(record.status==='submitted'&&Number(record.round)===0&&witness!==undefined)&&await settle())record=await recordState();
  if(beforeAdjudicate&&['submitted','challenged'].includes(record.status))await beforeAdjudicate(record);
  if(await adjudicateOpenRecord({id,record,tx,witness}))record=await recordState();
- // `settle` is set when this pass may hold results that Studio has ACCEPTED and not yet
- // FINALIZED. Such a pass may send the review and end at the open window, nothing else:
- // before any other step every such result is finalized and the record is read again
- // from finalized state. settle() resolves true when it had something to finalize.
  if(settle&&record.status!=='provisional'&&await settle())record=await recordState();
  if(record.status==='provisional'){
   await tx(`adjudicate-r${record.round}`,'adjudicate',[id,Number(record.round),witness],true);
@@ -1096,7 +1121,7 @@ async function main(){
  }
  const walletSubmitted=await prepareWalletWork({intake:options.intake||walletIntake(problem,reader),candidate,report,requestedRetry,
   newReport:!savedReport,save,verifyLedger:()=>requireOpenNative(problem,reader)});
- async function tx(stage,client,method,args,recoverOnly=false){
+ async function tx(stage,client,method,args,recoverOnly=false,{final=false}={}){
   async function publishReview(){
    const hash=report.transactions[stage]?.hash;
    if(method!=='adjudicate'||!hash||report.reviewLinkHash===hash)return;
@@ -1121,8 +1146,9 @@ async function main(){
   }
   const transact=method==='adjudicate'?journaledReview:journaledTransaction;
   const saved=report.transactions[stage];
-  const timing={},startedAt=Date.now(),known=Boolean(saved?.receipt||saved?.acceptedAt);
-  const early=accepted.early(method);
+  const timing={},startedAt=Date.now();
+  // `final` calls decide a release or a recovery: they never return at ACCEPTED.
+  const early=!final&&accepted.early(method);
   try{
    const result=await transact({
     client,address:d.contract,sender:client===verifier?d.verifier:d.executor,method,args,
@@ -1133,7 +1159,9 @@ async function main(){
    if(early)accepted.note(stage,{client,method,args},result);
    return result.hash;
   }finally{
-   // A stage that already held its receipt is only re-verified; keep its first timing.
+   // A stage that already held its receipt, or the same accepted transaction, is only
+   // re-verified: keep its first timing. A retry that replaced the transaction is timed afresh.
+   const known=Boolean(saved?.receipt)||(Boolean(saved?.acceptedAt)&&report.transactions[stage]?.hash===saved.hash);
    if(!known)recordStageTiming(report,stage,timing,startedAt);
   }
  }
@@ -1150,7 +1178,7 @@ async function main(){
  const accepted=openAcceptedStages({
   enabled:pipeline&&typeof nativeAccepted==='function'&&(options.actOnAccepted??openActOnAcceptedEnabled(env))===true&&
    !requestedRetry&&!candidate.recoveryOnly,
-  finalize:(stage,call)=>tx(stage,call.client,call.method,call.args,true)});
+  finalize:(stage,call)=>tx(stage,call.client,call.method,call.args,true,{final:true})});
  // Log which accepted claims the jury could not see, so the exposure can be audited.
  const noteInFlightAtAdjudication=record=>noteOpenInFlightAtAdjudication({report,record,deployment:d,id,retry:requestedRetry,
   readIndex:async()=>(await getFile('index.json'))?.data});
@@ -1162,21 +1190,26 @@ async function main(){
  let evidenceValidated=false,finalizedCheck;
  const completeContribution=(deferredImpact=false)=>completeOpenContribution({report,claim,native,save,github,problem,deferredImpact,readEvidence:async file=>(await getFile(file))?.data});
  async function recordState({settledImpact}={}){
-  const record=requireOpenRecord(await (accepted.pending()?nativeAccepted:native)('get',[id]),report.evidenceJSON,{settledImpact,protocolVersion:d.protocolVersion});
+  const acceptedOnly=accepted.pending();
+  const record=requireOpenRecord(await (acceptedOnly?nativeAccepted:native)('get',[id]),report.evidenceJSON,{settledImpact,protocolVersion:d.protocolVersion});
   report.record=record;
   report.status=record.status;
+  // The saved record and status come from accepted state until a later read of finalized state.
+  if(acceptedOnly)report.recordAcceptedOnly=true;else delete report.recordAcceptedOnly;
   if(settledImpact)report.impact=settledImpact;
   await save();
   return record;
  }
  async function confirmRecoveredRegistration(){
-  try{return await tx('register',verifier,'register',[report.evidenceJSON],true);}
+  try{return await tx('register',verifier,'register',[report.evidenceJSON],true,{final:true});}
   catch(error){
    if(error?.code==='RECOVERY_STAGE_MISSING'&&!Object.hasOwn(report.transactions,'register'))return null;
    throw error;
   }
  }
  async function expireIfStale(current){
+  // A release is decided on finalized state only.
+  if(accepted.pending())await accepted.settle();
   // A saved release that Studio never executed is set aside first, so the PR is checked again.
   await retireUnexecutedRelease({report,save,
    transactionStatus:async hash=>studioTransactionStatus(await retry(()=>executor.getTransaction({hash}))),
@@ -1343,20 +1376,31 @@ async function main(){
  }
  try{await processPrimary();}
  catch(error){
-  let failure=safeError(error);
+  let failure=safeError(error),cause=error;
   // Recovery below reads the record and may release the claim: finalized state only.
   if(accepted.pending()){
    try{await accepted.settle();}
-   catch(settleError){failure+='\nAccepted transaction did not finalize as accepted: '+safeError(settleError);}
-   finally{accepted.abandon();}
+   catch(settleError){
+    failure+='\nAccepted transaction did not finalize as accepted: '+safeError(settleError);
+    // A registration that failed after all decides the outcome, whatever failed first.
+    if(settleError instanceof FinalizedExecutionError&&settleError.stage==='register')cause=settleError;
+   }
   }
-  if(!candidate.recoveryOnly&&evidenceValidated&&report.record&&['submitted','provisional','challenged','approved'].includes(report.record.status)){
+  accepted.abandon();
+  // The saved record may come from accepted state. Confirm it from finalized state, or
+  // drop it when the registration finalized as failed (a successful appeal executes an
+  // accepted transaction again), so the report says what it would say with the switch off.
+  if(await settleOpenAcceptedRecord({report,readFinal:recordState,save}).catch(readError=>{
+   failure+='\nFinalized record: '+safeError(readError);return 'unread';
+  })==='dropped')console.warn('Registration did not finalize as accepted; the accepted record was dropped.');
+  if(!candidate.recoveryOnly&&evidenceValidated&&report.recordAcceptedOnly!==true&&report.record&&
+     ['submitted','provisional','challenged','approved'].includes(report.record.status)){
    try{await expireIfStale(await github.pr(claim.pr));}
    catch(recovery){failure+='\nStale-claim recovery: '+safeError(recovery);}
   }
   // Retry publishing the known outcome without recomputing the submitted proof.
-  await recordOpenFailure({report,error,failure,save:()=>recoverResearchOperation(save),check,finalizedCheck,releaseOnly:candidate.recoveryOnly===true});
-  if(temporaryResearchFailure(error))throw error;
+  await recordOpenFailure({report,error:cause,failure,save:()=>recoverResearchOperation(save),check,finalizedCheck,releaseOnly:candidate.recoveryOnly===true});
+  if(temporaryResearchFailure(cause))throw cause;
   throw Error(failure);
  }
  // Settle other merged contributions whose impact window already elapsed.

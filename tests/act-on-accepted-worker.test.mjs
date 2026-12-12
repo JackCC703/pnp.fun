@@ -1,0 +1,407 @@
+// The whole worker (executeOpenClaim) on a ResearchV6 track with the pipeline on, acting on
+// Studio's ACCEPTED status for register and the first review. A scripted Studio moves each
+// transaction PENDING -> ACCEPTED -> FINALIZED under the test's control; `native` answers from
+// finalized state only and `nativeAccepted` from accepted state. Every Studio read and write
+// is logged in order in `state.events`.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {execFileSync} from 'node:child_process';
+import {privateKeyToAccount} from 'viem/accounts';
+import {abi} from 'genlayer-js';
+import {canonical,digest,message} from '../src/security.mjs';
+import {sha256,openNativeConfiguration} from '../src/open-research.mjs';
+import {readOpenClaimComment} from '../github/open-select.mjs';
+import {adaptivePollDelay,FINALIZED_POLL_BUDGET_MS} from '../github/runtime.mjs';
+import {executeOpenClaim,openEvidenceJSON,V6_HEADER_FIELDS} from '../github/open-worker.mjs';
+
+const commit=x=>x.repeat(40);
+const hash=x=>x.repeat(64);
+const address=x=>'0x'+commit(x);
+const json=value=>JSON.stringify(value,null,2)+'\n';
+const contributor=privateKeyToAccount('0x'+'29'.repeat(32));
+const verifier=privateKeyToAccount('0x'+'36'.repeat(32));
+const AUTHOR=17,COMMENT=81,PR=8,CREATED='2025-11-23T00:00:00Z';
+const ACCOUNT_CREATED=Date.parse(CREATED)/1000-30*86400;
+const attestationDomain='Open Mathematics open research attestation v5\n';
+const formalBundle=()=>({version:1,definitions:[],statement:'∀ n : Nat, n = n',proof:'by\n  intro n\n  rfl',dependencies:[]});
+
+// The signed claim and verifier attestation of a formal fixture (as in open-worker.test.mjs).
+async function fixture(){
+ const policy={version:5,problem:'p-vs-np',repository:'Owner/problem',branch:'research',
+  objective:'Explore useful work on either side of the P versus NP research problem.',
+  toolchain:'lean4:4.19.0',allowed_axioms:['propext','Quot.sound'],admission:'open',
+  notes:'Research notes are reviewed arguments and have no kernel proof status.'};
+ const policyHash=digest(json(policy));
+ const deployment={protocolVersion:5,problem:policy.problem,repository:policy.repository,branch:policy.branch,chainId:61999,
+  contract:address('9'),origin:'https://example.test',verifier:verifier.address,executor:address('2'),
+  windowSeconds:300,minimumGitHubAccountAgeDays:30,legacyLedgers:[],policyHash};
+ const problem={policy,policyHash,deployment,descriptor:{id:policy.problem,repository:policy.repository,branch:'research',configBranch:'main',protocol:{commit:commit('1')}}};
+ const artifactPath='research/artifacts/fixture.json';
+ const submission={schema_version:3,problem:policy.problem,kind:'lemma',title:'Controlled mathematical fixture',
+  claim:'Test the exact formal or documentary handling of a result about natural numbers.',
+  novelty:'The new fixture tests open admission and introduces no claim of mathematical discovery.',
+  prior_art:[],research_direction:'Reusable bounded proof components',
+  provenance:{mode:'extension',sources:[],discovery_basis:'A familiar mathematical example, with no priority claim or fresh discovery.'},
+  evidence:{kind:'formal',artifact_path:artifactPath,reproduce:'Run the matching verifier in the pinned environment.'},
+  dependencies:[],attribution:{wallet:contributor.address,contributions:'The test fixture contributor supplied the exact artifact and record.'},
+  limitations:'This fixture exercises a narrow component and offers no full problem resolution.'};
+ const recordBytes=Buffer.from(json(submission));
+ const artifactText=json(formalBundle()),artifactBytes=Buffer.from(artifactText);
+ const claim={version:4,domain:deployment.origin,chainId:61999,problem:policy.problem,repository:policy.repository,
+  pr:PR,head:commit('8'),base:commit('9'),branch:policy.branch,contract:deployment.contract,policy:policyHash,
+  submission_path:'research/submissions/fixture.json',submission_hash:digest(recordBytes),wallet:contributor.address,
+  nonce:'7'.repeat(32),expires:Date.parse(CREATED)+300000,protocol_commit:problem.descriptor.protocol.commit};
+ const envelope={claim,signature:await contributor.signMessage({message:message(claim)})};
+ const comment={id:COMMENT,user:{id:AUTHOR},created_at:CREATED,updated_at:CREATED,
+  issue_url:`https://api.github.com/repos/${claim.repository}/issues/${claim.pr}`,
+  body:[`Open-Mathematics-Claim: ${digest(claim)}`,'```json',json(envelope).trimEnd(),'```'].join('\n')};
+ const candidate=await readOpenClaimComment({comment,problem,commentId:COMMENT});
+ const pr={number:PR,state:'open',merged:false,user:{id:AUTHOR},head:{sha:claim.head},
+  base:{ref:claim.branch,sha:claim.base,repo:{full_name:claim.repository}}};
+ const {head,base,protocol_commit,repository}=claim;
+ const result={result:'pass',mode:'isolated',production_verified:true,verified:true,verification:'verified',
+  checker:'open-mathematics-v5',problem:policy.problem,repository,head,base,protocol_commit,policy:policyHash,
+  statement_hash:sha256({definitions:[],statement:formalBundle().statement,dependencies:[]}),
+  proposition_hash:sha256(formalBundle().statement),formal_statement:formalBundle().statement,
+  bundle_hash:digest(artifactBytes),artifact_hash:digest(artifactBytes),assembly_hash:hash('2'),
+  toolchain:policy.toolchain,image:'sha256:'+hash('3'),proof_hash:sha256(formalBundle().proof),theorem:`B_${digest(artifactBytes)}.result`,
+  dependency_bundle_hashes:{},dependency_artifact_hashes:{},axioms:[],sorry:false,proof_body_uses:[],verified_dependencies:[]};
+ const evidence={...result,chainId:61999,contract:claim.contract,branch:claim.branch,worker_commit:protocol_commit,
+  wallet:claim.wallet,pr:PR,claim_digest:digest(claim),github_author_id:AUTHOR,comment_id:COMMENT,comment_created_at:CREATED,
+  github_account_created_at:ACCOUNT_CREATED,github_account_type:'User',
+  submission_path:claim.submission_path,submission_hash:claim.submission_hash,submission_text:recordBytes.toString('utf8'),
+  evidence_kind:'formal',artifact_path:artifactPath,proof:artifactText,submission};
+ const attestation={claimDigest:digest(claim),evidence,verifier:verifier.address,
+  signature:await verifier.signMessage({message:attestationDomain+canonical(evidence)})};
+ return {problem,claim,candidate,comment,pr,attestation};
+}
+
+function blob(bytes){
+ const sha=createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
+ return {sha,size:bytes.length,encoding:'base64',content:bytes.toString('base64')};
+}
+
+const REGISTER='0x'+hash('4'),REVIEW='0x'+hash('a'),RELEASE='0x'+hash('e');
+const HASHES={register:REGISTER,adjudicate:REVIEW};
+// The reason a register can fail with in a finalized receipt (a known registration error).
+const REJECTION='statement already reserved or credited';
+
+// A ResearchV6 world: a claim whose saved report already holds the verifier attestation and
+// its evidence bytes, and no `register` stage, so the pass goes straight to registration.
+async function acceptedWorld(){
+ const f=await fixture(),{problem:base,claim,candidate,attestation}=f;
+ // The worker checks that it runs from the track's pinned commit of the contract source.
+ const temp=fs.mkdtempSync(path.join(os.tmpdir(),'open-accepted-')),root=path.join(temp,'protocol');
+ fs.mkdirSync(path.join(root,'contracts'),{recursive:true});
+ fs.copyFileSync(new URL('../contracts/research_v6.py',import.meta.url),path.join(root,'contracts/research_v6.py'));
+ const git=(...args)=>execFileSync('git',['-c','user.name=t','-c','user.email=t@example.test','-c','commit.gpgsign=false',...args],{cwd:root,encoding:'utf8'}).trim();
+ git('init','-q');git('add','contracts');git('commit','-q','-m','pin');
+ const d={...base.deployment,protocolVersion:6,upgrader:address('c'),appId:1,verifierAppId:2,
+  codeHash:sha256(fs.readFileSync(path.join(root,'contracts/research_v6.py')))};
+ const problem={...base,deployment:d,gracePolicy:null,descriptor:{...base.descriptor,
+  protocol:{commit:git('rev-parse','HEAD'),previousCommits:[claim.protocol_commit]}}};
+ const evidenceJSON=await openEvidenceJSON({attestation,problem,candidate,authorId:AUTHOR});
+ const id=candidate.id,file=`reports/${id}.json`;
+ const report={id,mode:'live-github-studio',commentId:COMMENT,commentCreatedAt:CREATED,contract:d.contract,chainId:d.chainId,
+  repository:d.repository,pr:PR,head:claim.head,base:claim.base,claim:candidate.envelope,attestation,evidenceJSON,
+  status:'verifying',startedAt:CREATED,updatedAt:'2025-11-23T00:05:00Z',transactions:{}};
+ const files=new Map([[file,report],['index.json',{entries:[{id,contract:d.contract,chainId:d.chainId,
+  repository:d.repository,commentId:COMMENT,status:report.status,needsResume:true,updatedAt:CREATED}]}]]);
+ // Studio. `script[method]` is the queue of statuses the next transaction of that method moves
+ // through, one per read; the last one it reached stays. `fail[method]` makes a FINALIZED
+ // receipt of that method a failed execution; `writeFails[method]` makes its broadcast throw.
+ const state={pr:{...f.pr},events:[],txs:[],script:{},fail:{},writeFails:{}};
+ const tx=method=>state.txs.find(t=>t.method===method||(method==='release'&&t.method.startsWith('release_')));
+ // Move the transaction of `method` along `statuses` on its next reads (or at once with now=true).
+ const script=(method,statuses,{now=false}={})=>{
+  const t=tx(method);
+  if(!t){state.script[method]=[...statuses];return;}
+  t.queue=[...statuses];
+  if(now)t.status=t.queue.pop(),t.queue=[];
+ };
+ const leader=failed=>failed?[{mode:'leader',execution_result:'ERROR',result:{status:'contract_error',payload:REJECTION}}]
+  :[{mode:'leader',execution_result:'SUCCESS'}];
+ // The receipt shape hosted Studio returns (act-on-accepted.test.mjs), at the transaction's status.
+ const receipt=t=>{
+  const failed=t.status==='FINALIZED'&&t.failed;
+  return {hash:t.hash,from_address:t.from,to_address:d.contract,status:t.status,result:1,result_name:'MAJORITY_AGREE',
+   txExecutionResult:failed?2:1,txExecutionResultName:failed?'FINISHED_WITH_ERROR':'FINISHED_WITH_RETURN',
+   leader_only:false,appealed:false,appeal_failed:0,data:{calldata:{raw:[...Buffer.from(abi.calldata.encode({method:t.method,args:t.args}))]}},
+   consensus_data:{leader_receipt:leader(failed),validators:[{mode:'validator',vote:'agree',execution_result:failed?'ERROR':'SUCCESS'}]}};
+ };
+ const getTransaction=from=>async({hash})=>{
+  const t=state.txs.find(item=>item.hash===hash);assert(t,'unknown transaction '+hash);assert.equal(t.from,from);
+  if(t.queue.length)t.status=t.queue.shift();
+  if(t.status==='FINALIZED'&&state.fail[t.method])t.failed=true;
+  state.events.push(`read:${t.method}:${t.status}`);
+  return receipt(t);
+ };
+ const writeContract=from=>async call=>{
+  state.events.push('write:'+call.functionName);
+  if(state.writeFails[call.functionName])throw state.writeFails[call.functionName];
+  const hash=HASHES[call.functionName]??RELEASE;
+  const queue=state.script[call.functionName]??state.script[call.functionName.startsWith('release_')?'release':'']??['FINALIZED'];
+  state.txs.push({hash,from,method:call.functionName,args:call.args,status:'PENDING',queue:[...queue],failed:false,
+   deadline:Math.floor(Date.now()/1000)+300});
+  return hash;
+ };
+ // Contract state from the transactions Studio has FINALIZED (and, for accepted state, ACCEPTED).
+ const record=withAccepted=>{
+  const applied=t=>t&&!t.failed&&(t.status==='FINALIZED'||(withAccepted&&t.status==='ACCEPTED'));
+  if(!applied(tx('register')))return null;
+  const e=JSON.parse(evidenceJSON),dg=digest(evidenceJSON);
+  const r={evidence:{...Object.fromEntries(V6_HEADER_FIELDS.map(k=>[k,e[k]])),verified_trunk_dependencies:[]},digest:dg,evidence_digest:dg,
+   status:'submitted',round:0,verdict:null,deadline:0,adjudication_started_round:0,adjudication_finished_round:-1};
+  const review=tx('adjudicate');
+  if(applied(review))Object.assign(r,{status:'provisional',verdict:{accept:true,award:'400',reason_excerpt:'Useful'},deadline:review.deadline,adjudication_finished_round:0});
+  if(applied(tx('release')))r.status='expired';
+  return r;
+ };
+ const reader=(name,withAccepted)=>async(method,args)=>{
+  assert.equal(method,'get');assert.deepEqual(args,[id]);
+  const r=record(withAccepted);
+  state.events.push(`${name}:get:${r?.status??'missing'}`);
+  if(!r)throw Error('Unknown contribution '+id);
+  return r;
+ };
+ const clients={
+  verifier:{account:{address:verifier.address},readOperatorHistory:async()=>[],getTransaction:getTransaction(verifier.address),writeContract:writeContract(verifier.address)},
+  executor:{account:{address:d.executor},readOperatorHistory:async()=>[],getTransactionCount:async()=>5,getTransaction:getTransaction(d.executor),writeContract:writeContract(d.executor)},
+  reader:{getChainId:async()=>61999,readContract:async({functionName})=>{
+   if(functionName==='get_config')return openNativeConfiguration(problem);
+   if(functionName==='get_upgrade_state')return {upgrader:d.upgrader,current_code_hash:'',upgrades_frozen:false,code_revision:'1'};
+   assert.fail(functionName);
+  }},
+  native:reader('native',false),nativeAccepted:reader('accepted',true)};
+ const blobOf=data=>({...blob(Buffer.from(JSON.stringify(data)+'\n')),type:'file'});
+ const github={repository:d.repository,pr:async()=>structuredClone(state.pr),branchHead:async()=>claim.base,
+  bindAuthor:async()=>structuredClone(state.pr),
+  request:async(endpoint,options={})=>{
+   if(endpoint===`/issues/comments/${COMMENT}`)return f.comment;
+   const read=endpoint.match(/^\/contents\/(.+?)\?ref=evidence$/),write=options.method==='PUT'&&endpoint.match(/^\/contents\/(.+)$/);
+   if(read){if(!files.has(read[1]))throw Error('GitHub 404');return {...blobOf(files.get(read[1])),path:read[1]};}
+   if(write){files.set(write[1],JSON.parse(Buffer.from(options.body.content,'base64').toString()));return {};}
+   if(endpoint==='/check-runs')return {app:{id:options.body.name==='open-mathematics/evidence'?2:1}};
+   if(endpoint===`/issues/${PR}/comments?per_page=100`||endpoint.startsWith('/pulls?'))return [];
+   if(endpoint===`/issues/${PR}/comments`&&options.method==='POST')return {id:999};
+   if(endpoint==='/issues/comments/999'&&options.method==='PATCH')return {};
+   assert.fail(endpoint);
+  }};
+ // Studio's finality polls sleep 2.5-10 s between reads and executeOpenClaim offers no way
+ // to inject the wait, so each run fires the worker's timers at once. Poll budgets still
+ // count the time they would have waited, so a timeout is reached after the same reads.
+ const fast=async run=>{
+  const {warn,log}=console,realTimeout=globalThis.setTimeout;
+  console.warn=console.log=()=>{};
+  globalThis.setTimeout=(fn,ms,...args)=>realTimeout(fn,0,...args);
+  try{return await run();}finally{Object.assign(console,{warn,log});globalThis.setTimeout=realTimeout;}
+ };
+ const saved=()=>files.get(file);
+ // Studio events since a mark.
+ let mark=0;
+ const since=()=>{const events=state.events.slice(mark);mark=state.events.length;return events;};
+ return {state,saved,id,tx,script,since,index:()=>files.get('index.json').entries.find(entry=>entry.id===id),
+  cleanup:()=>fs.rmSync(temp,{recursive:true,force:true}),
+  // One worker pass for this comment. Resolves to the pass's result, or {error} for a failed pass.
+  run:(options={})=>{
+   since();
+   return fast(()=>executeOpenClaim({commentId:String(COMMENT),problem,github,clients,protocolRoot:root,pipeline:true,actOnAccepted:true,
+    intake:{contract:address('7'),has:async()=>true},...options,env:{GITHUB_RUN_ID:'1',GITHUB_EVENT_NAME:'schedule'}}))
+    .then(result=>result,error=>({error:String(error.message).split('\n')[0],failure:String(error.message)}));
+  },
+ };
+}
+
+// Reads of one transaction that returned a given status.
+const reads=(events,method,status)=>events.filter(event=>event===`read:${method}:${status}`).length;
+const finalizedReads=events=>events.filter(event=>/^read:.*:FINALIZED$/.test(event));
+
+// The first pass of test 1: register and review ACCEPTED, never FINALIZED, then the window is deferred.
+async function acceptedPass(t){
+ const w=await acceptedWorld();t.after(w.cleanup);
+ w.script('register',['PENDING','ACCEPTED']);
+ w.script('adjudicate',['PENDING','ACCEPTED']);
+ const outcome=await w.run();
+ return {w,outcome,events:w.since()};
+}
+
+test('1. switch on: register and the first review return at ACCEPTED and the pass defers the window',async t=>{
+ const {w,outcome,events}=await acceptedPass(t);
+ // Catches main() no longer passing acceptAccepted: Studio never finalizes, so a finality
+ // wait would end the pass with a timeout instead of the deferred window.
+ assert.equal(outcome.error,undefined,outcome.failure);
+ assert.equal(outcome.windowDeferred,true);
+ assert.equal(outcome.status,'provisional');
+ assert.deepEqual(finalizedReads(events),[],'Studio never returned FINALIZED in this pass');
+ // Catches reading the record from finalized state while register is not final: `native`
+ // knows no record yet, so it is never asked, and the accepted reader is.
+ assert.equal(events.some(event=>event.startsWith('native:')),false);
+ assert.ok(events.includes('accepted:get:submitted'));
+ assert.ok(events.includes('accepted:get:provisional'));
+ // Order: register is sent and accepted, the record is read from accepted state, then the review.
+ const at=event=>events.indexOf(event);
+ assert.ok(at('write:register')<at('read:register:ACCEPTED'));
+ assert.ok(at('read:register:ACCEPTED')<at('accepted:get:submitted'));
+ assert.ok(at('accepted:get:submitted')<at('write:adjudicate'));
+ assert.ok(at('write:adjudicate')<at('read:adjudicate:ACCEPTED'));
+ assert.ok(at('read:adjudicate:ACCEPTED')<at('accepted:get:provisional'));
+ assert.deepEqual(events.filter(event=>event.startsWith('write:')),['write:register','write:adjudicate']);
+ const report=w.saved();
+ for(const [stage,hash] of [['register',REGISTER],['adjudicate-r0',REVIEW]]){
+  const entry=report.transactions[stage];
+  assert.equal(entry.hash,hash,stage);
+  assert.match(entry.acceptedAt,/^20\d\d-/,stage);
+  assert.equal(entry.receipt,undefined,stage);
+ }
+ assert.equal(report.recordAcceptedOnly,true);
+ assert.equal(report.status,'provisional');
+ assert.equal(report.record.status,'provisional');
+ assert.ok(report.windowDeferredAt);
+ assert.equal(report.error,undefined);
+ assert.equal(w.index().needsResume,true);
+});
+
+test('2. switch off: the same world waits for FINALIZED and never reads accepted state',async t=>{
+ const w=await acceptedWorld();t.after(w.cleanup);
+ w.script('register',['PENDING','ACCEPTED','ACCEPTED','FINALIZED']);
+ w.script('adjudicate',['PENDING','ACCEPTED','ACCEPTED','FINALIZED']);
+ const outcome=await w.run({actOnAccepted:false});
+ const events=w.since();
+ assert.equal(outcome.error,undefined,outcome.failure);
+ assert.equal(outcome.windowDeferred,true);
+ // Catches a switch that is ignored (always on): the accepted reader would be used and the
+ // stages would return at ACCEPTED without receipts.
+ assert.equal(events.some(event=>event.startsWith('accepted:')),false,'nativeAccepted is never called');
+ assert.equal(reads(events,'register','FINALIZED'),1);
+ assert.equal(reads(events,'adjudicate','FINALIZED')>=1,true);
+ const at=event=>events.indexOf(event);
+ assert.ok(at('read:register:FINALIZED')<at('native:get:submitted'));
+ assert.ok(at('native:get:submitted')<at('write:adjudicate'));
+ const report=w.saved();
+ for(const stage of ['register','adjudicate-r0']){
+  assert.equal(report.transactions[stage].receipt.status,'FINALIZED',stage);
+  assert.equal(report.transactions[stage].acceptedAt,undefined,stage);
+ }
+ assert.equal(Object.hasOwn(report,'recordAcceptedOnly'),false);
+ assert.equal(report.status,'provisional');
+});
+
+test('3. a resumed pass with the window still open stores both FINALIZED receipts, reads finalized state and defers again',async t=>{
+ const {w}=await acceptedPass(t);
+ w.script('register',['FINALIZED'],{now:true});
+ w.script('adjudicate',['FINALIZED'],{now:true});
+ const outcome=await w.run();
+ const events=w.since();
+ assert.equal(outcome.error,undefined,outcome.failure);
+ assert.equal(outcome.windowDeferred,true);
+ assert.deepEqual(events.filter(event=>event.startsWith('write:')),[],'no merge and no other write');
+ assert.equal(events.some(event=>event.startsWith('accepted:')),false);
+ assert.ok(events.includes('native:get:provisional'));
+ const report=w.saved();
+ for(const stage of ['register','adjudicate-r0'])assert.equal(report.transactions[stage].receipt.status,'FINALIZED',stage);
+ assert.equal(Object.hasOwn(report,'recordAcceptedOnly'),false);
+ assert.equal(report.status,'provisional');
+ assert.equal(report.mergeCommit,undefined);
+});
+
+test('4. a stale PR on a resumed pass is released only after register is FINALIZED, from finalized state',async t=>{
+ const {w}=await acceptedPass(t);
+ // The PR moves to another head while register is still only ACCEPTED in Studio.
+ w.state.pr.head={sha:commit('b')};
+ w.script('register',['ACCEPTED','ACCEPTED','FINALIZED']);
+ const outcome=await w.run();
+ const events=w.since();
+ assert.match(outcome.error??'',/PR changed/);
+ const at=event=>events.indexOf(event);
+ const release=events.findIndex(event=>/^write:release_/.test(event));
+ assert.notEqual(release,-1,'the stale claim is released');
+ assert.deepEqual(events.filter(event=>event.startsWith('write:')),['write:release_unmerged'],'one release and nothing else');
+ assert.equal(reads(events,'register','ACCEPTED'),2);
+ assert.ok(at('read:register:FINALIZED')<release,'no release before register is FINALIZED');
+ // The release decision read the record from finalized state, never from accepted state.
+ assert.equal(events.some(event=>event.startsWith('accepted:')),false);
+ const decided=events.slice(0,release).filter(event=>event.startsWith('native:'));
+ assert.ok(decided.length>=1&&decided.every(event=>event!=='native:get:missing'));
+ assert.ok(at(decided.at(-1))>at('read:register:FINALIZED'));
+ const report=w.saved();
+ assert.equal(report.transactions.register.receipt.status,'FINALIZED');
+ assert.equal(Object.hasOwn(report,'recordAcceptedOnly'),false);
+ assert.equal(report.record.status,'expired');
+});
+
+test('5. a register that finalizes as failed after an accepted pass ends the claim as a registration rejection',async t=>{
+ const {w}=await acceptedPass(t);
+ w.state.fail.register=true;
+ w.script('register',['FINALIZED'],{now:true});
+ const outcome=await w.run();
+ const events=w.since();
+ assert.ok(outcome.error,'the run fails');
+ assert.deepEqual(events.filter(event=>event.startsWith('write:')),[]);
+ const report=w.saved();
+ assert.equal(Object.hasOwn(report,'record'),false);
+ assert.equal(Object.hasOwn(report,'recordAcceptedOnly'),false);
+ assert.equal(report.status,'rejected');
+ assert.equal(report.registrationRejection?.hash,REGISTER);
+ assert.equal(report.registrationRejection.reason,REJECTION);
+ assert.ok(report.completedAt);
+ assert.notEqual(report.blockedConsensus,true);
+ assert.equal(w.index().needsResume,false);
+ // A further run sends nothing.
+ const again=await w.run();
+ assert.match(again.error??'',/terminal outcome/);
+ assert.deepEqual(w.since().filter(event=>event.startsWith('write:')),[]);
+});
+
+test('6. a failure after an accepted register waits once for its FINALIZED receipt and saves the finalized record',async t=>{
+ const w=await acceptedWorld();t.after(w.cleanup);
+ w.script('register',['PENDING','ACCEPTED','ACCEPTED','ACCEPTED','FINALIZED']);
+ w.state.writeFails.adjudicate=Error('Studio refused the review call');
+ const outcome=await w.run();
+ const events=w.since();
+ assert.match(outcome.error??'',/Studio refused the review call/);
+ const review=events.indexOf('write:adjudicate');
+ assert.notEqual(review,-1);
+ assert.equal(reads(events.slice(0,review),'register','FINALIZED'),0,'register returned at ACCEPTED before the review');
+ // One finality wait: the register reads after the failed review are one run of the script,
+ // ending at the single FINALIZED read, and register is never read again.
+ const after=events.slice(review+1).filter(event=>event.startsWith('read:register:'));
+ assert.deepEqual(after,['read:register:ACCEPTED','read:register:ACCEPTED','read:register:FINALIZED']);
+ assert.equal(events.slice(review+1).filter(event=>event.startsWith('write:')).length,0,'no release');
+ const at=event=>events.indexOf(event,review);
+ assert.ok(at('read:register:FINALIZED')<at('native:get:submitted'),'the record is read again from finalized state');
+ const report=w.saved();
+ assert.equal(report.transactions.register.receipt.status,'FINALIZED');
+ assert.equal(report.record.status,'submitted');
+ assert.equal(Object.hasOwn(report,'recordAcceptedOnly'),false);
+});
+
+// The reads one finality wait makes before it gives up, given its adaptive delays.
+function pollsPerBudget(budget=FINALIZED_POLL_BUDGET_MS){
+ let waited=0,polls=0;
+ for(let poll=0;;poll++){polls++;const left=budget-waited;if(left<=0)return polls;waited+=Math.min(adaptivePollDelay(poll),left);}
+}
+
+test('7. a failure after an accepted register whose finality wait times out settles once and keeps the accepted record',async t=>{
+ const w=await acceptedWorld();t.after(w.cleanup);
+ w.script('register',['PENDING','ACCEPTED']);
+ w.state.writeFails.adjudicate=Error('Studio refused the review call');
+ const outcome=await w.run();
+ const events=w.since();
+ assert.match(outcome.error??'',/Studio refused the review call/);
+ assert.match(outcome.failure,/Accepted transaction did not finalize as accepted: Finality timeout/);
+ const review=events.indexOf('write:adjudicate');
+ const after=events.slice(review+1);
+ // One settle: exactly one budget of register reads, all still ACCEPTED, and no second wait.
+ assert.equal(after.filter(event=>event.startsWith('read:register:')).length,pollsPerBudget());
+ assert.equal(reads(after,'register','ACCEPTED'),pollsPerBudget());
+ assert.equal(after.some(event=>event.startsWith('write:')),false,'no release is attempted');
+ assert.equal(after.some(event=>event.startsWith('native:')),false,'finalized state is not read while register is not final');
+ const report=w.saved();
+ assert.equal(report.recordAcceptedOnly,true);
+ assert.equal(report.transactions.register.receipt,undefined);
+ assert.equal(report.record.status,'submitted');
+});
