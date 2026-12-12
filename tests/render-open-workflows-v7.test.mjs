@@ -151,9 +151,8 @@ test('preverify.yml names its runs and the process job passes the pre-verificati
  }
 });
 
-// GitHub's expression language has no arithmetic, so the slot is chosen by the last digit of the run id.
-// These tests evaluate the rendered expression for that one input instead of trusting its shape.
-const lastDigitsOfSlotZero=group=>[...group.matchAll(/endsWith\(format\('\{0\}', github\.run_id\), '(\d)'\)/g)].map(m=>m[1]);
+// GitHub's expression language has no arithmetic, so the slot is chosen by the last digit of the run id
+// through a table. These tests evaluate the rendered expression instead of trusting its shape.
 const preflightGroups=text=>{
  const workflow=text.match(/^concurrency:\n  group: >-\n((?:    [^\n]+\n)+)  cancel-in-progress: (true|false)\n/m);
  const job=text.match(/^    concurrency:\n      group: >-\n((?:        [^\n]+\n)+)((?:      [^\n]+\n)+)/m);
@@ -161,19 +160,48 @@ const preflightGroups=text=>{
  return {workflow:workflow&&{group:fold(workflow[1]),cancel:workflow[2]},job:job&&{group:fold(job[1]),settings:job[2].trim().split(/\n\s*/)}};
 };
 
-test('preflight runs at most two at once per track and waiting checks queue',t=>{
+// The slot the rendered group gives a run id, for a value of the OPEN_PREFLIGHT_SLOTS variable.
+function preflightSlot(group,runId,variable){
+ const capped=group.match(/^\$\{\{ vars\.OPEN_PREFLIGHT_UNCAPPED == '1' && format\('preflight-run-\{0\}', github\.run_id\) \|\| format\('preflight-slot-\{0\}', fromJSON\('(\{.*\})'\)\[\(contains\(fromJSON\('(\[[^\]]*\])'\), vars\.OPEN_PREFLIGHT_SLOTS\) && vars\.OPEN_PREFLIGHT_SLOTS \|\| '(\d+)'\)\]\[\((.*) \|\| '(d\d)'\)\]\) \}\}$/);
+ assert.ok(capped,'the group is the uncapped switch, else a slot from the table');
+ const [,table,allowed,fallback,chain,lastKey]=capped;
+ const count=JSON.parse(allowed).includes(variable)?variable:fallback;
+ // The chain is `endsWith(id, 'N') && 'dN' || ...`; the first match wins, as in the expression.
+ const links=chain.split(' || ').map(link=>link.match(/^endsWith\(format\('\{0\}', github\.run_id\), '(\d)'\) && '(d\d)'$/));
+ assert.ok(links.every(Boolean),'every link tests one last digit');
+ const key=links.find(([,digit])=>String(runId).endsWith(digit))?.[2]??lastKey;
+ return 'preflight-slot-'+JSON.parse(table)[count][key];
+}
+
+test('preflight runs at most two at once per track by default and waiting checks queue',t=>{
  for(const policy of [{version:7},{version:8}]){
   const {job}=preflightGroups(renderPolicy(policy,t).read('preflight.yml'));
   assert.ok(job,'preflight job has a concurrency group');
-  // Exactly two slot names exist, so at most two preflight jobs hold a group at once.
-  assert.deepEqual([...new Set(job.group.match(/'preflight-slot-[^']*'/g))].sort(),["'preflight-slot-0'","'preflight-slot-1'"]);
-  // Even run ids take slot 0, odd ones slot 1: both slots are used.
-  assert.deepEqual(lastDigitsOfSlotZero(job.group),['0','2','4','6','8']);
-  assert.match(job.group,/\) && 'preflight-slot-0' \|\| 'preflight-slot-1'\) \}\}$/);
+  // With the variable unset, empty or not a count from 1 to 10: two slots, by the parity of the run id,
+  // under the names older pins use, so runs of both pins share the same two slots during a rotation.
+  for(const variable of ['','0','11','two','2.5',' 4']){
+   for(let id=48980456820;id<48980456840;id++)
+    assert.equal(preflightSlot(job.group,id,variable),id%2===0?'preflight-slot-0':'preflight-slot-1',`${variable} ${id}`);
+  }
   // A waiting check is kept, and a running one is never cancelled by another pull request's check.
   assert.deepEqual(job.settings,['cancel-in-progress: false','queue: max']);
   // The cap can be lifted per track without a new pin.
   assert.match(job.group,/^\$\{\{ vars\.OPEN_PREFLIGHT_UNCAPPED == '1' && format\('preflight-run-\{0\}', github\.run_id\) \|\| /);
+ }
+});
+
+test('OPEN_PREFLIGHT_SLOTS sets one to ten preflight slots per track without a new pin',t=>{
+ const {job}=preflightGroups(renderPolicy({version:7},t).read('preflight.yml'));
+ for(let count=1;count<=10;count++){
+  const used=new Map();
+  for(let id=48980456800;id<48980456900;id++){
+   const slot=preflightSlot(job.group,id,String(count));
+   assert.equal(slot,`preflight-slot-${(id%10)%count}`);
+   used.set(slot,(used.get(slot)||0)+1);
+  }
+  // Exactly `count` groups exist, so at most `count` preflight jobs run at once, and every slot is used.
+  assert.equal(used.size,count);
+  assert.ok(Math.max(...used.values())<=2*Math.min(...used.values()),'no slot takes more than twice another');
  }
 });
 
