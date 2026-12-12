@@ -19,7 +19,7 @@ import {
 import {FinalizedExecutionError,clean} from "../github/runtime.mjs";
 import {prepareOpenPriorContext,settleOpenImpact,verifierRun,prepareWalletWork,blockedOpenConsensus,openEvidenceJSON,requireOpenRecord,expireUnregisteredOpenReport,openClaimFailureOutcome,adjudicateOpenRecord,recoverStaleOpenRegistration,bindOpenRegistration,
  savedRegisteredEvidence,releaseOnlyForFencedClaim,dispatchedCommentId,recordOpenFailure,openIndexEntry,executeOpenClaim,
- writeOpenReport,evidenceWriteConflict,forgetOpenIndexWrites} from '../github/open-worker.mjs';
+ syncOpenTrackingComment,writeOpenReport,evidenceWriteConflict,forgetOpenIndexWrites,drainElapsedCreditedImpacts} from '../github/open-worker.mjs';
 import {serializeEvidenceFile} from '../github/evidence-file.mjs';
 
 const commit=x=>x.repeat(40);
@@ -1084,7 +1084,7 @@ async function releaseWorld({retired=false,fenced=true,pr:prChange={},commentGon
  const temp=fs.mkdtempSync(path.join(os.tmpdir(),'open-release-')),root=path.join(temp,'protocol'),eventPath=path.join(temp,'event.json');
  fs.mkdirSync(path.join(root,'contracts'),{recursive:true});
  fs.copyFileSync(new URL('../contracts/research_v5.py',import.meta.url),path.join(root,'contracts/research_v5.py'));
- const git=(...args)=>execFileSync('git',['-c','user.name=t','-c','user.email=t@example.test','-c','commit.gpgsign=false',...args],{cwd:root,encoding:'utf8'}).trim();
+ const git=(...args)=>execFileSync('git',['-c','user.name=t','-c','user.email=t@example.test','-c','commit.gpgsign=false',...args],{cwd:root,encoding:'utf8',env:{...process.env,GIT_CONFIG_GLOBAL:'/dev/null',GIT_CONFIG_NOSYSTEM:'1'}}).trim();
  git('init','-q');git('add','contracts');git('commit','-q','-m','pin');
  fs.writeFileSync(eventPath,JSON.stringify({inputs}));
  const d={...base.deployment,appId:1,verifierAppId:2,codeHash:sha256(fs.readFileSync(path.join(root,'contracts/research_v5.py')))};
@@ -1102,7 +1102,7 @@ async function releaseWorld({retired=false,fenced=true,pr:prChange={},commentGon
  const files=new Map([[file,report],['index.json',{entries:[{id:candidate.id,contract:d.contract,chainId:d.chainId,
   repository:d.repository,commentId:COMMENT,status:report.status,needsResume:!report.blockedConsensus,updatedAt:CREATED}]}]]);
  // `outcomes[n]` is how Studio ends the n-th release it accepts: FINALIZED unless named otherwise.
- const state={native:'submitted',pr:{...f.pr,...prChange},writeFails,outcomes,writes:[],releases:[],puts:0,tracker:[],evidence:[]};
+ const state={native:'submitted',pr:{...f.pr,...prChange},writeFails,outcomes,writes:[],releases:[],puts:0,tracker:[],checks:[],evidence:[]};
  const receipt=(hash,from,method,args)=>({hash,from_address:from,to_address:d.contract,statusName:'FINALIZED',result:6,
   result_name:'MAJORITY_AGREE',leader_only:false,data:{calldata:{raw:[...Buffer.from(abi.calldata.encode({method,args}))]}},
   consensus_data:{leader_receipt:[{execution_result:'SUCCESS'}],validators:[{mode:'validator',vote:'agree',execution_result:'SUCCESS'}]}});
@@ -1134,6 +1134,11 @@ async function releaseWorld({retired=false,fenced=true,pr:prChange={},commentGon
    assert.equal(method,'get');assert.deepEqual(args,[candidate.id]);
    return {status:state.native,round:0,digest:digest(registered),evidence:JSON.parse(registered)};
   }};
+ // A lost broadcast in these runs comes from the same nonce-aware signer as production.
+ if(writeFails)clients.executor.writeContractWithIntent=async(call,beforeSign)=>{
+  await beforeSign({nonce:5});
+  return clients.executor.writeContract(call);
+ };
  // strict: the evidence branch as GitHub keeps it. Exact bytes and blob shas, a write naming a
  // stale sha refused with 409 and one naming none for an existing file with 422, and a PUT
  // response carrying the new sha. state.evidence logs each evidence request, and
@@ -1155,7 +1160,7 @@ async function releaseWorld({retired=false,fenced=true,pr:prChange={},commentGon
    return {content:{path:name,sha:blob(bytes).sha}};
   }
   if(write){files.set(write[1],JSON.parse(Buffer.from(options.body.content,'base64').toString()));state.puts++;return {};}
-  if(endpoint==='/check-runs')return {app:{id:options.body.name==='open-mathematics/evidence'?2:1}};
+  if(endpoint==='/check-runs'){state.checks.push(options.body);return {app:{id:options.body.name==='open-mathematics/evidence'?2:1}};}
   if(endpoint===`/issues/${PR}/comments?per_page=100`||endpoint.startsWith('/pulls?'))return [];
   if(endpoint===`/issues/${PR}/comments`&&options.method==='POST'){state.tracker.push(options.body.body);return {id:999};}
   if(endpoint==='/issues/comments/999'&&options.method==='PATCH'){state.tracker.push(options.body.body);return {};}
@@ -1166,7 +1171,7 @@ async function releaseWorld({retired=false,fenced=true,pr:prChange={},commentGon
   try{return await run();}finally{Object.assign(console,{warn,log});}
  };
  const saved=()=>files.get(file);
- return {state,saved,candidate,files,file,problem,claim,
+ return {state,saved,candidate,files,file,problem,claim,github,
   // Another tool writes an evidence file (index.json in its indented form).
   put:(name,data)=>{files.set(name,structuredClone(data));stored.set(name,Buffer.from(name==='index.json'?JSON.stringify(data,null,2)+'\n':JSON.stringify(data)+'\n'));},
   sha:name=>files.has(name)?blob(bytesOf(name)).sha:null,
@@ -1175,7 +1180,7 @@ async function releaseWorld({retired=false,fenced=true,pr:prChange={},commentGon
   // One worker run for this comment. Resolves to the error message of a failed run.
   run:(options={})=>quiet(()=>executeOpenClaim({commentId:String(COMMENT),problem,github,clients,protocolRoot:root,
    intake:{contract:address('7'),has:async()=>assert.fail('a release never consults the wallet intake')},...options,
-   env:{GITHUB_RUN_ID:'1',GITHUB_EVENT_NAME:eventName,GITHUB_EVENT_PATH:eventPath}})).then(()=>null,error=>String(error.message).split('\n')[0]),
+   env:{GITHUB_RUN_ID:'1',GITHUB_EVENT_NAME:eventName,GITHUB_EVENT_PATH:eventPath,...options.env}})).then(()=>null,error=>String(error.message).split('\n')[0]),
   select:(eventName='schedule',event={})=>quiet(()=>selectOpenClaim({problem,eventName,event,github,
    readEvidence:async name=>structuredClone(files.get(name)??null)})),
   // Move the last failed release attempt, and the report's last save, into the past.
@@ -1401,14 +1406,14 @@ test('a save writes the report under the sha it already holds and the index from
  assert.equal(await w.run(),null);
  const log=w.state.evidence,first=log.findIndex(entry=>entry.startsWith('PUT '));
  // The load and the release selection read; the impact drain reads the index after the claim.
- assert.deepEqual(log.slice(0,first),[`GET ${w.file}`,'GET index.json',`GET ${w.file}`]);
+ assert.deepEqual(log.slice(0,first),[`GET ${w.file}`,'GET index.json',`GET ${w.file}`,'GET index.json']);
  assert.equal(log.at(-1),'GET index.json');
  const reports=putsOf(seen,w.file),indexes=putsOf(seen,'index.json');
  assert.equal(reports.length,7);assert.equal(indexes.length,7);
  // No read before any report write; one index read, at the first save only. Each write names
  // the sha of the load, then the sha GitHub returned for this run's previous write of that file.
  assert.deepEqual(log.slice(first,-1),reports.flatMap((_,i)=>[
-  `PUT ${w.file} ${i?shaOf(reports[i-1].bytes):loaded}`,...(i?[]:['GET index.json']),
+  `PUT ${w.file} ${i?shaOf(reports[i-1].bytes):loaded}`,
   `PUT index.json ${i?shaOf(indexes[i-1].bytes):index}`]));
  assert.deepEqual(w.saved(),reports.at(-1).data);
 });
@@ -1427,37 +1432,115 @@ test('a new report is first written without a sha, then under the sha its first 
  assert.deepEqual(w.saved(),reports[1].data);
 });
 
-test('a report write refused for its sha is read again and retried once; a second refusal fails the save',async t=>{
- // Another tool rewrote the report: GitHub refuses the stale sha, the worker reads the new
- // sha and overwrites with its own report, as it always has.
- {
+const changed='Evidence changed by another writer';
+const intakeReady={contract:address('7'),has:async()=>true};
+
+test('a stale worker leaves the other registration and every failure channel alone, then resumes its hash',async t=>{
+ for(const when of ['first PUT','retry','created']){
+  const w=await releaseWorld({fenced:false,strict:true});t.after(w.cleanup);
+  const remote=structuredClone(w.saved());
+  if(when==='created')w.files.delete(w.file);
+  else w.put(w.file,{...remote,transactions:{}});
+  let attempts=0;
+  uploads(w,upload=>{
+   if(upload.name!==w.file)return;
+   if(++attempts===1&&when==='retry')return 'GitHub 409';
+   w.put(w.file,remote);
+  });
+  assert.equal(await w.run({intake:intakeReady}),changed,when);
+  assert.equal(attempts,when==='retry'?2:1,when);
+  assert.deepEqual(w.saved(),remote);
+  assert.deepEqual([w.state.puts,w.state.tracker,w.state.checks,w.state.writes],[0,[],[],[]]);
+  w.state.beforeEvidence=null;
+  Object.assign(w.state.pr,CLOSED);
+  assert.match(await w.run({intake:intakeReady}),/PR changed/);
+  assert.equal(w.saved().transactions.register.receipt.hash,REGISTER);
+  assert.deepEqual(w.state.writes,ONE_RELEASE);
+ }
+});
+
+test('a recovery lookup cannot rebase the older report that the worker edits',async t=>{
+ const w=await releaseWorld({pr:CLOSED,strict:true});t.after(w.cleanup);
+ const held=w.sha(w.file),remote={...w.saved(),note:'saved during selection'};
+ let reads=0;
+ w.state.beforeEvidence=(op,file)=>{
+  if(file===w.file&&op==='GET'&&++reads===2)w.put(file,remote);
+ };
+ assert.equal(await w.run(),changed);
+ assert.deepEqual(w.saved(),remote);
+ assert.deepEqual(w.state.evidence.filter(line=>line.startsWith('PUT ')),[`PUT ${w.file} ${held}`]);
+ assert.deepEqual(w.state.checks,[]);
+});
+
+test('a conflict on a journal intent suppresses the rollback save as well',async t=>{
+ const w=await releaseWorld({pr:CLOSED,strict:true});t.after(w.cleanup);
+ const seen=uploads(w,upload=>{
+  if(upload.name===w.file&&upload.data.transactions.expire)w.put(w.file,{...w.saved(),note:'another writer'});
+ });
+ assert.equal(await w.run(),changed);
+ assert.ok(seen.at(-1).data.transactions.expire);
+ assert.equal(seen.filter(x=>x.name===w.file).length,3);
+ assert.deepEqual(w.state.checks,[]);assert.deepEqual(w.state.writes,[]);
+});
+
+test('a report changed by deletion stays deleted',async t=>{
+ const w=await releaseWorld({pr:CLOSED,strict:true});t.after(w.cleanup);
+ const seen=uploads(w,upload=>{if(upload.name===w.file)w.files.delete(w.file);});
+ assert.equal(await w.run(),changed);assert.equal(seen.length,1);assert.equal(w.files.has(w.file),false);
+});
+
+test('a lost report response is recognized by the exact uploaded bytes',async t=>{
+ for(const response of ['GitHub 409','GitHub 502']){
   const w=await releaseWorld({pr:CLOSED,strict:true});t.after(w.cleanup);
-  let other;
   const seen=uploads(w,upload=>{
-   if(upload.name===w.file&&seen.filter(u=>u.name===w.file).length===2){
-    w.put(w.file,{...w.saved(),note:'another writer'});other=w.sha(w.file);
-   }
+   if(seen.length===1){w.put(w.file,upload.data);return response;}
   });
   assert.equal(await w.run(),null);
-  const log=w.state.evidence,refused=log.indexOf(`PUT ${w.file} ${shaOf(putsOf(seen,w.file)[0].bytes)}`);
-  assert.deepEqual(log.slice(refused+1,refused+3),[`GET ${w.file}`,`PUT ${w.file} ${other}`]);
-  assert.equal(w.saved().note,undefined);assert.equal(w.saved().status,'expired');
+  const pos=w.state.evidence.findIndex(line=>line.startsWith('PUT '));
+  assert.deepEqual(w.state.evidence.slice(pos+1,pos+3),[`GET ${w.file}`,`PUT index.json ${seen[1].sha}`]);
+  assert.equal(seen.filter(u=>u.name===w.file).length,7);
  }
- // 422 (no or unknown sha) is retried the same way.
+});
+
+test('a later save reconciles a lost response whose first readback also failed',async t=>{
+ const w=await releaseWorld({pr:CLOSED,strict:true});t.after(w.cleanup);
+ let lost=false,reads=0,landed;
+ w.state.beforeEvidence=(op,file,body)=>{
+  if(file!==w.file)return;
+  if(op==='PUT'&&!lost){
+   lost=true;
+   w.put(file,JSON.parse(Buffer.from(body.content,'base64')));
+   landed=w.sha(file);
+   throw Error('GitHub 502');
+  }
+  if(op==='GET'&&lost&&++reads===1)throw Error('GitHub 503');
+ };
+ assert.match(await w.run(),/GitHub 503/);
+ assert.equal(reads,2);
+ assert.ok(w.state.evidence.includes(`PUT ${w.file} ${landed}`));
+ assert.match(w.saved().error,/GitHub 503/);
+});
+
+test('an unchanged report retries once with its held sha and checks a second conflict',async t=>{
  {
   const w=await releaseWorld({pr:CLOSED,strict:true});t.after(w.cleanup);
   const seen=uploads(w,upload=>upload.name===w.file&&seen.filter(u=>u.name===w.file).length===2?'GitHub 422':null);
   assert.equal(await w.run(),null);
-  assert.equal(w.saved().status,'expired');
+  const reports=seen.filter(u=>u.name===w.file);
+  const put=`PUT ${w.file} ${reports[1].sha}`,first=w.state.evidence.indexOf(put);
+  assert.deepEqual(w.state.evidence.slice(first,first+3),[put,`GET ${w.file}`,put]);
+  assert.equal(reports.length,8);
  }
  // Refused twice: the save fails as any failed write does, and the failure is then recorded.
  {
   const w=await releaseWorld({pr:CLOSED,strict:true});t.after(w.cleanup);
-  const seen=uploads(w,upload=>upload.name===w.file&&[2,3].includes(seen.filter(u=>u.name===w.file).length)?'GitHub 409':null);
+  const seen=uploads(w,upload=>upload.name===w.file?({2:'GitHub 409',3:'GitHub 422'})[seen.filter(u=>u.name===w.file).length]:null);
   assert.match(await w.run(),/GitHub 409/);
   const attempts=seen.filter(u=>u.name===w.file);
   assert.deepEqual(attempts.map(u=>Boolean(u.refused)),[false,true,true,false]);
   assert.match(w.saved().error,/GitHub 409/);
+  const put=`PUT ${w.file} ${attempts[1].sha}`,first=w.state.evidence.indexOf(put);
+  assert.deepEqual(w.state.evidence.slice(first,first+4),[put,`GET ${w.file}`,put,`GET ${w.file}`]);
  }
  // Any other refusal is never retried.
  {
@@ -1469,6 +1552,29 @@ test('a report write refused for its sha is read again and retried once; a secon
   // The next report write is the failure record, not a retry of the refused one.
   assert.match(attempts[2].data.error,/GitHub 500/);
  }
+});
+
+test('a conflicting index cannot roll back a newer report and index for this claim',async t=>{
+ const w=await releaseWorld({pr:CLOSED,strict:true});t.after(w.cleanup);
+ let advanced,index;
+ const seen=uploads(w,upload=>{
+  if(upload.name!=='index.json'||index)return;
+  advanced={...w.saved(),updatedAt:CREATED,transactions:{...w.saved().transactions,expire:{hash:RELEASES[0]}}};
+  index={entries:[{...upload.data.entries[0],status:'expired',needsResume:false,updatedAt:CREATED}]};
+  w.put(w.file,advanced);w.put('index.json',index);
+ });
+ assert.equal(await w.run(),changed);
+ assert.deepEqual(w.saved(),advanced);assert.deepEqual(w.files.get('index.json'),index);
+ assert.equal(seen.length,2);assert.deepEqual(w.state.checks,[]);assert.deepEqual(w.state.writes,[]);
+});
+
+test('a later index timestamp still permits the writer whose report is on GitHub',async t=>{
+ const w=await releaseWorld({pr:CLOSED,strict:true});t.after(w.cleanup);
+ const index=w.files.get('index.json');index.entries[0].updatedAt='2099-01-01T00:00:00Z';w.put('index.json',index);
+ assert.equal(await w.run(),null);
+ const log=w.state.evidence,first=log.findIndex(line=>line.startsWith('PUT '));
+ assert.equal(log[first+1],`GET ${w.file}`);
+ assert.equal(w.files.get('index.json').entries[0].status,'expired');
 });
 
 test('an index written by another tool between saves is read again, keeps its change and gets this claim\'s entry',async t=>{
@@ -1486,7 +1592,7 @@ test('an index written by another tool between saves is read again, keeps its ch
  const indexes=seen.filter(u=>u.name==='index.json');
  assert.equal(indexes[2].refused,undefined);
  const log=w.state.evidence,refused=log.indexOf(`PUT index.json ${shaOf(indexes[1].bytes)}`);
- assert.deepEqual(log.slice(refused+1,refused+3),['GET index.json',`PUT index.json ${other}`]);
+ assert.deepEqual(log.slice(refused+1,refused+4),['GET index.json',`GET ${w.file}`,`PUT index.json ${other}`]);
  const entries=w.files.get('index.json').entries;
  assert.deepEqual(entries.find(entry=>entry.id===otherEntry(d).id),otherEntry(d));
  const own=entries.filter(entry=>entry.id===w.candidate.id);
@@ -1505,7 +1611,8 @@ test('a save that would upload what this run last saved is skipped; the first sa
  for(let i=1;i<reports.length;i++)assert.notDeepEqual(withoutStamp(reports[i].data),withoutStamp(reports[i-1].data),'save '+i);
  // A run whose first save changes nothing still writes it, with a new updatedAt.
  // The register receipt and native record this run saved make the next run's first save a no-op.
- const again=await releaseWorld({pr:CLOSED,strict:true,report:{...withoutStamp(reports[0].data),record:reports[1].data.record}});t.after(again.cleanup);
+ const again=await releaseWorld({pr:CLOSED,strict:true,report:{...withoutStamp(reports[0].data),
+  trackingCommentId:reports[1].data.trackingCommentId,record:reports[1].data.record}});t.after(again.cleanup);
  const before=structuredClone(again.saved()),seenAgain=uploads(again);
  assert.equal(await again.run(),null);
  const first=putsOf(seenAgain,again.file)[0];
@@ -1552,7 +1659,7 @@ test('the index this process last wrote is kept per repository, and a later run 
  const seenElsewhere=uploads(elsewhere),index=elsewhere.sha('index.json');
  assert.equal(await elsewhere.run(),null);
  const log=elsewhere.state.evidence,firstIndex=log.findIndex(entry=>entry.startsWith('PUT index.json'));
- assert.deepEqual(log.slice(firstIndex-1,firstIndex+1),['GET index.json',`PUT index.json ${index}`]);
+ assert.deepEqual(log.slice(firstIndex-2,firstIndex+1),['GET index.json',`PUT ${elsewhere.file} ${seenElsewhere[0].sha}`,`PUT index.json ${index}`]);
  assert.equal(putsOf(seenElsewhere,'index.json').length,7);assert.equal(log.filter(entry=>entry.startsWith('PUT index.json')).length,7);
  // Meanwhile another tool rewrote the first repository's index. The next run in this process
  // starts from its own last write without reading, is refused, reads afresh and keeps that change.
@@ -1564,7 +1671,7 @@ test('the index this process last wrote is kept per repository, and a later run 
  assert.equal(await w.run(),null);
  const again=w.state.evidence.slice(from),put=again.findIndex(entry=>entry.startsWith('PUT index.json'));
  assert.ok(again[put-1].startsWith(`PUT ${w.file} `));
- assert.deepEqual(again.slice(put,put+3),[`PUT index.json ${lastIndex}`,'GET index.json',`PUT index.json ${other}`]);
+ assert.deepEqual(again.slice(put,put+4),[`PUT index.json ${lastIndex}`,'GET index.json',`GET ${w.file}`,`PUT index.json ${other}`]);
  const entries=w.files.get('index.json').entries;
  assert.deepEqual(entries.find(entry=>entry.id===otherEntry(d).id),otherEntry(d));
  assert.equal(entries.find(entry=>entry.id===w.candidate.id).status,'expired');
@@ -1575,4 +1682,108 @@ test('only a refusal for the sha counts as a write conflict',()=>{
  for(const message of ['GitHub 404','GitHub 403','GitHub 500','GitHub 4090','fetch failed','409'])
   assert.equal(evidenceWriteConflict(Error(message)),false,message);
  assert.equal(evidenceWriteConflict(undefined),false);
+});
+
+test('a switch-off release uploads the same report bytes as the worker before short receipts',async t=>{
+ t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-12-12T12:00:00Z')});
+ const w=await releaseWorld({pr:CLOSED,strict:true});t.after(w.cleanup);
+ const seen=uploads(w);
+ assert.equal(await w.run({env:{OPEN_WORKER_SHORT_RECEIPTS:'off'}}),null);
+ // Digest of the actual evidence PUT body from the worker before short receipts on this fixed
+ // clock. The check marker and tracker id were added to reports later and are set aside here.
+ const {evidenceCheck:_check,trackingCommentId:_tracker,...before}=JSON.parse(putsOf(seen,w.file).at(-1).bytes.toString());
+ // So is the later split of each stage's send time.
+ for(const timing of Object.values(before.timings??{}))for(const key of ['intentMs','broadcastMs','hashSaveMs'])delete timing[key];
+ const bytes=serializeEvidenceFile(w.file,before);
+ assert.equal(digest(bytes),'4e506f73fd0f26afb5a3b47c36503e7519eeeaa654f70eeda5ed8d6bf56b4dff');
+});
+
+test('the elapsed impact drain verifies its own report stage and honors the track receipt switch',async()=>{
+ for(const value of ['off','true']){
+  const {problem,candidate,report,entry,evidenceJSON}=await registeredClaim(),{id}=candidate,d=problem.deployment;
+  const file='reports/'+id+'.json',impactHash='0x'+hash('3');
+  report.status=entry.status='credited';
+  entry.needsResume=true;
+  report.transactions['impact-r0']={hash:impactHash};
+  const files=new Map([['index.json',{entries:[entry]}],[file,report]]);
+  const record={evidence:JSON.parse(evidenceJSON),digest:digest(evidenceJSON),status:'credited',
+   credited_points:'100',impact_reserve:'0',reserve_settled:true,reserve_returned:'0'};
+  const impact={status:'settled',round:0,eligible:[],downstream:id,source_digest:record.digest,budget:'0',returned_points:'0'};
+  const reads=[];
+  const settled=await drainElapsedCreditedImpacts({problem,env:{OPEN_WORKER_SHORT_RECEIPTS:value},syncComments:false,
+   getFile:async name=>({data:structuredClone(files.get(name))}),putFile:async(name,data)=>files.set(name,structuredClone(data)),
+   native:async method=>({get:record,get_impact:impact,get_points:'100'})[method],
+   executor:{getTransaction:async({hash})=>{
+    reads.push(hash);
+    return {hash,from_address:d.executor,to_address:d.contract,statusName:'FINALIZED',result:6,result_name:'MAJORITY_AGREE',
+     leader_only:false,data:{calldata:{raw:[...abi.calldata.encode({method:'review_impact',args:[id,0]})]}},
+     consensus_data:{leader_receipt:[{execution_result:'SUCCESS'}],validators:[{mode:'validator',vote:'agree',execution_result:'SUCCESS'}]}};
+   }}});
+  assert.deepEqual(settled,[id]);
+  assert.deepEqual(reads,[impactHash]);
+  const stage=files.get(file).transactions['impact-r0'];
+  assert.equal(stage.hash,impactHash);
+  assert.equal(stage.receipt.hash,impactHash);
+  assert.equal(stage.receipt.form,value==='true'?'short-v1':undefined);
+  assert.equal(Boolean(stage.receipt.data),value==='off');
+ }
+});
+
+test('a deleted saved tracker is found or recreated once and other PATCH failures propagate',async()=>{
+ for(const replacement of [null,12]){
+  const calls=[],report={trackingCommentId:11};
+  const github={request:async(path,options)=>{
+   calls.push([options?.method??'GET',path]);
+   if(path==='/issues/comments/11')throw Error('GitHub 404');
+   if(!options)return replacement?[{id:replacement,user:{type:'Bot'},body:'<!-- open-mathematics-status:42 -->'}]:[];
+   return {id:13};
+  }};
+  const sync=()=>syncOpenTrackingComment({github,prNumber:7,commentId:42,body:'state',state:{report}});
+  const id=replacement??13;
+  assert.equal(await sync(),id);
+  assert.equal(report.trackingCommentId,id);
+  assert.deepEqual(calls,[['PATCH','/issues/comments/11'],['GET','/issues/7/comments?per_page=100'],
+   replacement?['PATCH','/issues/comments/12']:['POST','/issues/7/comments']]);
+  calls.length=0;
+  assert.equal(await sync(),id);
+  assert.deepEqual(calls,[['PATCH','/issues/comments/'+id]]);
+  github.request=async()=>{throw Error('GitHub 503');};
+  await assert.rejects(sync(),/GitHub 503/);
+  assert.equal(report.trackingCommentId,id);
+ }
+});
+
+test('a late report PUT becomes the next save base only while its exact bytes are current',async t=>{
+ for(const foreign of [false,true]){
+  const w=await releaseWorld({pr:CLOSED,strict:true});t.after(w.cleanup);
+  let delayed,base,reads=0,landed,lateWrites=0;
+  w.state.beforeEvidence=(op,file,body)=>{
+   if(file!==w.file)return;
+   if(op==='PUT'&&!delayed){
+    base=body.sha;
+    delayed=JSON.parse(Buffer.from(body.content,'base64'));
+    throw Error('GitHub 502');
+   }
+   if(op==='GET'&&delayed)reads++;
+   if(op==='PUT'&&reads===1&&!landed){
+    assert.equal(w.sha(file),base);
+    w.put(file,delayed);landed=w.sha(file);
+    if(foreign)w.put(file,{...delayed,note:'another writer'});
+   }
+   if(op==='PUT'&&body.sha===landed)lateWrites++;
+  };
+  const error=await w.run();
+  if(foreign){
+   assert.equal(error,changed);assert.equal(w.saved().note,'another writer');
+   assert.equal(lateWrites,0);
+  }else{
+   assert.match(error,/GitHub 502/);
+   assert.equal(lateWrites,1);
+   assert.match(w.saved().error,/GitHub 502/);
+   w.state.beforeEvidence=null;
+   const content=Buffer.from(JSON.stringify(delayed)+'\n').toString('base64');
+   await assert.rejects(w.github.request('/contents/'+w.file,{method:'PUT',body:{sha:base,content}}),/GitHub 409/);
+   assert.match(w.saved().error,/GitHub 502/);
+  }
+ }
 });

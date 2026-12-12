@@ -168,7 +168,65 @@ export function finalizedExecutionFailure(receipt,expected){
  return new FinalizedExecutionError(evidence,reason);
 }
 
-export async function finalized(client,hash,expected,{wait=sleep,now=Date.now}={}){
+// These decided states can still go through an appeal. A canceled transaction
+// and a finalized disagreement cannot execute later under that hash.
+const appealableDecisions=new Set(['UNDETERMINED','LEADER_TIMEOUT','VALIDATORS_TIMEOUT']);
+const nonexecutions={
+ 2:['MAJORITY_DISAGREE','undetermined'],3:['MAJORITY_TIMEOUT','validators-timeout'],
+ 4:['DETERMINISTIC_VIOLATION','undetermined'],5:['NO_MAJORITY','undetermined'],
+};
+const exactRegistration=expected=>expected?.method==='register'&&typeof expected.sender==='string'&&Array.isArray(expected.args);
+const exactMerge=expected=>expected?.method==='confirm_merge'&&typeof expected.sender==='string'&&Array.isArray(expected.args);
+
+function pendingFinalityError(r,status,hash,expected,timedOut=false){
+ const registration=expected.method==='register';
+ try{
+  verifyReceiptCall(r,{hash,...expected});
+  if(typeof r.from_address!=='string'||r.from_address.toLowerCase()!==expected.sender.toLowerCase())
+   throw Error((registration?'Registration':'Merge')+' receipt has an unexpected sender');
+ }catch(cause){
+  if(registration)throw cause;
+  throw Object.assign(Error(`Merge transaction ${hash} failed receipt verification: ${cause.message}`,{cause}),{
+   hash,code:'STUDIO_MATCH_INVALID',
+  });
+ }
+ return Object.assign(Error(timedOut?'Finality timeout: '+hash+' ('+status+')':'Transaction '+status+': '+hash),{
+  hash,code:registration?'STUDIO_REGISTER_DECIDED':'STUDIO_MERGE_AWAITING_FINALITY',
+ });
+}
+
+export function finalReceipt(r,status,hash,expected,{trackPendingMerge=false,deferPendingMerge=false,deferPendingRegistration=false}={}){
+ const registration=exactRegistration(expected);
+ const merge=trackPendingMerge&&exactMerge(expected);
+ const decision=Number.isInteger(r.result)&&nonexecutions[r.result];
+ const unexecuted=status==='FINALIZED'&&decision&&r.leader_only===false&&
+  r.lifecycle?.state==='finalized'&&r.lifecycle.outcome===decision[1]&&
+  (r.result_name??r.resultName)===decision[0]&&(r.resultName===undefined||r.resultName===decision[0]);
+ if(registration&&(unexecuted||status==='CANCELED'||appealableDecisions.has(status))){
+  if(appealableDecisions.has(status))throw pendingFinalityError(r,status,hash,expected);
+  verifyReceiptCall(r,{hash,...expected});
+  if(r.from_address?.toLowerCase()!==expected.sender.toLowerCase())throw Error('Registration receipt has an unexpected sender');
+  const label=unexecuted?r.lifecycle.outcome.toUpperCase():status;
+  throw Object.assign(Error('Transaction '+label+': '+hash),{hash,code:'STUDIO_REGISTER_UNEXECUTED'});
+ }
+ if(status!=='FINALIZED'){
+  if(merge&&appealableDecisions.has(status))throw pendingFinalityError(r,status,hash,expected);
+  if(status==='CANCELED'||appealableDecisions.has(status))throw Error('Transaction '+status+': '+hash);
+  if((registration&&deferPendingRegistration)||(merge&&deferPendingMerge))throw pendingFinalityError(r,status,hash,expected);
+  return;
+ }
+ if(leaderReceipt(r)?.execution_result!=='SUCCESS'||r.leader_only!==false){
+  const failure=finalizedExecutionFailure(r,expected&&{...expected,hash});
+  throw failure??Error('Finalized execution failed: '+hash);
+ }
+ verifyFinalizedOutcome(r);
+ if(expected)verifyReceipt(r,{hash,...expected});
+ return clean(r);
+}
+
+async function pollFinality(client,hash,expected,acceptAccepted,{
+ wait=sleep,now=Date.now,deferPendingRegistration=false,trackPendingMerge=false,deferPendingMerge=false,
+}={}){
  const outcome=await pollWithAdaptiveBackoff({
   budgetMs:FINALIZED_POLL_BUDGET_MS,
   wait,
@@ -176,22 +234,24 @@ export async function finalized(client,hash,expected,{wait=sleep,now=Date.now}={
   step:async()=>{
    const r=await retry(()=>client.getTransaction({hash}),{wait});
    const status=studioTransactionStatus(r);
-   if(status==='FINALIZED'){
-    if(leaderReceipt(r)?.execution_result!=='SUCCESS'||r.leader_only!==false){
-     const failure=finalizedExecutionFailure(r,expected&&{...expected,hash});
-     throw failure??Error('Finalized execution failed: '+hash);
-    }
-    verifyFinalizedOutcome(r);
-    if(expected)verifyReceipt(r,{hash,...expected});
-    return {settled:true,receipt:clean(r)};
+   const receipt=finalReceipt(r,status,hash,expected,{trackPendingMerge,deferPendingMerge,deferPendingRegistration});
+   if(receipt)return {settled:true,receipt,final:true};
+   if(acceptAccepted&&status==='ACCEPTED'&&expected&&acceptedOutcome(r,{independent:expected.independent===true})){
+    verifyReceiptCall(r,{hash,...expected});
+    return {settled:true,receipt:clean(r),final:false};
    }
-   if(['UNDETERMINED','CANCELED','LEADER_TIMEOUT','VALIDATORS_TIMEOUT'].includes(status))throw Error('Transaction '+status+': '+hash);
-   return {settled:false};
+   return {settled:false,r,status};
   },
   shouldContinue:state=>!state.settled,
  });
- if(outcome.done)return outcome.value.receipt;
+ if(outcome.done)return {receipt:outcome.value.receipt,final:outcome.value.final};
+ if(exactRegistration(expected)||(trackPendingMerge&&exactMerge(expected)))
+  throw pendingFinalityError(outcome.value.r,outcome.value.status,hash,expected,true);
  throw Error('Finality timeout: '+hash);
+}
+
+export async function finalized(client,hash,expected,options){
+ return (await pollFinality(client,hash,expected,false,options)).receipt;
 }
 /**
  * Like finalized(), but may also return at ACCEPTED: {receipt,final}. `final:false`
@@ -199,34 +259,8 @@ export async function finalized(client,hash,expected,{wait=sleep,now=Date.now}={
  * appeal; every other ACCEPTED outcome keeps waiting, so failures are still reported
  * from the FINALIZED receipt exactly as before.
  */
-export async function acceptedOrFinalized(client,hash,expected,{wait=sleep,now=Date.now}={}){
- const outcome=await pollWithAdaptiveBackoff({
-  budgetMs:FINALIZED_POLL_BUDGET_MS,
-  wait,
-  now,
-  step:async()=>{
-   const r=await retry(()=>client.getTransaction({hash}),{wait});
-   const status=studioTransactionStatus(r);
-   if(status==='FINALIZED'){
-    if(leaderReceipt(r)?.execution_result!=='SUCCESS'||r.leader_only!==false){
-     const failure=finalizedExecutionFailure(r,expected&&{...expected,hash});
-     throw failure??Error('Finalized execution failed: '+hash);
-    }
-    verifyFinalizedOutcome(r);
-    if(expected)verifyReceipt(r,{hash,...expected});
-    return {settled:true,receipt:clean(r),final:true};
-   }
-   if(status==='ACCEPTED'&&expected&&acceptedOutcome(r,{independent:expected.independent===true})){
-    verifyReceiptCall(r,{hash,...expected});
-    return {settled:true,receipt:clean(r),final:false};
-   }
-   if(['UNDETERMINED','CANCELED','LEADER_TIMEOUT','VALIDATORS_TIMEOUT'].includes(status))throw Error('Transaction '+status+': '+hash);
-   return {settled:false};
-  },
-  shouldContinue:state=>!state.settled,
- });
- if(outcome.done)return {receipt:outcome.value.receipt,final:outcome.value.final};
- throw Error('Finality timeout: '+hash);
+export async function acceptedOrFinalized(client,hash,expected,options){
+ return pollFinality(client,hash,expected,true,options);
 }
 // Contract state including transactions that are ACCEPTED and not yet FINALIZED. It may
 // steer the worker; it never feeds a merge decision or a published number.

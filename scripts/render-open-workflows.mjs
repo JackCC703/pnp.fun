@@ -130,7 +130,10 @@ ${executorConcurrency}
       OPEN_WORKER_BUDGET_MINUTES: \${{ contains(fromJSON('${JSON.stringify(WORKER_BUDGETS)}'), vars.OPEN_WORKER_BUDGET_MINUTES) && vars.OPEN_WORKER_BUDGET_MINUTES || '' }}
       OPEN_PREVERIFY_SWEEP: \${{ vars.OPEN_PREVERIFY_SWEEP || '' }}
       OPEN_WORKER_PIPELINE: \${{ vars.OPEN_WORKER_PIPELINE || '' }}
+      OPEN_WORKER_READ_AHEAD: \${{ vars.OPEN_WORKER_READ_AHEAD || '' }}
       OPEN_WORKER_ACT_ON_ACCEPTED: \${{ vars.OPEN_WORKER_ACT_ON_ACCEPTED || '' }}
+      OPEN_WORKER_CREDIT_AFTER_FINALITY: \${{ vars.OPEN_WORKER_CREDIT_AFTER_FINALITY || '' }}
+      OPEN_WORKER_SHORT_RECEIPTS: \${{ vars.OPEN_WORKER_SHORT_RECEIPTS || '' }}
       OPEN_WORKER_PREVERIFY_WAIT: \${{ vars.OPEN_WORKER_PREVERIFY_WAIT || '' }}
     steps:
 ${checkouts}      - name: Select a valid signed claim

@@ -46,7 +46,7 @@ export async function expireStaleUnmergedClaim({
 }
 
 // Studio ended a transaction in one of these states without running its call.
-const UNEXECUTED = new Set(['UNDETERMINED', 'CANCELED', 'LEADER_TIMEOUT', 'VALIDATORS_TIMEOUT']);
+export const UNEXECUTED = new Set(['UNDETERMINED', 'CANCELED', 'LEADER_TIMEOUT', 'VALIDATORS_TIMEOUT']);
 // The first release and at most three more. Past that the saved call is left for a person.
 export const MAX_RELEASE_SENDS = 4;
 

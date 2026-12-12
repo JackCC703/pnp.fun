@@ -8,22 +8,23 @@ import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {createAccount} from 'genlayer-js';
-import {GitHub,executeDecision} from '../src/github.mjs';
-import {readEvidenceFile,serializeEvidenceFile} from './evidence-file.mjs';
+import {GitHub,executeDecision,latestCheck} from '../src/github.mjs';
+import {EvidenceChangedElsewhere,gitBlobSha,readEvidenceFile,serializeEvidenceFile} from './evidence-file.mjs';
 import {StudioAuthority,StudioAuthorityV6} from '../src/studio.mjs';
 import {ratchetBeats} from '../src/ratchet.mjs';
 import {canonical,digest} from '../src/security.mjs';
 import {verifyOpenCheckout,withPolicyGrace} from '../src/open-research.mjs';
-import {exactOpenReport,loadWorkflowOpenProblem,openIndexScope,openTrackScope,positiveId,botComment,readOpenClaimComment,requireClaimAuthor,selectOpenRecoveryClaim,releaseUnfinished,staleOpenRecoveryPR,openClaimLive,advancedBranchHint,slugCollisionHint,requestPages,MAX_OPEN_PR_PAGES} from './open-select.mjs';
-import {isCanonicalAncestor,pathsCollide,requiresUpToDateBranch,submissionSlugCandidatePaths} from '../src/canonical-ancestor.mjs';
+import {legacyRegistrationFence,REGISTRATION_WAIT_MS,exactOpenReport,loadWorkflowOpenProblem,openIndexScope,openTrackScope,positiveId,botComment,readOpenClaimComment,requireClaimAuthor,selectOpenRecoveryClaim,releaseUnfinished,staleOpenRecoveryPR,openClaimLive,advancedBranchHint,slugCollisionHint,requestPages,MAX_OPEN_PR_PAGES} from './open-select.mjs';
+import {CanonicalMergeMismatch,isCanonicalAncestor,pathsCollide,requiresUpToDateBranch,submissionSlugCandidatePaths} from '../src/canonical-ancestor.mjs';
 import {requireOpenNative,verifyOpenAttestation} from './open-verify.mjs';
 import {claimFailureOutcome,expireStaleUnmergedClaim,retireUnexecutedRelease,releaseReason} from './claim-recovery.mjs';
+import {shortReceipt} from './receipt-form.mjs';
 import {journaledTransaction} from './journaled-transaction.mjs';
 import {walletIntake} from '../src/wallet-intake.mjs';
 import {journaledReview} from './review-transaction.mjs';
 import {routedImpactCall} from './federation-worker.mjs';
-import {clientFor,read,readAccepted,clean,sleep,retry,studioTransactionStatus,FinalizedExecutionError} from './runtime.mjs';
-import {withStudioBatchPacing} from './batch-studio-client.mjs';
+import {clientFor,read,readAccepted,clean,sleep,retry,studioTransactionStatus,FinalizedExecutionError,STUDIO_CLIENT_ENDPOINT} from './runtime.mjs';
+import {studioReadInterval,withStudioBatchPacing} from './batch-studio-client.mjs';
 import {classifyOpenWorkerStatus} from '../scripts/open-agent.mjs';
 import {assertNoteAllowance,creditedIndexIds,loadCreditedRecords,selectRelatedContributions} from '../src/note-cap.mjs';
 import {openBuildPlan} from './open-build-plan.mjs';
@@ -59,7 +60,8 @@ export async function authorizeWalletWork({intake,candidate,report,requestedRetr
 }
 
 export function blockedOpenConsensus(error,failure=String(error.message)){
- return ['WORKER_ATTESTATION_MISMATCH','STUDIO_FINALIZED_OUTCOME_INVALID'].includes(error.code)||
+ if(['STUDIO_REGISTER_DECIDED','STUDIO_MERGE_AWAITING_FINALITY'].includes(error.code))return false;
+ return ['WORKER_ATTESTATION_MISMATCH','STUDIO_FINALIZED_OUTCOME_INVALID','STUDIO_REGISTER_UNEXECUTED'].includes(error.code)||
   /UNDETERMINED|CANCELED|LEADER_TIMEOUT|VALIDATORS_TIMEOUT|Finalized execution failed|failed receipt verification|corrected attribution requires|attribution changed before impact/.test(failure);
 }
 
@@ -313,7 +315,10 @@ export async function bindOpenRegistration({github,report,candidate,problem,expi
      }
      if(!valid&&invalidateUnregisteredOpenReport(report))await save();
     }
-   }catch(recovery){error.message+='; stale-claim inspection: '+String(recovery.message);}
+   }catch(recovery){
+    if(recovery instanceof EvidenceChangedElsewhere)throw recovery;
+    error.message+='; stale-claim inspection: '+String(recovery.message);
+   }
   }
   throw error;
  }
@@ -334,6 +339,8 @@ export function openReleaseMethod(protocolVersion,transactions){
  return Object.keys(transactions).some(stage=>stage.startsWith('adjudicate-r')||stage.startsWith('begin-adjudicate-r'))?'release_unmerged':'release_unadjudicated';
 }
 
+export const WINDOW_MARGIN_MS=1500;
+const STUDIO_FINALITY_WINDOW_MS=30_000;
 // A window with less than this left is simply waited out.
 export const WINDOW_DEFER_MIN_MS=15_000;
 /** Rolling pipeline switch (ResearchV6 only): a claim's pass ends while its challenge window runs. */
@@ -345,6 +352,7 @@ export const openPipelineEnabled=(env=process.env)=>/^(1|true|on)$/i.test(String
  * published outcome still wait for FINALIZED receipts and finalized state. Default off.
  */
 export const openActOnAcceptedEnabled=(env=process.env)=>/^(1|true|on)$/i.test(String(env?.OPEN_WORKER_ACT_ON_ACCEPTED??'').trim());
+const reportReceiptForm=env=>/^(1|true|on)$/i.test(String(env.OPEN_WORKER_SHORT_RECEIPTS??'').trim())?shortReceipt:undefined;
 /**
  * Bookkeeping for one pass that may act on ACCEPTED results. `early(method)` says whether
  * a transaction may return at ACCEPTED; `note` remembers a stage that did; while one is
@@ -376,22 +384,34 @@ export function openAcceptedStages({enabled=false,finalize}){
  };
 }
 
-/**
- * A report whose record was read from accepted state (`recordAcceptedOnly`), at the end
- * of a failed pass. With a finalized registration the record is read again from finalized
- * state ('confirmed'). With a registration that finalized as failed the record is dropped
- * ('dropped'): it described a state that no longer exists, and without it the failure is
- * the registration rejection it would be with the switch off. Otherwise the registration
- * is still not final and the marked record stays for the next pass ('pending').
- */
-export async function settleOpenAcceptedRecord({report,readFinal,save}){
+// A record read at ACCEPTED can outlive that execution. Check the exact native
+// registration before keeping or dropping it, including on a later worker pass.
+export async function settleOpenAcceptedRecord({report,readFinal,save,readRegistration,address,sender,verified,receiptForm,onDropped}){
  if(report.recordAcceptedOnly!==true)return null;
- const register=report.transactions?.register;
- if(register?.receipt!=null){await readFinal();return 'confirmed';}
- if(register?.failedReceipt==null)return 'pending';
+ const {register}=report.transactions;
+ if(!register?.hash)return 'pending';
+ const hash=register.hash;
+ let outcome=verified;
+ if(!outcome){
+  const receipt=await readRegistration(hash),status=studioTransactionStatus(receipt);
+  if(!['FINALIZED','CANCELED'].includes(status))return 'pending';
+  // Reuse the journal's verification and persistence on the single native read.
+  try{
+   outcome=await journaledTransaction({client:{getTransaction:async()=>receipt},address,sender,method:'register',
+    args:[report.evidenceJSON],transactions:report.transactions,stage:'register',recoverOnly:true,save,receiptForm});
+  }catch(error){outcome=error;}
+ }
+ if(!(outcome instanceof Error)&&outcome.hash===hash&&outcome.receipt){
+  await readFinal();
+  return 'confirmed';
+ }
+ if(outcome.code==='STUDIO_REGISTER_DECIDED')return 'pending';
+ if(outcome.hash!==hash||!(outcome instanceof FinalizedExecutionError||outcome.code==='STUDIO_REGISTER_UNEXECUTED'))throw outcome;
  delete report.record;delete report.recordAcceptedOnly;
  report.status='registration-pending';
  await save();
+ // The registration decides the failure even if another stage failed first.
+ onDropped?.(outcome);
  return 'dropped';
 }
 
@@ -428,6 +448,13 @@ export async function deferOpenChallengeWindow({report,record,save,now=Date.now}
  return {deadline:Number(record.deadline)};
 }
 
+function ownsOpenMerge(report,approved,pr){
+ if(!pr.merged||pr.head?.sha!==approved.head)return false;
+ if(report.mergeIntent)return report.mergeIntent.head===approved.head&&report.mergeIntent.base===approved.base;
+ // Older workers saved the verified commit after merging.
+ return typeof report.mergeCommit==='string'&&report.mergeCommit===pr.merge_commit_sha;
+}
+
 /**
  * ResearchV6 decision driver. Happy path: register (done) -> adjudicate(id, 0, witness)
  * -> confirm_merge after the window, with no begin_adjudication, finalize or review_impact.
@@ -435,15 +462,18 @@ export async function deferOpenChallengeWindow({report,record,save,now=Date.now}
  * therefore never merged into the canonical branch.
  */
 export async function runOpenV6Decision({id,report,claim,native,tx,recordState,waitWindow,github,expireIfStale,mergeAccepted,reconcileImpact,
- deferWindow=false,now=Date.now,beforeAdjudicate,settle}){
+ initialRecord,deferWindow=false,resumeMerge=false,now=Date.now,beforeAdjudicate,settle}){
  const witness=report.evidenceJSON;
- let record=await recordState();
+ let record=initialRecord??await recordState();
  // `settle` is set when this pass may hold results that Studio has ACCEPTED and not yet
  // FINALIZED. Such a pass may send the first review of a freshly registered claim and end
- // at the open window, nothing else: before any other step (a later round's
+ // at the open window (again, when a later pass is woken before the window ends),
+ // nothing else: before any other step (a later round's
  // begin_adjudication included) every such result is finalized and the record is read
  // again from finalized state. settle() resolves true when it had something to finalize.
- if(settle&&!(record.status==='submitted'&&Number(record.round)===0&&witness!==undefined)&&await settle())record=await recordState();
+ // A pass woken while the window is still open ends there again, as the first pass did.
+ const windowOpen=current=>deferWindow===true&&current.status==='provisional'&&Number(current.deadline)*1000+WINDOW_MARGIN_MS-now()>WINDOW_DEFER_MIN_MS;
+ if(settle&&!(record.status==='submitted'&&Number(record.round)===0&&witness!==undefined)&&!windowOpen(record)&&await settle())record=await recordState();
  if(beforeAdjudicate&&['submitted','challenged'].includes(record.status))await beforeAdjudicate(record);
  if(await adjudicateOpenRecord({id,record,tx,witness}))record=await recordState();
  if(settle&&record.status!=='provisional'&&await settle())record=await recordState();
@@ -452,7 +482,7 @@ export async function runOpenV6Decision({id,report,claim,native,tx,recordState,w
   // deferWindow ends this pass at the verified provisional review while the challenge
   // window runs. A later pass under the same lock resumes here and merges or finalizes;
   // the contract accepts confirm_merge and finalize at any time after the deadline.
-  const remainingMs=Number(record.deadline)*1000+1500-now();
+  const remainingMs=Number(record.deadline)*1000+WINDOW_MARGIN_MS-now();
   if(deferWindow===true&&Number.isFinite(remainingMs)&&remainingMs>WINDOW_DEFER_MIN_MS)
    return {record,rejected:false,deferred:false,windowDeferred:true};
   if(settle&&await settle())record=await recordState();
@@ -462,13 +492,14 @@ export async function runOpenV6Decision({id,report,claim,native,tx,recordState,w
   record=await recordState();
   if(record.status==='challenged')throw Error('Challenge blocks merge. Resume this signed comment for another review.');
  }
+ let shouldMerge=record.status==='approved'||(resumeMerge&&record.status==='credited');
  if(record.status==='provisional'){
   const round=Number(record.round),current=await github.pr(claim.pr);
   // A crash after our own canonical merge resumes into confirm_merge.
-  const ownMerge=current.merged===true&&current.head?.sha===claim.head&&typeof report.mergeCommit==='string';
+  const ownMerge=ownsOpenMerge(report,claim,current);
   if(!ownMerge){
    if(await expireIfStale(current))throw Error('Stale PR expired without locking the statement');
-   if(current.merged===true)throw Error('PR merged before this claim was approved');
+   if(current.merged===true)throw new CanonicalMergeMismatch('PR merged before this claim was approved');
   }
   let superseded=false;
   if(record.verdict?.accept===true&&!ownMerge&&record.evidence?.ratchet){
@@ -479,12 +510,12 @@ export async function runOpenV6Decision({id,report,claim,native,tx,recordState,w
    await tx(`finalize-r${round}`,'finalize',[id,round]);
    record=await recordState();
    if(superseded)report.superseded=true;
-  }else{
-   report.outcome=await mergeAccepted(record);
-   record=await recordState();
-  }
- }else if(record.status==='approved'){
-  report.outcome=await mergeAccepted(record);
+  }else shouldMerge=true;
+ }
+ if(shouldMerge){
+  const outcome=await mergeAccepted(record);
+  if(outcome?.status==='credit-pending')return {record,creditPending:true};
+  report.outcome=outcome;
   record=await recordState();
  }
  if(record.status==='rejected')return {record,rejected:true};
@@ -509,7 +540,8 @@ export function dispatchedCommentId(env=process.env){
  * candidate, or null while the PR is current). A current PR stays fenced.
  */
 export async function releaseOnlyForFencedClaim({candidate,report,retryHash,explicit=false,selectRelease}){
- if(candidate.recoveryOnly||report?.blockedConsensus!==true||!report.transactions?.register||retryHash)return candidate;
+ if(report?.operatorStop&&!explicit)throw Error(report.error);
+ if(legacyRegistrationFence(report)||candidate.recoveryOnly||report?.blockedConsensus!==true||!report.transactions?.register||retryHash)return candidate;
  const release=await selectRelease();
  if(release&&release.recoveryOnly===true&&release.abandonOnly!==true&&release.id===candidate.id&&
   release.createdAt===candidate.createdAt&&canonical(release.envelope)===canonical(candidate.envelope))return release;
@@ -665,7 +697,16 @@ export function formatOpenTrackingComment({report,problem,candidate,pr}){
   report.record?.evidence?.evidence_kind==='research-note'||/at most 1 credited non-formal research note per track/.test(errorText);
 
  let headline,whoActsNext,stage1,stage2,stage3,stage4;
- if(report.status==='credited'&&!report.completedAt&&report.impact?.status==='provisional'){
+ if(report.operatorStop||report.registrationPendingSince&&!report.blockedConsensus){
+  headline=report.operatorStop?'**Worker stopped for operator review.**':'**Waiting for the registration to finalize.**';
+  whoActsNext=report.operatorStop?'**Operator**: check the evidence described below before dispatching the original claim comment.':
+   '**Platform worker**: a later job will read the saved transaction again.';
+  stage1='Passed';stage2='Waiting for Studio';stage3='Pending';stage4='Pending';
+ }else if(report.transactions?.merge?.finalityDeferredAt&&openCreditDueAt(report)!==undefined){
+  headline='**Merged. Waiting for the credit transaction to finalize.**';
+  whoActsNext='**Platform worker** — a later job will read the saved transaction again.';
+  stage1='Passed';stage2='Accepted';stage3='Cleared';stage4='Merged (awaiting credit)';
+ }else if(report.status==='credited'&&!report.completedAt&&report.impact?.status==='provisional'){
   const pts=report.record?.credited_points||'0';
   const until=Number.isFinite(Number(report.impact.deadline))?new Date(Number(report.impact.deadline)*1000).toISOString():'shortly';
   headline=`**Merged & credited!** \`${report.id}\` merged to \`${d.branch}\` and credited **${pts} research points** to \`${claim.wallet}\`. The 20% impact reserve settles automatically after its 5-minute window (until \`${until}\`).`;
@@ -778,22 +819,30 @@ ${stage1Row} ${stage1} |
 
 export async function syncOpenTrackingComment({github,prNumber,commentId,body,state}){
  const marker=`<!-- open-mathematics-status:${commentId} -->`;
- if(state.lastBody===body)return state.trackingCommentId;
- if(state.trackingCommentId===null){
-  const comments=await github.request(`/issues/${prNumber}/comments?per_page=100`);
-  if(Array.isArray(comments)){
-   const existing=comments.find(c=>c?.id!==commentId&&botComment(c)&&c.body.includes(marker));
-   if(existing?.id)state.trackingCommentId=existing.id;
+ const tracker=state.report??state;
+ if(state.lastBody===body)return tracker.trackingCommentId;
+ const patch=id=>github.request(`/issues/comments/${id}`,{method:'PATCH',body:{body}});
+ if(positiveId(tracker.trackingCommentId)&&tracker.trackingCommentId!==commentId){
+  try{
+   await patch(tracker.trackingCommentId);
+   state.lastBody=body;
+   return tracker.trackingCommentId;
+  }catch(error){
+   if(error?.message!=='GitHub 404')throw error;
+   delete tracker.trackingCommentId;
   }
  }
- if(state.trackingCommentId){
-  await github.request(`/issues/comments/${state.trackingCommentId}`,{method:'PATCH',body:{body}});
+ const comments=await github.request(`/issues/${prNumber}/comments?per_page=100`);
+ const existing=Array.isArray(comments)&&comments.find(c=>c?.id!==commentId&&botComment(c)&&c.body.includes(marker));
+ if(existing?.id){
+  await patch(existing.id);
+  tracker.trackingCommentId=existing.id;
  }else{
   const created=await github.request(`/issues/${prNumber}/comments`,{method:'POST',body:{body}});
-  if(created?.id)state.trackingCommentId=created.id;
+  if(created?.id)tracker.trackingCommentId=created.id;
  }
  state.lastBody=body;
- return state.trackingCommentId;
+ return tracker.trackingCommentId;
 }
 
 // points (kept for compatibility) and walletTotalPoints are the wallet's cumulative track
@@ -823,28 +872,34 @@ export async function notifySupersededOpenClaims({github,problem,mergedPrNumber,
  const siblings=openPRs.filter(item=>item?.number!==mergedPrNumber&&item?.base?.sha&&item.base.sha!==headSha).slice(0,MAX_SUPERSEDED_NOTIFICATIONS);
  const notified=[];let strict;
  const strictBranch=()=>strict??=requiresUpToDateBranch(github,d.branch);
- for(const item of siblings){
-  try{
-   const comments=Array.isArray(item._inlineComments)?item._inlineComments:await github.request(`/issues/${item.number}/comments?per_page=100`);
-   if(!Array.isArray(comments))continue;
-   const claims=comments.filter(c=>c?.user?.id===item.user?.id&&positiveId(c?.user?.id)&&typeof c.body==='string'&&c.body.startsWith('Open-Mathematics-Claim: '))
-    .sort((a,b)=>Date.parse(b.created_at)-Date.parse(a.created_at)||b.id-a.id);
-   let comment=null,parsed=null;
-   for(const c of claims){try{parsed=await readOpenClaimComment({comment:c,problem,commentId:c.id});comment=c;break;}catch{}}
-   if(!parsed||parsed.claim.base===headSha)continue;
-   const slugPaths=submissionSlugCandidatePaths(parsed.claim.submission_path);
-   const collides=item.mergeable===false||merged.some(p=>slugPaths.some(q=>pathsCollide(p,q)));
-   // Strict (up-to-date) rulesets keep the legacy rule: any advance supersedes the sibling.
-   const outside=!collides&&(!await isCanonicalAncestor(github,parsed.claim.base,headSha)||await strictBranch());
-   if(!collides&&!outside)continue;
-   const marker=`<!-- open-mathematics-claim-hint:${comment.id} -->`,trackerMarker=`<!-- open-mathematics-status:${comment.id} -->`;
-   if(comments.some(c=>botComment(c)&&(c.body.includes(marker)||c.body.includes(trackerMarker))))continue;
-   if(await readEvidence('reports/'+parsed.id+'.json'))continue;
-   const hint={marker,branch:d.branch,commentId:comment.id,prNumber:item.number,claim:parsed.claim,canonicalHead:headSha};
-   const body=collides?slugCollisionHint({...hint,conflict:item.mergeable===false}):advancedBranchHint(hint);
-   await github.request(`/issues/${item.number}/comments`,{method:'POST',body:{body}});
-   notified.push({pr:item.number,commentId:comment.id,reason:collides?'slug-collision':'outside-ancestor-window'});
-  }catch(err){console.warn(`Could not check PR #${item.number} for a superseded claim:`,safeError(err));}
+ for(let start=0;start<siblings.length;start+=6){
+  const batch=siblings.slice(start,start+6);
+  const reads=await Promise.allSettled(batch.map(async item=>Array.isArray(item._inlineComments)?item._inlineComments:
+   github.request(`/issues/${item.number}/comments?per_page=100`)));
+  for(const [index,item] of batch.entries()){
+   try{
+    if(reads[index].status==='rejected')throw reads[index].reason;
+    const comments=reads[index].value;
+    if(!Array.isArray(comments))continue;
+    const claims=comments.filter(c=>c?.user?.id===item.user?.id&&positiveId(c?.user?.id)&&typeof c.body==='string'&&c.body.startsWith('Open-Mathematics-Claim: '))
+     .sort((a,b)=>Date.parse(b.created_at)-Date.parse(a.created_at)||b.id-a.id);
+    let comment=null,parsed=null;
+    for(const c of claims){try{parsed=await readOpenClaimComment({comment:c,problem,commentId:c.id});comment=c;break;}catch{}}
+    if(!parsed||parsed.claim.base===headSha)continue;
+    const slugPaths=submissionSlugCandidatePaths(parsed.claim.submission_path);
+    const collides=item.mergeable===false||merged.some(p=>slugPaths.some(q=>pathsCollide(p,q)));
+    // Strict (up-to-date) rulesets keep the legacy rule: any advance supersedes the sibling.
+    const outside=!collides&&(!await isCanonicalAncestor(github,parsed.claim.base,headSha)||await strictBranch());
+    if(!collides&&!outside)continue;
+    const marker=`<!-- open-mathematics-claim-hint:${comment.id} -->`,trackerMarker=`<!-- open-mathematics-status:${comment.id} -->`;
+    if(comments.some(c=>botComment(c)&&(c.body.includes(marker)||c.body.includes(trackerMarker))))continue;
+    if(await readEvidence('reports/'+parsed.id+'.json'))continue;
+    const hint={marker,branch:d.branch,commentId:comment.id,prNumber:item.number,claim:parsed.claim,canonicalHead:headSha};
+    const body=collides?slugCollisionHint({...hint,conflict:item.mergeable===false}):advancedBranchHint(hint);
+    await github.request(`/issues/${item.number}/comments`,{method:'POST',body:{body}});
+    notified.push({pr:item.number,commentId:comment.id,reason:collides?'slug-collision':'outside-ancestor-window'});
+   }catch(err){console.warn(`Could not check PR #${item.number} for a superseded claim:`,safeError(err));}
+  }
  }
  return notified;
 }
@@ -898,9 +953,20 @@ export async function finishOpenV5Rejection({record,report,check,complete}){
  return complete(false);
 }
 
+// The journal saves acceptedAt atomically with the hash. Even an older worker can
+// finish this report without knowing about an extra field that needs clearing.
+export function openCreditDueAt(report){
+ const merge=report?.transactions?.merge;
+ if(!merge?.hash||merge.receipt||merge.failedReceipt||report.blockedConsensus||!['provisional','approved'].includes(report.status))return;
+ const accepted=Date.parse(merge.acceptedAt);
+ if(Number.isFinite(accepted))return accepted+STUDIO_FINALITY_WINDOW_MS+WINDOW_MARGIN_MS;
+ const deferred=Date.parse(merge.finalityDeferredAt);
+ if(Number.isFinite(deferred))return deferred;
+}
+
 /** Exact index.json entry for one open report (shared by the worker and the impact drain). */
 export function openIndexEntry({report,problem,claim,id,commentId,reportPath=`reports/${id}.json`}){
- const d=problem.deployment;
+ const d=problem.deployment,creditDueAt=openCreditDueAt(report);
  return {
   id,contract:d.contract,chainId:d.chainId,repository:d.repository,
   pr:claim.pr,head:claim.head,wallet:claim.wallet,policy:claim.policy,protocolCommit:claim.protocol_commit,
@@ -912,7 +978,9 @@ export function openIndexEntry({report,problem,claim,id,commentId,reportPath=`re
   impactReserve:report.record?.impact_reserve,reserveReturned:report.record?.reserve_returned,reserveSettled:report.record?.reserve_settled,
   impact:report.impact?Object.fromEntries(['downstream','status','budget','band_points','paid_points','returned_points','allocations','reason'].map(key=>[key,report.impact[key]])):null,
   dependencies:report.record?.evidence?.dependencies||[],report:reportPath,run:report.run,updatedAt:report.updatedAt,commentId,
-  needsResume:!report.completedAt&&!report.blockedConsensus&&!terminal.has(report.status)&&report.status!=='dependency-audit-pending',
+  ...(report.registrationPendingSince?{registrationPendingSince:report.registrationPendingSince}:{}),
+  ...(creditDueAt!==undefined?{creditDueAt,...(report.transactions.merge.finalityDeferredAt?{creditFinalityDeferred:true}:{})}:{}),
+  needsResume:!report.completedAt&&!report.blockedConsensus&&!report.operatorStop&&!terminal.has(report.status)&&report.status!=='dependency-audit-pending',
  };
 }
 
@@ -920,17 +988,25 @@ export function openIndexEntry({report,problem,claim,id,commentId,reportPath=`re
 // and may call it again on a fresh read when its write was refused.
 export async function writeOpenReport({report,problem,claim,id,commentId,getFile,putFile,updateIndex}){
  const d=problem.deployment,reportPath=`reports/${id}.json`;
- await putFile(reportPath,report);
- const apply=index=>{
+ let written;
+ const appliesToClaim=entry=>entry.id===id&&openIndexScope(entry,d);
+ const apply=async(index,retried=false)=>{
   if(!Array.isArray(index.entries))throw Error('Malformed evidence index');
+  // Take the index base before the report write. Even a faster writer with a slow
+  // clock must now conflict if it advances this claim between the two writes.
+  if(!retried)written=await putFile(reportPath,report);
+  if(index.entries.some(entry=>appliesToClaim(entry)&&(retried||Date.parse(entry.updatedAt)>Date.parse(report.updatedAt)))){
+   const current=await getFile(reportPath,{shaOnly:true});
+   if(!current||current.sha!==written?.content?.sha)throw new EvidenceChangedElsewhere();
+  }
   index.mode='live-github-studio';
   index.deployment=Object.fromEntries(['protocolVersion','contract','problem','repository','branch','chainId','windowSeconds'].map(key=>[key,d[key]]));
-  index.entries=index.entries.filter(entry=>entry.id!==id||!openIndexScope(entry,d));
+  index.entries=index.entries.filter(entry=>!appliesToClaim(entry));
   index.entries.unshift(openIndexEntry({report,problem,claim,id,commentId,reportPath}));
  };
  if(updateIndex){await updateIndex(apply);return;}
  const index=(await getFile('index.json'))?.data||{entries:[]};
- apply(index);
+ await apply(index);
  await putFile('index.json',index);
 }
 
@@ -960,6 +1036,10 @@ export function recordStageTiming(report,stage,timing,startedAt,endedAt=Date.now
  const span=(from,to)=>Number.isFinite(from)&&Number.isFinite(to)&&to>=from?to-from:undefined;
  const entry={at:new Date(startedAt).toISOString(),totalMs:span(startedAt,endedAt),
   scanMs:span(timing.scanStartedAt,timing.scanEndedAt),sendMs:span(timing.scanEndedAt,timing.sentAt),
+  // Where sendMs goes: reads and the intent save before signing, signing and the send itself,
+  // then the save of the hash. Studio's own time starts at the broadcast.
+  intentMs:span(timing.scanEndedAt,timing.intentSavedAt),broadcastMs:span(timing.intentSavedAt,timing.broadcastAt),
+  hashSaveMs:span(timing.broadcastAt,timing.sentAt),
   finalityMs:span(timing.sentAt??timing.scanEndedAt??startedAt,timing.finalizedAt),
   acceptedMs:span(timing.sentAt??timing.scanEndedAt??startedAt,timing.acceptedAt)};
  report.timings={...(report.timings&&typeof report.timings==='object'&&!Array.isArray(report.timings)?report.timings:{}),
@@ -972,9 +1052,9 @@ export function recordStageTiming(report,stage,timing,startedAt,endedAt=Date.now
  * has elapsed. Windows still running are skipped (never slept on). Each entry
  * is isolated; a failure leaves it needsResume for the normal resume path.
  */
-export async function drainElapsedCreditedImpacts({github,problem,native,executor,getFile,putFile,updateIndex,skipId,maxDrain=4,
- transact=journaledTransaction,now=Date.now,runUrl,syncComments=true,waitWindow}){
- const d=problem.deployment,settled=[];
+export async function drainElapsedCreditedImpacts({github,problem,native,executor,getFile,loadReport=getFile,putFile,updateIndex,skipId,maxDrain=4,
+ transact=journaledTransaction,env=process.env,now=Date.now,runUrl,syncComments=true,waitWindow}){
+ const d=problem.deployment,settled=[],receiptForm=reportReceiptForm(env);
  const index=(await getFile('index.json'))?.data;
  if(!Array.isArray(index?.entries))return settled;
  const due=index.entries.filter(entry=>openIndexScope(entry,d)&&entry.id!==skipId&&entry.status==='credited'&&
@@ -983,10 +1063,10 @@ export async function drainElapsedCreditedImpacts({github,problem,native,executo
  for(const entry of due){
   try{
    const reportPath=`reports/${entry.id}.json`;
-   const otherReport=(await getFile(reportPath))?.data;
+   const otherReport=(await loadReport(reportPath))?.data;
    const claim=otherReport?.claim?.claim;
    if(!otherReport||otherReport.id!==entry.id||otherReport.commentId!==entry.commentId||otherReport.status!=='credited'||
-    otherReport.completedAt||!claim||otherReport.contract!==d.contract||otherReport.chainId!==d.chainId||
+    otherReport.completedAt||otherReport.operatorStop||!claim||otherReport.contract!==d.contract||otherReport.chainId!==d.chainId||
     otherReport.repository!==d.repository||typeof otherReport.evidenceJSON!=='string'||
     !otherReport.transactions||typeof otherReport.transactions!=='object')continue;
    const candidate={id:entry.id,commentId:entry.commentId,createdAt:otherReport.commentCreatedAt,claim,envelope:otherReport.claim};
@@ -994,7 +1074,7 @@ export async function drainElapsedCreditedImpacts({github,problem,native,executo
    const liveImpact=await native('get_impact',[entry.id]);
    const elapsed=liveImpact?.status==='provisional'&&impactElapsed(liveImpact,now());
    if(!(liveImpact?.status==='settled'||elapsed))continue;
-   const priorUpdatedAt=otherReport.updatedAt,trackingState={trackingCommentId:null,lastBody:null};
+   const priorUpdatedAt=otherReport.updatedAt,trackingState={report:otherReport,lastBody:null};
    async function save(){
     otherReport.updatedAt=new Date(now()).toISOString();
     if(runUrl)otherReport.run=runUrl;
@@ -1005,9 +1085,19 @@ export async function drainElapsedCreditedImpacts({github,problem,native,executo
      catch(error){console.warn('Could not sync PR tracking comment:',safeError(error));}
     }
    }
-   const tx=async(stage,method,args,recoverOnly=false)=>(await transact({client:executor,address:d.contract,sender:d.executor,
-    method,args,independent:method==='review_impact',recoverOnly,transactions:otherReport.transactions,stage,save,
-    staleIntentAt:priorUpdatedAt,notBefore:claimHistoryBound(otherReport.commentCreatedAt)})).hash;
+   async function tx(stage,method,args,recoverOnly=false){
+    try{
+     return (await transact({client:executor,address:d.contract,sender:d.executor,method,args,independent:method==='review_impact',
+      recoverOnly,transactions:otherReport.transactions,stage,save,receiptForm,staleIntentAt:priorUpdatedAt,
+      notBefore:claimHistoryBound(otherReport.commentCreatedAt)})).hash;
+    }catch(error){
+     if(error.code==='STUDIO_NONCE_UNRESOLVED'){
+      otherReport.blockedConsensus=true;otherReport.operatorStop={stage};otherReport.error=safeError(error);
+      await save();
+     }
+     throw error;
+    }
+   }
    async function recordState({settledImpact}={}){
     const record=requireOpenRecord(await native('get',[entry.id]),otherReport.evidenceJSON,{settledImpact,protocolVersion:d.protocolVersion});
     otherReport.record=record;otherReport.status=record.status;
@@ -1031,17 +1121,20 @@ export async function drainElapsedCreditedImpacts({github,problem,native,executo
  return settled;
 }
 
-export function createOpenOperatorClients(d,env=process.env){
+export function createOpenOperatorClients(d,env=process.env,observeRpc){
  const verifierKey=env.VERIFIER_SIGNING_KEY,executorKey=env.EXECUTOR_SIGNING_KEY;
  if(!verifierKey||!executorKey||createAccount(verifierKey).address.toLowerCase()!==d.verifier.toLowerCase()||
   createAccount(executorKey).address.toLowerCase()!==d.executor.toLowerCase())throw Error('Wrong enrolled operator');
  const verifier=clientFor(verifierKey),executor=clientFor(executorKey);
  // Pace every contract read (keyed: 100 ms, anonymous: 3 s, with -32029 retry);
  // verifier and executor write signing stay on the unwrapped clients.
- const reader=withStudioBatchPacing(executor);
+ // Counting requests is for the step log only: it must never stop a job.
+ let rpc;
+ try{rpc=observeRpc?.(executor[STUDIO_CLIENT_ENDPOINT]);}catch{}
+ const reader=withStudioBatchPacing(executor,{intervalMs:studioReadInterval(env),runRequest:rpc?.asReader});
  const native=(method,args)=>read(reader,d.contract,method,args);
  const nativeAccepted=(method,args)=>readAccepted(reader,d.contract,method,args);
- return {verifier,executor,reader,native,nativeAccepted};
+ return {verifier,executor,reader,native,nativeAccepted,rpc};
 }
 
 let nextClaimOptions;
@@ -1054,6 +1147,7 @@ async function main(){
  const options=nextClaimOptions||{};
  nextClaimOptions=undefined;
  const env=options.env||process.env;
+ const receiptForm=reportReceiptForm(env);
  const protocolRoot=options.protocolRoot||env.OPEN_MATH_VERIFIER_DIR||PROTOCOL_ROOT;
  const loaded=options.problem||loadWorkflowOpenProblem(env),d=loaded.deployment;
  const rawCommentId=options.commentId??env.CLAIM_COMMENT_ID;
@@ -1064,9 +1158,8 @@ async function main(){
  // The previous policy is acceptable for registration only while the chain's grace window is open.
  const problem=Object.hasOwn(loaded,'gracePolicy')?loaded:await withPolicyGrace(loaded,(method,args)=>native(method,args));
  const github=options.github||new GitHub({repository:d.repository,token:env.GITHUB_TOKEN});
- // Current blob sha (null: absent) of each report this run last read or wrote, so a write
- // needs no read first. Never kept for index.json, which only updateIndex writes from memory.
- const blobShas=new Map();
+ // Only loading a report for editing or saving it establishes its write base.
+ const blobShas=new Map(),unconfirmed=new Set(),attempts=new Map();
  let comment,candidate;
  try{comment=await serviceStep('GitHub claim lookup',()=>github.request(`/issues/comments/${commentId}`));}
  catch(error){if(error.message!=='GitHub 404')throw error;}
@@ -1087,9 +1180,12 @@ async function main(){
  const pr=await serviceStep('GitHub pull request lookup',()=>github.pr(claim.pr));
  if(!candidate.recoveryOnly)requireClaimAuthor(candidate,comment,pr,d);
 
- async function getFile(file){
-  const found=await serviceStep('GitHub evidence read for '+file,()=>readEvidenceFile(github,file));
-  if(file!=='index.json')blobShas.set(file,found?found.sha:null);
+ async function getFile(file,options){
+  return serviceStep('GitHub evidence read for '+file,()=>readEvidenceFile(github,file,options));
+ }
+ async function loadReport(file){
+  const found=await getFile(file);
+  blobShas.set(file,found?.sha??null);
   return found;
  }
  function writeEvidence(file,bytes,sha){
@@ -1101,19 +1197,48 @@ async function main(){
  }
  async function putFile(file,data){
   const bytes=serializeEvidenceFile(file,clean(data));
-  for(let retried=false;;retried=true){
-   const sha=blobShas.has(file)?blobShas.get(file):(await getFile(file))?.sha;
+  if(file==='index.json')return writeEvidence(file,bytes,(await getFile(file))?.sha);
+  if(!blobShas.has(file))throw Error('Missing evidence write base');
+  // If both a response and its readback were lost, establish which write landed
+  // before saving a later journal change against it.
+  const sent=gitBlobSha(bytes);
+  if(!attempts.has(file))attempts.set(file,new Set());
+  const attempted=attempts.get(file);
+  if(unconfirmed.has(file)){
+   const remote=(await getFile(file,{shaOnly:true}))?.sha??null;
+   if(attempted.has(remote))blobShas.set(file,remote);
+   else if(remote!==blobShas.get(file))throw new EvidenceChangedElsewhere();
+   unconfirmed.delete(file);
+  }
+  let held=blobShas.get(file);
+  let firstConflict;
+  for(;;){
    try{
-    const response=await writeEvidence(file,bytes,sha);
-    // A response without a sha (never from GitHub) means: read before the next write.
-    if(file!=='index.json'&&BLOB_SHA.test(response?.content?.sha??''))blobShas.set(file,response.content.sha);
-    else blobShas.delete(file);
-    return response;
+    attempted.add(sent);
+    const response=await writeEvidence(file,bytes,held);
+    const sha=response?.content?.sha??gitBlobSha(bytes);
+    blobShas.set(file,sha);
+    return {content:{sha}};
    }catch(error){
-    blobShas.delete(file);
-    // The worker owns its report, so after a refused write it overwrites the current blob, as
-    // it always did. An index written here has no change to re-apply, so it is never retried.
-    if(retried||file==='index.json'||!evidenceWriteConflict(error))throw error;
+    const conflict=evidenceWriteConflict(error);
+    if(!conflict&&!temporaryResearchFailure(error))throw error;
+    if(!conflict)unconfirmed.add(file);
+    const remote=(await getFile(file,{shaOnly:true}))?.sha??null;
+    unconfirmed.delete(file);
+    if(remote===sent&&(!conflict||remote!==held)){
+     blobShas.set(file,sent);
+     return {content:{sha:sent}};
+    }
+    if(remote!==held){
+     if(!attempted.has(remote))throw new EvidenceChangedElsewhere();
+     // A delayed PUT can land after its readback. GitHub checks its base sha, so an
+     // older PUT cannot overwrite a later save that has already advanced the file.
+     blobShas.set(file,remote);
+     held=remote;
+     if(conflict){firstConflict=undefined;continue;}
+    }
+    if(!conflict||firstConflict)throw firstConflict??error;
+    firstConflict=error;
    }
   }
  }
@@ -1127,7 +1252,7 @@ async function main(){
    let sha,index;
    if(last){sha=last.sha;index=JSON.parse(last.json);}
    else{const found=await getFile('index.json');sha=found?.sha;index=found?.data||{entries:[]};}
-   apply(index);
+   await apply(index,retried);
    const bytes=serializeEvidenceFile('index.json',clean(index));
    try{
     const response=await writeEvidence('index.json',bytes,sha);
@@ -1141,7 +1266,7 @@ async function main(){
   }
  }
  const reportPath=`reports/${id}.json`;
- const savedReport=(await getFile(reportPath))?.data;
+ const savedReport=(await loadReport(reportPath))?.data;
  // The substitute carries the same id, comment time and signed envelope as the comment's claim.
  candidate=await releaseOnlyForFencedClaim({candidate,report:savedReport,retryHash:rawRetryHash,explicit:dispatchedCommentId(env)===commentId,
   selectRelease:()=>selectOpenRecoveryClaim({github,problem,commentId,readEvidence:async file=>(await getFile(file))?.data})});
@@ -1159,7 +1284,12 @@ async function main(){
  if(!exactOpenReport(candidate,report,d)||!report.transactions||typeof report.transactions!=='object'||
   Array.isArray(report.transactions))throw Error('Report binding mismatch');
  if(terminal.has(report.status)||(report.status==='rejected'&&report.completedAt))throw Error('This exact claim has a terminal outcome');
- const trackingState={trackingCommentId:null,lastBody:null};
+ if(legacyRegistrationFence(report)){
+  // Clear the obsolete fence before any save can add a receipt and hide its old signature.
+  report.registrationPendingSince=Number.isFinite(Date.parse(report.updatedAt))?report.updatedAt:new Date().toISOString();
+  delete report.blockedConsensus;
+ }
+ const trackingState={report,lastBody:null};
  // The report as this run's last successful save wrote it, minus updatedAt and run. Null
  // before the first save and after any failed one, since a failed save may have written
  // part of its state (say the report but not the index): the next save then always writes.
@@ -1196,6 +1326,7 @@ async function main(){
  }
  const walletSubmitted=await prepareWalletWork({intake:options.intake||walletIntake(problem,reader),candidate,report,requestedRetry,
   newReport:!savedReport,save,verifyLedger:()=>requireOpenNative(problem,reader)});
+ let verifiedRegistration;
  async function tx(stage,client,method,args,recoverOnly=false,{final=false}={}){
   async function publishReview(){
    const hash=report.transactions[stage]?.hash;
@@ -1220,53 +1351,116 @@ async function main(){
    }
   }
   const transact=method==='adjudicate'?journaledReview:journaledTransaction;
-  const saved=report.transactions[stage];
+  const saved=report.transactions[stage],pendingMerge=stage==='merge'&&Boolean(saved?.acceptedAt||saved?.finalityDeferredAt);
   const timing={},startedAt=Date.now();
   // `final` calls decide a release or a recovery: they never return at ACCEPTED.
-  const early=!final&&accepted.early(method);
+  // A merge may yield only on its first send, after all earlier stages have settled.
+  const earlyMerge=method==='confirm_merge'&&creditAfterFinality&&!saved&&!recoverOnly;
+  const early=!final&&(earlyMerge||accepted.early(method));
   try{
    const result=await transact({
     client,address:d.contract,sender:client===verifier?d.verifier:d.executor,method,args,
-    independent:['adjudicate','review_impact'].includes(method),recoverOnly,transactions:report.transactions,stage,save:saveTransaction,
+    independent:['adjudicate','review_impact'].includes(method),recoverOnly,transactions:report.transactions,stage,save:saveTransaction,receiptForm,
     retryHash:method==='adjudicate'&&!recoverOnly?requestedRetry:undefined,staleIntentAt:priorUpdatedAt,
+    deferPendingRegistration:method==='register'&&Boolean(report.registrationPendingSince),
+    trackPendingMerge:method==='confirm_merge'&&d.protocolVersion===6,
+    deferPendingMerge:method==='confirm_merge'&&Boolean(saved?.finalityDeferredAt),
     notBefore:claimHistoryBound(createdAt),timing,...(early?{acceptAccepted:true}:{}),
    });
-   if(early)accepted.note(stage,{client,method,args},result);
+   if(stage==='register'&&result.receipt){
+    verifiedRegistration=result;
+    if(report.registrationPendingSince){
+     delete report.registrationPendingSince;
+     if(!releaseOnly||report.operatorStop){delete report.blockedConsensus;delete report.error;}
+    }
+   }
+   if(report.operatorStop?.stage===stage){
+    delete report.operatorStop;delete report.blockedConsensus;delete report.error;
+   }
+   if(earlyMerge&&result.acceptedReceipt)return {creditPending:true};
+   if(stage==='merge'){
+    needsMergeReceipt=false;
+    if(saved?.finalityDeferredAt){
+     delete saved.finalityDeferredAt;
+     delete report.error;
+    }
+   }
+   if(early&&!earlyMerge)accepted.note(stage,{client,method,args},result);
    return result.hash;
+  }catch(error){
+   if(pendingMerge&&blockedOpenConsensus(error)){
+    delete saved.acceptedAt;
+    delete saved.finalityDeferredAt;
+    if(report.timings?.merge)delete report.timings.merge.acceptedMs;
+   }
+   if(stage==='register'&&(error instanceof FinalizedExecutionError||
+    ['STUDIO_REGISTER_DECIDED','STUDIO_REGISTER_UNEXECUTED'].includes(error.code)))verifiedRegistration=error;
+   throw error;
   }finally{
    // A stage that already held its receipt, or the same accepted transaction, is only
    // re-verified: keep its first timing. A retry that replaced the transaction is timed afresh.
-   const known=Boolean(saved?.receipt)||(Boolean(saved?.acceptedAt)&&report.transactions[stage]?.hash===saved.hash);
+   const known=Boolean(saved?.receipt)||((pendingMerge||Boolean(saved?.acceptedAt))&&report.transactions[stage]?.hash===saved.hash);
    if(!known)recordStageTiming(report,stage,timing,startedAt);
   }
  }
  async function check(name,conclusion,title,summary,externalId){
+  const evidence=name==='open-mathematics/evidence',appId=evidence?d.verifierAppId:d.appId;
+  const marker=report.evidenceCheck,output={title,summary:summary.slice(0,60000)};
+  if(evidence&&conclusion==='success'&&marker?.head===claim.head&&marker.conclusion===conclusion&&marker.externalId===externalId){
+   // A different claim on this head may have replaced the check. Restore it if it is gone.
+   try{
+    const latest=latestCheck(await github.checks(claim.head,name),{head:claim.head,name,appId});
+    if(latest&&latest.id===marker.id&&latest.status==='completed'&&latest.conclusion===conclusion&&latest.external_id===externalId&&
+     latest.output?.title===output.title&&latest.output.summary===output.summary)return;
+   }catch{
+    // If the lookup fails, publish through the usual checked POST.
+   }
+  }
   const result=await github.request('/check-runs',{method:'POST',body:{
-   name,head_sha:claim.head,status:'completed',conclusion,external_id:externalId,
-   output:{title,summary:summary.slice(0,60000)},
+   name,head_sha:claim.head,status:'completed',conclusion,external_id:externalId,output,
   }});
-  if(result.app?.id!==(name==='open-mathematics/evidence'?d.verifierAppId:d.appId))throw Error('Wrong check publisher');
+  if(result.app?.id!==appId)throw Error('Wrong check publisher');
+  if(evidence&&conclusion==='success'&&positiveId(result.id))report.evidenceCheck={id:result.id,head:claim.head,conclusion,externalId};
  }
  const pipeline=d.protocolVersion===6&&(options.pipeline??openPipelineEnabled(env))===true;
- let windowDeferred;
+ let windowDeferred,creditPending=false;
  // Off unless OPEN_WORKER_ACT_ON_ACCEPTED is set. A retry and a recovery pass never use it.
+ const actOnAccepted=pipeline&&typeof nativeAccepted==='function'&&(options.actOnAccepted??openActOnAcceptedEnabled(env))===true&&
+  !requestedRetry&&!candidate.recoveryOnly;
+ const creditAfterFinality=actOnAccepted&&/^(1|true|on)$/i.test(String(env.OPEN_WORKER_CREDIT_AFTER_FINALITY??'').trim());
+ // A restart can first see the credited native record before the journal has its receipt.
+ const priorMerge=report.transactions.merge;
+ const resumeMerge=d.protocolVersion===6&&Boolean(priorMerge&&(!priorMerge.receipt||!report.outcome));
+ let needsMergeReceipt=resumeMerge;
  const accepted=openAcceptedStages({
-  enabled:pipeline&&typeof nativeAccepted==='function'&&(options.actOnAccepted??openActOnAcceptedEnabled(env))===true&&
-   !requestedRetry&&!candidate.recoveryOnly,
+  enabled:actOnAccepted,
   finalize:(stage,call)=>tx(stage,call.client,call.method,call.args,true,{final:true})});
  // Log which accepted claims the jury could not see, so the exposure can be audited.
  const noteInFlightAtAdjudication=record=>noteOpenInFlightAtAdjudication({report,record,deployment:d,id,retry:requestedRetry,
   readIndex:async()=>(await getFile('index.json'))?.data});
  async function waitWindow(record){
-  const deadline=Number(record.deadline)*1000+1500;
+  const deadline=Number(record.deadline)*1000+WINDOW_MARGIN_MS;
   if(!Number.isSafeInteger(deadline))throw Error('Invalid native deadline');
   while(Date.now()<=deadline)await sleep(Math.min(5000,Math.max(500,deadline-Date.now())));
  }
  let evidenceValidated=false,finalizedCheck;
+ const mergeJournal={
+  ownsMerge:(approved,pr)=>ownsOpenMerge(report,approved,pr),
+  beforeMerge:async({head,base})=>{
+   report.mergeIntent={head,base,at:new Date().toISOString()};
+   await save();
+  },
+  // The published check is also on GitHub, bound to the native receipt. A fresh pass
+  // can publish it again. Only the durable intent allows recovery of a missing commit.
+  finalizedCheck:async check=>{finalizedCheck=check;report.finalizedCheck=check;await save();},
+  record:async(_,sha)=>{report.mergeCommit=sha;await save();},
+ };
  const completeContribution=(deferredImpact=false)=>completeOpenContribution({report,claim,native,save,github,problem,deferredImpact,readEvidence:async file=>(await getFile(file))?.data});
  async function recordState({settledImpact}={}){
   const acceptedOnly=accepted.pending();
   const record=requireOpenRecord(await (acceptedOnly?nativeAccepted:native)('get',[id]),report.evidenceJSON,{settledImpact,protocolVersion:d.protocolVersion});
+  // The driver recovers the exact merge call before this record can reach a save.
+  if(needsMergeReceipt&&record.status==='credited')return record;
   report.record=record;
   report.status=record.status;
   // The saved record and status come from accepted state until a later read of finalized state.
@@ -1382,15 +1576,18 @@ async function main(){
     const chain=new StudioAuthorityV6({client:executor,contract:d.contract,chainId:d.chainId,
      policy:problem.policyHash,priorPolicies:d.priorPolicyHashes??[],registry,github,appId:d.appId,verifierAppId:d.verifierAppId,branch:d.branch});
     chain.confirmMerge=async(_,head,merge)=>tx('merge',executor,'confirm_merge',[id,head,merge],current.status==='credited');
-    return executeDecision({id,chain,github,evidenceCheck:'open-mathematics/evidence',journal:{
-     finalizedCheck:async check=>{finalizedCheck=check;report.finalizedCheck=check;await save();},
-     record:async(_,sha)=>{report.mergeCommit=sha;await save();},
-    }});
+    return executeDecision({id,chain,github,evidenceCheck:'open-mathematics/evidence',journal:mergeJournal});
    };
-   const outcome=await runOpenV6Decision({id,report,claim,native,tx:executorTx,recordState,waitWindow,github,expireIfStale,mergeAccepted,
-    deferWindow:pipeline,beforeAdjudicate:noteInFlightAtAdjudication,settle:()=>accepted.settle(),
+   const outcome=await runOpenV6Decision({id,report,claim,native,tx:executorTx,initialRecord:record,recordState,waitWindow,github,expireIfStale,mergeAccepted,
+    deferWindow:pipeline,resumeMerge,beforeAdjudicate:noteInFlightAtAdjudication,settle:()=>accepted.settle(),
     reconcileImpact:current=>reconcileOpenImpact({id,record:current,report,native,waitWindow,recordState,save,tx:executorTx,witness:report.evidenceJSON,deferWindow:!impactResumeOnly})});
    record=outcome.record;
+   if(outcome.creditPending){
+    creditPending=true;
+    delete report.error;delete report.temporaryFailure;delete report.blockedConsensus;
+    await save();
+    return;
+   }
    if(outcome.windowDeferred){
     windowDeferred=await deferOpenChallengeWindow({report,record,save});
     console.log('Challenge window open until',new Date(Number(record.deadline)*1000).toISOString()+'; merge deferred to a later pass under this lock.');
@@ -1414,7 +1611,7 @@ async function main(){
    if(record.status==='provisional'){
     const current=await github.pr(claim.pr);
     if(await expireIfStale(current))throw Error('Stale PR expired without locking the statement');
-    if(current.merged===true)throw Error('PR merged before this claim was approved');
+    if(current.merged===true)throw new CanonicalMergeMismatch('PR merged before this claim was approved');
     await tx(`finalize-r${record.round}`,executor,'finalize',[id,Number(record.round)]);
     record=await recordState();
    }
@@ -1436,10 +1633,7 @@ async function main(){
    const chain=new StudioAuthority({client:executor,contract:d.contract,chainId:d.chainId,
     policy:problem.policyHash,registry,github,appId:d.appId,verifierAppId:d.verifierAppId,branch:d.branch});
    chain.confirmMerge=async(_,head,merge)=>tx('merge',executor,'confirm_merge',[id,head,merge],record.status==='credited');
-   report.outcome=await executeDecision({id,chain,github,evidenceCheck:'open-mathematics/evidence',journal:{
-    finalizedCheck:async check=>{finalizedCheck=check;report.finalizedCheck=check;await save();},
-    record:async(_,sha)=>{report.mergeCommit=sha;await save();},
-   }});
+   report.outcome=await executeDecision({id,chain,github,evidenceCheck:'open-mathematics/evidence',journal:mergeJournal});
    record=await recordState();
    const impact=await reconcileOpenImpact({id,record,report,native,waitWindow,recordState,save,deferWindow:!impactResumeOnly,
     tx:(stage,method,args,recoverOnly)=>tx(stage,executor,method,args,recoverOnly)});
@@ -1451,43 +1645,86 @@ async function main(){
  }
  try{await processPrimary();}
  catch(error){
+  if(error instanceof EvidenceChangedElsewhere)throw error;
   let failure=safeError(error),cause=error;
   // Recovery below reads the record and may release the claim: finalized state only.
   if(accepted.pending()){
    try{await accepted.settle();}
    catch(settleError){
+    if(settleError instanceof EvidenceChangedElsewhere)throw settleError;
     failure+='\nAccepted transaction did not finalize as accepted: '+safeError(settleError);
     // A registration that failed after all decides the outcome, whatever failed first.
-    if(settleError instanceof FinalizedExecutionError&&settleError.stage==='register')cause=settleError;
+    if(settleError===verifiedRegistration)cause=settleError;
    }
   }
   accepted.abandon();
   // The saved record may come from accepted state. Confirm it from finalized state, or
   // drop it when the registration finalized as failed (a successful appeal executes an
   // accepted transaction again), so the report says what it would say with the switch off.
-  if(await settleOpenAcceptedRecord({report,readFinal:recordState,save}).catch(readError=>{
+  if(await settleOpenAcceptedRecord({report,readFinal:recordState,save,
+   address:d.contract,sender:d.verifier,verified:verifiedRegistration,receiptForm,onDropped:error=>{cause=error;},
+   readRegistration:hash=>retry(()=>verifier.getTransaction({hash}))}).catch(readError=>{
+   if(readError instanceof EvidenceChangedElsewhere)throw readError;
    failure+='\nFinalized record: '+safeError(readError);return 'unread';
   })==='dropped')console.warn('Registration did not finalize as accepted; the accepted record was dropped.');
+  if(cause.code==='STUDIO_MERGE_AWAITING_FINALITY'){
+   report.transactions.merge.finalityDeferredAt??=new Date().toISOString();
+   report.error=safeError(cause);
+   delete report.temporaryFailure;delete report.blockedConsensus;
+   await save();
+   console.warn('Merge confirmation deferred:',report.error);
+   return {id,commentId,status:report.status,deferred:true};
+  }
+  if(cause.code==='STUDIO_REGISTER_DECIDED'||cause.code==='STUDIO_NONCE_UNRESOLVED'||cause instanceof CanonicalMergeMismatch){
+   const registration=cause.code==='STUDIO_REGISTER_DECIDED';
+   if(registration)report.registrationPendingSince??=new Date().toISOString();
+   const needsOperator=!registration||Date.now()-Date.parse(report.registrationPendingSince)>=REGISTRATION_WAIT_MS;
+   if(needsOperator)report.operatorStop={stage:registration?'register':cause.stage??'merge'};
+   report.blockedConsensus=needsOperator||(releaseOnly&&report.blockedConsensus===true);
+   report.status=registration?'registration-pending':openClaimFailureOutcome(report,cause).status;
+   const detail=registration&&!needsOperator?failure:safeError(cause);
+   report.error=registration&&needsOperator?'Registration still awaits finality. Inspect the saved hash in Studio. '+detail:detail;
+   report.temporaryFailure=false;
+   await save();
+   console.warn('Claim deferred:',report.error);
+   return {id,commentId,status:report.status,deferred:true};
+  }
+  if(cause===verifiedRegistration&&cause.code!=='STUDIO_REGISTER_DECIDED'){
+   delete report.registrationPendingSince;delete report.operatorStop;
+  }
+  // While the record is still accepted-only the registration is not final, and the recovery
+  // would wait for the same finality again; the next pass or the release sweep covers it.
   if(!candidate.recoveryOnly&&evidenceValidated&&report.recordAcceptedOnly!==true&&report.record&&
      ['submitted','provisional','challenged','approved'].includes(report.record.status)){
    try{await expireIfStale(await github.pr(claim.pr));}
-   catch(recovery){failure+='\nStale-claim recovery: '+safeError(recovery);}
+   catch(recovery){
+    if(recovery instanceof EvidenceChangedElsewhere)throw recovery;
+    failure+='\nStale-claim recovery: '+safeError(recovery);
+   }
   }
   // Retry publishing the known outcome without recomputing the submitted proof.
   await recordOpenFailure({report,error:cause,failure,save:()=>recoverResearchOperation(save),check,finalizedCheck,releaseOnly:candidate.recoveryOnly===true});
   if(temporaryResearchFailure(cause))throw cause;
   throw Error(failure);
  }
+ if(creditPending)return {id,commentId,status:'credit-pending',dueAt:openCreditDueAt(report)};
  // Settle other merged contributions whose impact window already elapsed.
  // Best effort only: a drain hiccup must never fail the primary claim.
  try{
-  const drained=await drainElapsedCreditedImpacts({github,problem,native,executor,getFile,putFile,updateIndex,skipId:id,
+  const drained=await drainElapsedCreditedImpacts({github,problem,native,executor,getFile,loadReport,putFile,updateIndex,skipId:id,env,
    runUrl:`https://github.com/${d.repository}/actions/runs/${env.GITHUB_RUN_ID}`});
   if(drained.length)console.log('Settled deferred impact reserves:',drained.join(', '));
  }catch(error){console.warn('Could not drain elapsed impact windows:',safeError(error));}
  return {id,commentId,status:report.status,...(windowDeferred?{windowDeferred:true,deadline:windowDeferred.deadline}:{})};
 }
 
-if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
- recoverResearchOperation(main).catch(error=>{console.error(safeError(error));process.exitCode=1;});
+export async function runOpenWorkerStep(run=main){
+ try{await recoverResearchOperation(run);}
+ catch(error){
+  if(error instanceof EvidenceChangedElsewhere)console.warn(error.message);
+  else{console.error(safeError(error));return 1;}
+ }
+ return 0;
 }
+
+if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href)process.exitCode=await runOpenWorkerStep();

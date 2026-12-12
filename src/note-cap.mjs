@@ -57,31 +57,24 @@ export function creditedIndexIds(entries,{inScope=()=>true,limit=CREDITED_INDEX_
 // Confirm each candidate on chain. `skipError` decides which read failures are
 // safe to ignore (for example an unknown id); everything else propagates.
 export async function loadCreditedRecords({ids,readRecord,skipError=()=>false}){
- // Up to CREDITED_READ_CONCURRENCY reads are in flight at once (each costs a network
- // round trip), but the outcome is the one the old one-by-one loop gave: results in
- // `ids` order, and the error of the earliest failing id. Every read settles into its
- // own slot, so a later failure is never left unhandled and a synchronous throw from
- // `readRecord` counts as that read's failure. The bound holds whatever the caller's
- // reader does about pacing: the preflight passes every credited id, not twelve.
- const settled=new Array(ids.length);
- let next=0;
+ // Stop assigning ids on the first fatal error. Let earlier reads finish so
+ // that the caller still gets the earliest failing id in input order.
+ const records=new Array(ids.length);
+ let next=0,failure;
  await Promise.all(Array.from({length:Math.min(CREDITED_READ_CONCURRENCY,ids.length)},async()=>{
-  while(next<ids.length){
+  while(!failure&&next<ids.length){
    const index=next++;
-   try{settled[index]={status:'fulfilled',value:await readRecord(ids[index])};}
-   catch(reason){settled[index]={status:'rejected',reason};}
+   let value;
+   try{value=await readRecord(ids[index]);}
+   catch(error){
+    if(!skipError(error)&&(!failure||index<failure.index))failure={index,error};
+    continue;
+   }
+   records[index]=relatedRecordFromNative(ids[index],value);
   }
  }));
- const records=[];
- for(const [index,outcome] of settled.entries()){
-  if(outcome.status==='rejected'){
-   if(skipError(outcome.reason))continue;
-   throw outcome.reason;
-  }
-  const related=relatedRecordFromNative(ids[index],outcome.value);
-  if(related)records.push(related);
- }
- return records;
+ if(failure)throw failure.error;
+ return records.filter(Boolean);
 }
 
 export function findCreditedNote(records,authorId){

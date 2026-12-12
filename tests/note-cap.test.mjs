@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {abi} from 'genlayer-js';
 import {privateKeyToAccount} from 'viem/accounts';
 import {selectRelatedContributions as workerSelect} from '../github/open-worker.mjs';
 import {CREDITED_INDEX_SCAN_LIMIT,creditedIndexIds,loadCreditedRecords,findCreditedNote,relatedRecordFromNative,selectRelatedContributions,noteAccountLimitMessage,NOTE_LIMIT_WARNING} from '../src/note-cap.mjs';
 import {assertPreflightNoteAllowance,formatPreflightComment} from '../github/open-preflight.mjs';
-import {formatOpenTrackingComment} from '../github/open-worker.mjs';
+import {createOpenOperatorClients,formatOpenTrackingComment,prepareOpenPriorContext} from '../github/open-worker.mjs';
 import {prepareWalletSubmission} from '../public/open/wallet-submission.mjs';
 import tracks from '../public/open/wallet-tracks.json' with {type:'json'};
 import {canonical,message,digest} from '../src/security.mjs';
@@ -208,4 +209,52 @@ test('loadCreditedRecords keeps at most six reads in flight', async()=>{
  },skipError:error=>error.skip===true});
  assert.equal(peak,6);
  assert.equal(seen.length,40);
+});
+
+test('a fatal third read stops the pool before any more ids are issued',async()=>{
+ const ids=Array.from({length:30},(_,i)=>id(i+1));
+ const issued=[],gates=[];
+ const fatal=Error('third id failed'),earlier=Error('second id failed later');
+ const result=loadCreditedRecords({ids,readRecord:got=>{
+  issued.push(got);
+  const gate=Promise.withResolvers();gates.push(gate);return gate.promise;
+ }});
+ assert.deepEqual(issued,ids.slice(0,6));
+ gates[2].reject(fatal);
+ await Promise.resolve();
+ // Any unexpected reads must also settle, so the assertion detects an overrun.
+ gates[1].reject(earlier);
+ for(let i=0;i<ids.length;i++){
+  gates[i]?.resolve(null);
+  await Promise.resolve();
+ }
+ await assert.rejects(result,error=>error===earlier);
+ assert.deepEqual(issued,ids.slice(0,6));
+});
+
+test('six concurrent prior-record reads use the worker anonymous Studio pacer',async t=>{
+ const key='0x'+'12'.repeat(32),signer=privateKeyToAccount(key).address;
+ const deployment={contract:'0x'+'a'.repeat(40),verifier:signer,executor:signer,chainId:61999,repository:'test/problem'};
+ const {native}=createOpenOperatorClients(deployment,{VERIFIER_SIGNING_KEY:key,EXECUTOR_SIGNING_KEY:key});
+ t.mock.timers.enable({apis:['Date','setTimeout'],now:0});
+ const starts=[],requests=[];
+ t.mock.method(globalThis,'fetch',async(_url,{body})=>{
+  const req=JSON.parse(body);
+  assert.equal(req.method,'gen_call');
+  starts.push(Date.now());
+  const gate=Promise.withResolvers();requests.push(gate);
+  await gate.promise;
+  return new Response(JSON.stringify({jsonrpc:'2.0',id:req.id,result:'0x'+Buffer.from(abi.calldata.encode({status:'submitted'})).toString('hex')}));
+ });
+ const entries=Array.from({length:6},(_,i)=>({...deployment,id:id(i+1),status:'credited'}));
+ const result=prepareOpenPriorContext({attestation:{evidence:{evidence_kind:'formal'}},candidate:{id:'next'},
+  deployment,entries,native});
+ for(let i=0;i<6;i++){
+  if(i)t.mock.timers.tick(3000);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(starts.length,i+1);
+ }
+ assert.deepEqual(starts,[0,3000,6000,9000,12000,15000]);
+ for(const gate of requests)gate.resolve();
+ assert.deepEqual(await result,[]);
 });

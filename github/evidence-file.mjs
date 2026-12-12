@@ -1,5 +1,10 @@
 import {createHash} from 'node:crypto';
 
+export class EvidenceChangedElsewhere extends Error {
+  constructor(){super('Evidence changed by another writer');}
+}
+export const gitBlobSha=bytes=>createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
+
 export const MAX_EVIDENCE_BYTES=8*1024*1024;
 // Older workers indented each element of Studio's receipt byte arrays.
 const MAX_LEGACY_REPORT_BYTES=16*1024*1024;
@@ -27,13 +32,16 @@ export function serializeEvidenceFile(file,data){
   return compact;
 }
 
-export async function readEvidenceFile(github,file){
+export async function readEvidenceFile(github,file,{shaOnly=false}={}){
   requireEvidence(typeof file==='string'&&FILE.test(file),'invalid evidence path');
   let metadata;
   try{metadata=await github.request(`/contents/${file}?ref=evidence`,{maxResponseBytes:responseLimit(MAX_EVIDENCE_BYTES)});}
   catch(error){if(error.message==='GitHub 404')return null;throw error;}
+  requireEvidence(metadata?.path===file&&SHA.test(metadata.sha||''),'expected evidence path and blob sha');
+  // A conflict needs only the current blob, even if its contents no longer parse.
+  if(shaOnly)return {sha:metadata.sha};
   const maxBytes=CLAIM_REPORT.test(file)?MAX_LEGACY_REPORT_BYTES:MAX_EVIDENCE_BYTES;
-  requireEvidence(metadata?.type==='file'&&metadata.path===file&&SHA.test(metadata.sha||'')&&
+  requireEvidence(metadata.type==='file'&&
     Number.isSafeInteger(metadata.size)&&metadata.size>0&&metadata.size<=maxBytes,
     'regular file with exact path, SHA and bounded size required');
   let blob=metadata;
@@ -51,7 +59,7 @@ export async function readEvidenceFile(github,file){
     'invalid base64 encoding');
   const bytes=Buffer.from(encoded,'base64');
   requireEvidence(bytes.length===metadata.size&&bytes.toString('base64')===encoded,'decoded size or base64 mismatch');
-  requireEvidence(createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex')===metadata.sha,
+  requireEvidence(gitBlobSha(bytes)===metadata.sha,
     'Git blob hash mismatch');
   let data;
   try{data=JSON.parse(new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes));}

@@ -1,6 +1,9 @@
 // Rolling pipeline: a claim's pass ends while its challenge window runs, and the
 // drain starts the next claim and merges each one as its window closes.
 import test from 'node:test';
+import {channel} from 'node:diagnostics_channel';
+import {studioRpcUsage} from '../github/studio-rpc-usage.mjs';
+import {EvidenceChangedElsewhere} from '../github/evidence-file.mjs';
 import assert from 'node:assert/strict';
 import {
  PIPELINE_IDLE_POLL_MS,PIPELINE_LONG_IDLE_MS,PIPELINE_LONG_RUN_MIN_BUDGET_MS,PIPELINE_MAX_CLAIMS,PIPELINE_END_CHECK_MS,pipelineLongRun,pipelineMaxClaims,
@@ -8,7 +11,7 @@ import {
  PIPELINE_MERGE_PASSES,PIPELINE_MERGE_RETRY_MS,PIPELINE_RECONCILE_MS,PIPELINE_SKIP_REFRESH_MS,
  drainOpenClaimPipeline,pipelineCandidateKeys,pipelineClaimKeys,pipelineConflict,
 } from '../github/open-batch-drain.mjs';
-import {HISTORY_BOUND_MARGIN_MS,WINDOW_DEFER_MIN_MS,claimHistoryBound,deferOpenChallengeWindow,formatOpenTrackingComment,inFlightAcceptedIds,noteOpenInFlightAtAdjudication,
+import {HISTORY_BOUND_MARGIN_MS,WINDOW_DEFER_MIN_MS,claimHistoryBound,completeOpenContribution,deferOpenChallengeWindow,formatOpenTrackingComment,inFlightAcceptedIds,noteOpenInFlightAtAdjudication,
  openIndexEntry,openPipelineEnabled,runOpenV6Decision} from '../github/open-worker.mjs';
 
 const MIN=60_000,WINDOW=300_000;
@@ -44,7 +47,7 @@ function decisionHarness({status='submitted',accept=true,deadlineMs,clock=1_000_
   reconcileImpact:async()=>({deferred:false}),
   beforeAdjudicate:async record=>{noted.push(Number(record.round));},
   ...overrides});
- return {state,calls,waits,noted,run,advance:ms=>{clock+=ms;},id};
+ return {state,report,calls,waits,noted,run,advance:ms=>{clock+=ms;},id};
 }
 
 test('with deferral on, a fresh review ends the pass at the verified provisional record without sleeping or merging',async()=>{
@@ -65,6 +68,45 @@ test('with deferral on, a fresh review ends the pass at the verified provisional
  assert.deepEqual(h.calls,['adjudicate','adjudicate:recover','adjudicate:recover','merge']);
  assert.equal(h.waits.length,1);
  assert.deepEqual(h.noted,[0],'a resumed provisional record is not noted again');
+});
+
+test('passing the caller record saves one Studio get and save on start and merge with identical report bytes',async t=>{
+ t.mock.timers.enable({apis:['Date'],now:1_000_000_000});
+ for(const status of ['submitted','provisional']){
+  async function step(reuse){
+   const h=decisionHarness({status,deadlineMs:0}),reads=[],saves=[];
+   const save=async()=>saves.push(JSON.stringify(h.report));
+   const recordState=async()=>{
+    h.report.record=structuredClone(h.state.record);
+    h.report.status=h.report.record.status;
+    reads.push(h.report.status);
+    await save();
+    return h.report.record;
+   };
+   const record=await recordState();
+   const result=await h.run({recordState,deferWindow:true,...(reuse?{initialRecord:record}:{})});
+   if(result.windowDeferred)await deferOpenChallengeWindow({report:h.report,record:result.record,save});
+   else await completeOpenContribution({report:h.report,claim:{wallet:'wallet'},native:async()=>'400',save});
+   return {reads,saves};
+  }
+  const old=await step(false),current=await step(true);
+  assert.deepEqual(current.reads,status==='submitted'?['submitted','provisional']:['provisional','provisional','credited']);
+  assert.deepEqual(old.reads,[status,...current.reads]);
+  assert.deepEqual(old.saves,[old.saves[0],...current.saves]);
+  assert.equal(current.saves.at(-1),old.saves.at(-1));
+ }
+});
+
+test('a stale registered PR after the window is expired before the merge decision',async()=>{
+ const h=decisionHarness({status:'provisional',deadlineMs:0});
+ let expired=0;
+ await assert.rejects(h.run({
+  waitWindow:async()=>{h.calls.push('window');},
+  github:{pr:async()=>({merged:false,state:'closed'})},
+  expireIfStale:async current=>{assert.equal(current.state,'closed');expired++;return true;},
+ }),/Stale PR expired/);
+ assert.equal(expired,1);
+ assert.deepEqual(h.calls,['adjudicate:recover','window']);
 });
 
 test('without the flag the pass waits out the window exactly as before',async()=>{
@@ -291,10 +333,32 @@ function world(specs,{clock=0,inFlight=[]}={}){
      maxOpen=Math.max(maxOpen,open());
      return {status:'provisional',windowDeferred:true};
     }
-    const deadlineMs=reports.get(c.id).record.deadline*1000;
+    const report=reports.get(c.id);
+    if(entry.creditDueAt){
+     events.push(['settle',c.id,clock]);
+     assert.ok(clock>=entry.creditDueAt);
+     if(c.deferCredit&&!report.transactions.merge.finalityDeferredAt){
+      clock++;
+      report.transactions.merge.finalityDeferredAt=new Date(clock).toISOString();
+      entry.creditFinalityDeferred=true;
+      entry.updatedAt=iso(clock);
+      return {status:entry.status,deferred:true};
+     }
+     delete entry.creditDueAt;
+     settle(c,'credited');return {status:'credited'};
+    }
+    const deadlineMs=report.record.deadline*1000;
     assert.ok(clock>=deadlineMs+1500,'a merge pass only starts after the window closed');
     events.push(['merge',c.id,clock,clock-deadlineMs]);
     clock+=c.mergeMs;
+    if(c.creditStatus){
+     const acceptedAt=new Date(clock).toISOString();
+     report.transactions={merge:{hash:'0x'+'c'.repeat(64),acceptedAt}};
+     entry.status=report.status=c.creditStatus;
+     entry.creditDueAt=clock+31_500;
+     entry.updatedAt=iso(clock);
+     return {status:'credit-pending'};
+    }
     if(c.failMerge)throw c.failMerge;
     if(c.challengedOnce){c.challengedOnce=false;openWindow(c,clock+WINDOW);return {status:'provisional',windowDeferred:true};}
     settle(c,c.verdict==='reject'?'rejected':'credited');
@@ -306,9 +370,33 @@ function world(specs,{clock=0,inFlight=[]}={}){
   order:()=>events.map(([kind,id])=>`${kind} ${id}`),statuses:()=>Object.fromEntries(index.map(e=>[e.id,e.status]))};
 }
 
+test('a deferred credit recheck holds conflicts and lets unrelated claims use the last slot',async()=>{
+ const w=world([{creditStatus:'provisional',deferCredit:true},{author:1},{endsAtStart:'rejected'}]);
+ await drainOpenClaimPipeline({...w.options,maxDepth:1});
+ assert.deepEqual(w.order(),['start c1','merge c1','settle c1','start c3']);
+ assert.equal(w.index.find(e=>e.id==='c1').creditFinalityDeferred,true);
+});
+
 test('independent claims overlap their windows and each merges after its own window',async()=>{
  const w=world([{},{},{}]);
- const result=await drainOpenClaimPipeline(w.options);
+ const origin='https://studio.invalid',path='/api';
+ const rpc=studioRpcUsage(origin+path),lines=[];
+ const post=(route=path)=>channel('undici:request:create').publish({request:{method:'POST',origin,path:route}});
+ let paced=0;
+ const result=await drainOpenClaimPipeline({...w.options,github:{usage:()=>({requests:0})},
+  studioUsage:()=>({...rpc.usage(),requests:paced,waitMs:paced*100,rateLimitRetries:0}),
+  log:{log:line=>lines.push(line),warn(){}},
+  executeClaim:call=>rpc.duringStep(async()=>{
+   if(call.candidate){
+    post();
+    await rpc.asReader(async()=>{paced++;post();});
+    post('/another-endpoint');
+   }
+   return w.options.executeClaim(call);
+  }),
+ });
+ assert.ok(lines.includes('Pipeline: start step for claim 102 made 0 GitHub request(s); Studio RPC requests: 1 paced reader, 1 signer; 1 paced call(s) waited 100 ms total, 0 pacer rate-limit retries (-32029).'));
+ assert.ok(lines.includes('Pipeline: merge step for claim 100 made 0 GitHub request(s); Studio RPC requests: 0 paced reader, 0 signer; 0 paced call(s) waited 0 ms total, 0 pacer rate-limit retries (-32029).'));
  assert.equal(result.stopReason,'queue-empty');
  assert.deepEqual(w.order(),['start c1','start c2','start c3','merge c1','merge c2','merge c3']);
  assert.deepEqual(w.statuses(),{c1:'credited',c2:'credited',c3:'credited'});
@@ -550,6 +638,13 @@ test('a temporary service failure stops the pass at once and leaves open windows
  assert.deepEqual(result.outcomes.map(o=>o.status),['window-open','temporary-error']);
  assert.equal(w.statuses().c1,'provisional');
  assert.equal(w.index.find(e=>e.id==='c1').needsResume,true);
+});
+
+test('an evidence conflict defers only that claim step',async()=>{
+ const w=world([{failStart:new EvidenceChangedElsewhere()},{}]);
+ const result=await drainOpenClaimPipeline(w.options);
+ assert.deepEqual(w.order(),['start c1','start c2','merge c2']);
+ assert.deepEqual(result.outcomes.map(o=>o.status),['deferred','window-open','completed']);
 });
 
 test('a claim failure does not stop the pass, and a failed merge pass is not repeated in the same job',async()=>{
@@ -1443,4 +1538,98 @@ test('long job: any reason from endEarly is the stop reason and is named in the 
  assert.equal(result.stopReason,'federation-waiting');
  assert.deepEqual(w.order(),[]);
  assert.ok(lines.some(line=>line.startsWith('Pipeline stops starting claims (federation-waiting)')));
+});
+
+for(const [name,specs,options] of [
+ ['FIFO',[{},{},{}],{}],
+ ['same author',[{},{author:1},{}],{}],
+ ['pending pre-verification',[{},{needsDocker:true},{}],{preverifyPending:async item=>item.id==='c2',awaitingPreverify:async()=>true,preverifyIdleMs:0}],
+ ['short job needs Docker',[{},{needsDocker:true}],{}],
+ ['budget spent',[{reviewMs:45*MIN},{}],{}],
+ ['first step opens no window',[{endsAtStart:'credited'},{}],{}],
+]){
+ test('read-ahead preserves starts, holds, skips and outcomes for '+name,async()=>{
+  async function run(readAhead){
+   const w=world(specs),lines=[];
+   const result=await drainOpenClaimPipeline({...w.options,...options,readAhead,
+    log:{log:s=>{if(!s.includes('read-ahead'))lines.push(s);},warn:s=>lines.push(s)},
+    executeClaim:async args=>{await new Promise(resolve=>setImmediate(resolve));return w.options.executeClaim(args);}});
+   return {result,lines,events:w.events};
+  }
+  assert.deepEqual(await run(true),await run(false));
+ });
+}
+
+test('one speculative scan per eligible step, none past the batch limit, depth or job end',async()=>{
+ for(const [overrides,expected] of [
+  [{maxClaims:2},1],[{maxClaims:1},0],[{maxClaims:1,maxDepth:1},0],[{maxClaims:2,readAhead:false},0],
+  [{longRun:true,endEarly:async()=>'config-changed'},0],[{budgetMs:MIN},0],
+ ]){
+  const w=world([{},{}]),starts=[];
+  await drainOpenClaimPipeline({...w.options,readAhead:true,...overrides,
+   readAheadReads:github=>{starts.push(github);return w.options;}});
+  assert.equal(starts.length,expected);
+ }
+});
+
+test('a speculative hold is private even when the real step leaves the flight unchanged',async()=>{
+ const w=world([{endsAtStart:'credited'},{}]);
+ const log=[],base=w.options.executeClaim;
+ const result=await drainOpenClaimPipeline({...w.options,maxClaims:2,readAhead:true,log:{log:s=>log.push(s),warn:s=>log.push(s)},
+  executeClaim:async args=>{await new Promise(resolve=>setImmediate(resolve));return base(args);}});
+ assert.deepEqual(result.processedIds,[100,101]);
+ assert.ok(!log.some(s=>s.includes('holds claim')));
+});
+
+test('a step that fills the last depth slot starts no speculative scan',async()=>{
+ const w=world([{},{}]),steps=[],tasks=[];
+ await drainOpenClaimPipeline({...w.options,maxClaims:2,maxDepth:1,readAhead:true,
+  executeClaim:async args=>{steps.push(args.candidate?'start':'merge');await new Promise(r=>setImmediate(r));return w.options.executeClaim(args);},
+  readAheadReads:()=>{tasks.push(steps.at(-1));return {...w.options,preverifyPending:async()=>false};}});
+ assert.deepEqual(steps,['start','merge','start','merge']);
+ assert.deepEqual(tasks,['merge']);
+});
+
+for(const readAhead of [false,true])for(const status of ['provisional','approved']){
+ test(`credit pending holds its keys and depth slot (${status}, read-ahead ${readAhead})`,async()=>{
+  const w=world([{creditStatus:status,mergeMs:0},{author:1},{reviewMs:1000},{reviewMs:1000}],{clock:10_000,inFlight:[[0,1000]]});
+  const result=await drainOpenClaimPipeline({...w.options,maxDepth:2,readAhead});
+  assert.equal(result.outcomes[0].status,'credit-pending');
+  assert.deepEqual(w.order().slice(0,3),['merge c1','start c3','settle c1']);
+  assert.equal(w.events[2][2],41_500);
+  assert.ok(w.order().indexOf('start c2')>2);
+  assert.ok(w.order().indexOf('start c4')>2);
+  assert.equal(w.statuses().c1,'credited');
+ });
+}
+
+for(const end of ['queue-empty','time-budget','config-changed']){
+ test('job settles pending credit before ending for '+end,async()=>{
+  const w=world([{creditStatus:'provisional',mergeMs:0}],{clock:10_000,inFlight:[[0,1000]]});
+  const ending=end==='config-changed'?{longRun:true,endCheckMs:0,endEarly:()=>w.events.length?end:null}:
+   end==='time-budget'?{budgetMs:31_500+PIPELINE_MERGE_ALLOWANCE_MS}:{};
+  const result=await drainOpenClaimPipeline({...w.options,...ending,readAhead:true});
+  assert.deepEqual(w.order(),['merge c1','settle c1']);
+  assert.equal(result.stopReason,end);
+  assert.equal(w.events.at(-1)[2],41_500);
+ });
+}
+
+test('job ending below the wait and merge allowance leaves credit for the next job',async()=>{
+ const w=world([{creditStatus:'approved',mergeMs:0}],{clock:10_000,inFlight:[[0,1000]]});
+ const end=await drainOpenClaimPipeline({...w.options,budgetMs:31_500+PIPELINE_MERGE_ALLOWANCE_MS-1});
+ assert.equal(end.stopReason,'time-budget');
+ assert.deepEqual(w.order(),['merge c1']);
+ assert.equal(w.index[0].needsResume,true);
+ const next=await drainOpenClaimPipeline({...w.options,readAhead:true});
+ assert.deepEqual(w.order(),['merge c1','settle c1']);
+ assert.equal(next.outcomes[0].kind,'merge');
+ assert.equal(w.index[0].needsResume,false);
+});
+
+test('an ending job settles pending credit before another due merge uses its allowance',async()=>{
+ const w=world([{creditStatus:'provisional',mergeMs:0},{mergeMs:MIN}],{clock:10_000,inFlight:[[0,1000],[1,2000]]});
+ const end=await drainOpenClaimPipeline({...w.options,longRun:true,endCheckMs:0,endEarly:()=>w.events.length?'config-changed':null});
+ assert.equal(end.stopReason,'config-changed');
+ assert.deepEqual(w.order(),['merge c1','settle c1','merge c2']);
 });

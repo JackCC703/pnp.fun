@@ -2,6 +2,34 @@
   "version": 1,
   "entries": [
     {
+      "date": "2026-12-12",
+      "title": "Credit for a merged contribution can appear about 30 seconds after the merge",
+      "summary": "Rolling out track by track: after your pull request is merged, the worker no longer waits for Studio to finalize the merge confirmation before it moves on to other claims. Points and the credit notice appear once the confirmation is final, usually about 30 seconds later, or at the next worker job if the current one ends first. Nothing is credited from a result that is not final. You do not need to do anything: follow the tracking comment on your pull request.",
+      "tracks": [
+        "verified-ethereum",
+        "keccak-proving",
+        "pq-evm-blueprints",
+        "post-quantum-signatures",
+        "pq-theory",
+        "pq-ratchets"
+      ],
+      "url": "https://ethpq.org/changelog/"
+    },
+    {
+      "date": "2026-12-12",
+      "title": "Evidence reports store a short form of each Studio receipt",
+      "summary": "Rolling out track by track: a claim's report file now keeps a short form of each Studio transaction receipt (transaction hash, addresses, status, result and times) instead of the full receipt. Nothing changes for claims or points. The full receipt, with validator votes and consensus history, stays on Studio under the same transaction hash. Reports written earlier keep their full receipts.",
+      "tracks": [
+        "verified-ethereum",
+        "keccak-proving",
+        "pq-evm-blueprints",
+        "post-quantum-signatures",
+        "pq-theory",
+        "pq-ratchets"
+      ],
+      "url": "https://ethpq.org/changelog/"
+    },
+    {
       "date": "2026-12-11",
       "title": "Finding a bug now counts as a result on pq-evm-blueprints and verified-ethereum",
       "summary": "The objective changed on two tracks so that a Lean-checked counterexample is a credited result. pq-evm-blueprints adds: \"(5) a Lean-checked counterexample (decide/evaluation, minimal concrete input, spec clause in the record) where an EthLib definition disagrees with the spec it formalises (not style, already fixed upstream, or documented as intended)\". verified-ethereum adds: \"(3) a Lean-checked counterexample (decide/evaluation, minimal concrete input, source clause in the record) where a pinned in-scope model disagrees with the code or spec it formalises (not style, already fixed upstream, or documented as intended)\". A counterexample is scored as an ordinary formal result; no milestone is needed. No milestone, ratchet or existing credit changed. Other wording was shortened to fit the 2,000-character limit; on pq-evm-blueprints the rule against consensus-specs/execution-specs/pyspec names or links now applies to theorem statements only, because a counterexample has to cite the clause it contradicts. Policy hashes: pq-evm-blueprints 85fc7bd3727c1e148e5d58bcf5d079527a584ce8cc49814f9f5b868c80b15930 to 77580ddfcdad10983a0187bbc05913dd7728cb05bf148fc46fa6c280e8c1b08b (transaction 0xd00aea57e5ed4bc5f2511b328cd9fd8a5dd738716a5963e3b674b08e6a5a7c58); verified-ethereum 937054a9f8f6d216c5849d3384edb4d6dff1372f60576faa6ba59390caaa4ae1 to 4c12f3a1927907dc5b7c2f3e2a118f92573a3ccdfa3b9efb8fea01a349547e50 (transaction 0x0806d9feb5eb3750119d637c7de434b211e18a68dac4ddaac90fa6a8d6ca9015). Claims signed under the previous policy can be registered for 7 days (read get_policy_grace) and are judged under the new objective. The full old and new objective text is in MuncleUscles/pq-evm-blueprints#777 and MuncleUscles/verified-ethereum#682. Report first: a claim is public the moment its pull request opens, so file a bug with the upstream project before claiming it and put the link in the record; if it could affect a live network, client or deployed contract, use the upstream project's private security channel and do not open a pull request.",

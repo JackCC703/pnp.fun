@@ -108,11 +108,11 @@ export async function readCanonicalTree(github, treeSha) {
 }
 
 /** Recursive tree of an exact commit. */
-export async function readCommitTree(github, commitSha) {
+export async function readCommitTree(github, commitSha, {readCommit = sha => github.commit(sha), readTree = sha => readCanonicalTree(github, sha)} = {}) {
   requireCommit(commitSha, 'tree owner');
-  const commit = await github.commit(commitSha);
+  const commit = await readCommit(commitSha);
   if (commit?.sha !== commitSha || !isCommit(commit.tree?.sha)) throw Error('Immutable commit and tree binding required');
-  return readCanonicalTree(github, commit.tree.sha);
+  return readTree(commit.tree.sha);
 }
 
 /**
@@ -183,10 +183,11 @@ export function addedContributionPaths(baseTree, headTree) {
  *   absent from P, and merge tree == P tree + those two blobs, nothing else.
  * Verification failures throw CanonicalMergeMismatch; API failures propagate.
  */
-export async function verifyCanonicalMergeCommit({github, branch, headSha, baseSha, mergeSha, checkCanonicalBranch = true, allowAncestor = true}) {
+export async function verifyCanonicalMergeCommit({github, branch, headSha, baseSha, mergeSha, checkCanonicalBranch = true, allowAncestor = true,
+ readCommit = sha => github.commit(sha), readTree = sha => readCanonicalTree(github, sha)}) {
   requireCommit(headSha, 'head'); requireCommit(baseSha, 'base'); requireCommit(mergeSha, 'merge');
   const [head, merge, onBranch] = await Promise.all([
-    github.commit(headSha), github.commit(mergeSha),
+    readCommit(headSha), readCommit(mergeSha),
     checkCanonicalBranch ? github.canonicalMerge(branch, mergeSha) : true,
   ]);
   mismatch(onBranch === true, 'Merge commit is not on the canonical branch');
@@ -201,11 +202,11 @@ export async function verifyCanonicalMergeCommit({github, branch, headSha, baseS
   }
   mismatch(allowAncestor && isCommit(parent0Sha), 'Merge commit does not bind the approved base');
   mismatch(await isCanonicalAncestor(github, baseSha, parent0Sha), 'Signed base is not a bounded canonical ancestor of the merge base');
-  const [baseCommit, parent0] = await Promise.all([github.commit(baseSha), github.commit(parent0Sha)]);
+  const [baseCommit, parent0] = await Promise.all([readCommit(baseSha), readCommit(parent0Sha)]);
   mismatch(baseCommit?.sha === baseSha && parent0?.sha === parent0Sha &&
     [head, merge, baseCommit, parent0].every(c => isCommit(c.tree?.sha)), 'Immutable commit and tree bindings required');
   const [headTree, baseTree, parent0Tree, mergeTree] = await Promise.all(
-    [head, baseCommit, parent0, merge].map(c => readCanonicalTree(github, c.tree.sha)));
+    [head, baseCommit, parent0, merge].map(c => readTree(c.tree.sha)));
   const added = addedContributionPaths(baseTree, headTree);
   mismatch(added, 'Approved head must add exactly one record and its matching artifact as new regular files');
   const headMap = entryMap(headTree), parent0Map = entryMap(parent0Tree), mergeMap = entryMap(mergeTree);

@@ -255,11 +255,22 @@ test('only the first review of a freshly registered claim follows from an accept
  const outcome=await mistaken.run();
  assert.equal(outcome.windowDeferred,true);
  assert.equal(mistaken.events.includes('begin_adjudication'),false);
- // A resumed pass that finds the review already open settles before it does anything.
+ // A pass woken while the window is still open ends there again, as the first pass did:
+ // it checks the review transaction and waits for no finality under the lock.
  const resumed=decision({status:'provisional'});
  resumed.state.record.deadline=Math.floor((1_000_000_000+300_000)/1000);
- await resumed.run();
- assert.deepEqual(resumed.events.slice(0,3),['read','settle','read']);
+ assert.equal((await resumed.run()).windowDeferred,true);
+ assert.deepEqual(resumed.events,['read','adjudicate:verify']);
+ // Once the window is too short to defer, the same pass settles before it does anything.
+ const due=decision({status:'provisional'});
+ due.state.record.deadline=Math.floor((1_000_000_000+WINDOW_DEFER_MIN_MS-5000)/1000);
+ await due.run();
+ assert.deepEqual(due.events.slice(0,3),['read','settle','read']);
+ // So does a pass that may not defer at all.
+ const waiting=decision({status:'provisional'});
+ waiting.state.record.deadline=Math.floor((1_000_000_000+300_000)/1000);
+ await waiting.run({deferWindow:false});
+ assert.deepEqual(waiting.events.slice(0,3),['read','settle','read']);
  // A later round of a submitted record is not the first review either.
  const later=decision();
  later.state.record.round=2;
@@ -278,24 +289,46 @@ test('the stage timing records how long acceptance took when the pass did not wa
  recordStageTiming(report,'register',{scanStartedAt:1000,scanEndedAt:1400,sentAt:2000,acceptedAt:11_000},1000,11_500);
  assert.deepEqual(report.timings.register,{at:new Date(1000).toISOString(),totalMs:10_500,scanMs:400,sendMs:600,acceptedMs:9000});
 });
+test('the stage timing splits the send into the intent save, the broadcast and the hash save',()=>{
+ const report={};
+ recordStageTiming(report,'register',{scanStartedAt:1000,scanEndedAt:1400,intentSavedAt:1700,broadcastAt:1850,sentAt:2000,acceptedAt:11_000},1000,11_500);
+ assert.deepEqual(report.timings.register,{at:new Date(1000).toISOString(),totalMs:10_500,scanMs:400,sendMs:600,
+  intentMs:300,broadcastMs:150,hashSaveMs:150,acceptedMs:9000});
+});
 
-test('at the end of a failed pass an accepted-only record is confirmed, dropped or left marked',async()=>{
- const base=()=>({status:'provisional',record:{status:'provisional'},recordAcceptedOnly:true,transactions:{register:{hash}}});
- const never=async()=>assert.fail('not expected');
- // No marker: nothing to do, whatever the stages say.
- assert.equal(await settleOpenAcceptedRecord({report:{record:{status:'submitted'},transactions:{register:{hash,failedReceipt:{hash}}}},readFinal:never,save:never}),null);
- // The registration is not final yet: the marked record stays for the next pass.
- const pending=base();
- assert.equal(await settleOpenAcceptedRecord({report:pending,readFinal:never,save:never}),'pending');
- assert.equal(pending.recordAcceptedOnly,true);
- // The registration finalized as accepted: read finalized state.
- const confirmed=base();confirmed.transactions.register.receipt={hash};
- let reads=0;
- assert.equal(await settleOpenAcceptedRecord({report:confirmed,readFinal:async()=>{reads++;},save:never}),'confirmed');
- assert.equal(reads,1);
- // The registration finalized as failed: the record described a state that no longer exists.
- const dropped=base();dropped.transactions.register={hash,failedReceipt:{hash}};
- let saves=0;
- assert.equal(await settleOpenAcceptedRecord({report:dropped,readFinal:never,save:async()=>{saves++;}}),'dropped');
- assert.deepEqual([dropped.record,dropped.recordAcceptedOnly,dropped.status,saves],[undefined,undefined,'registration-pending',1]);
+
+test('settling a marked record verifies the native registration regardless of the stored receipt',async()=>{
+ const base=()=>({evidenceJSON:'{"id":"x"}',status:'provisional',record:{status:'provisional'},
+  recordAcceptedOnly:true,transactions:{register:{hash}}});
+ const never=async()=>assert.fail('unexpected read');
+ assert.equal(await settleOpenAcceptedRecord({report:{transactions:{}},readFinal:never}),null);
+ for(const [name,live] of Object.entries({
+  hash:receipt('FINALIZED',{hash:'0x'+'d'.repeat(64)}),
+  method:receipt('FINALIZED',{method:'adjudicate'}),
+  args:receipt('FINALIZED',{args:['wrong witness']}),
+  sender:receipt('FINALIZED',{from_address:address}),
+  contract:receipt('FINALIZED',{to_address:sender}),
+  failure:receipt('FINALIZED',{txExecutionResult:2,txExecutionResultName:'FINISHED_WITH_ERROR',
+   consensus_data:{leader_receipt:[{execution_result:'ERROR'}]}}),
+  success:receipt('FINALIZED'),undetermined:receipt('UNDETERMINED'),
+ })){
+  const report=base(),register=report.transactions.register;
+  register.receipt=name==='hash'||name==='method'?structuredClone(live):
+   {form:'short-v1',hash,statusName:'FINALIZED',execution_result:'SUCCESS'};
+  if(name==='success')register.failedReceipt={hash,method:'register'};
+  let reads=0,final=0;
+  const settle=()=>settleOpenAcceptedRecord({report,address,sender,save:noWait,readFinal:()=>{final++;},
+   readRegistration:async h=>{reads++;assert.equal(h,hash);return live;}});
+  if(name==='success')assert.equal(await settle(),'confirmed');
+  else if(name==='failure'){
+   assert.equal(await settle(),'dropped');
+   assert.equal(report.record,undefined);assert.equal(register.receipt,undefined);
+   assert.equal(register.failedReceipt.hash,hash);
+  }else if(name==='undetermined'){
+   assert.equal(await settle(),'pending');assert.equal(report.recordAcceptedOnly,true);
+  }else{
+   await assert.rejects(settle);assert.equal(report.recordAcceptedOnly,true);
+  }
+  assert.equal(reads,1,name);assert.equal(final,name==='success'?1:0,name);
+ }
 });

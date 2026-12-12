@@ -259,3 +259,12 @@ test('sweep ticks share one workflow group, so a newer waiting tick replaces an 
   assert.doesNotMatch(workflow,/queue/);
  }
 });
+
+test('the short receipt variable reaches the worker verbatim and defaults to empty',t=>{
+ for(const policy of policies){
+  const research=render(policy,t)['research.yml'];
+  const [expression]=variableExpressions(research).filter(value=>value.includes('OPEN_WORKER_SHORT_RECEIPTS'));
+  for(const value of [undefined,'1','true','on','off','0','other'])
+   assert.equal(evaluateExpression(expression,{vars:value===undefined?{}:{OPEN_WORKER_SHORT_RECEIPTS:value}}),value??'');
+ }
+});
