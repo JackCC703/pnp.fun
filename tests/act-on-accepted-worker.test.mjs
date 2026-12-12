@@ -111,7 +111,7 @@ async function acceptedWorld({large=false}={}){
  const temp=fs.mkdtempSync(path.join(os.tmpdir(),'open-accepted-')),root=path.join(temp,'protocol');
  fs.mkdirSync(path.join(root,'contracts'),{recursive:true});
  fs.copyFileSync(new URL('../contracts/research_v6.py',import.meta.url),path.join(root,'contracts/research_v6.py'));
- const git=(...args)=>execFileSync('git',['-c','user.name=t','-c','user.email=t@example.test','-c','commit.gpgsign=false',...args],{cwd:root,encoding:'utf8'}).trim();
+ const git=(...args)=>execFileSync('git',['-c','user.name=t','-c','user.email=t@example.test','-c','commit.gpgsign=false',...args],{cwd:root,encoding:'utf8',env:{...process.env,GIT_CONFIG_GLOBAL:'/dev/null',GIT_CONFIG_NOSYSTEM:'1'}}).trim();
  git('init','-q');git('add','contracts');git('commit','-q','-m','pin');
  const d={...base.deployment,protocolVersion:6,upgrader:address('c'),appId:1,verifierAppId:2,
   codeHash:sha256(fs.readFileSync(path.join(root,'contracts/research_v6.py')))};
@@ -253,7 +253,19 @@ async function acceptedWorld({large=false}={}){
  // Studio events since a mark.
  let mark=0;
  const since=()=>{const events=state.events.slice(mark);mark=state.events.length;return events;};
- return {state,saved,id,tx,script,since,index:()=>files.get('index.json').entries.find(entry=>entry.id===id),
+ const eventPath=path.join(temp,'dispatch.json');
+ fs.writeFileSync(eventPath,JSON.stringify({inputs:{comment_id:String(COMMENT)}}));
+ return {state,saved,id,tx,script,since,dispatch:{GITHUB_EVENT_NAME:'workflow_dispatch',GITHUB_EVENT_PATH:eventPath},
+  resumeAcceptedRegistration(on){
+   state.txs.push({hash:REGISTER,from:d.verifier,method:'register',args:[evidenceJSON],status:'ACCEPTED',queue:[]});
+   report.transactions.register={hash:REGISTER};
+   if(on){
+    report.transactions.register.acceptedAt=new Date().toISOString();
+    report.timings={register:{at:new Date().toISOString(),totalMs:0,acceptedMs:0}};
+    report.record=record(true);report.recordAcceptedOnly=true;report.status=report.record.status;
+   }
+  },
+  index:()=>files.get('index.json').entries.find(entry=>entry.id===id),
   cleanup:()=>fs.rmSync(temp,{recursive:true,force:true}),
   // One worker pass for this comment. Resolves to the pass's result, or {error} for a failed pass.
   run:(options={})=>{
@@ -512,27 +524,50 @@ test('9. a failed pass whose record is still accepted-only does not start the st
  assert.equal(w.saved().recordAcceptedOnly,true);
 });
 
-test('10. a register that Studio ends without executing after an accepted pass leaves no accepted record behind',async t=>{
- const {w}=await acceptedPass(t);
- assert.equal(w.saved().recordAcceptedOnly,true);
- assert.equal(w.saved().record.status,'provisional');
- w.script('register',['UNDETERMINED'],{now:true});
- const outcome=await w.run();
- const events=w.since();
- assert.ok(outcome.error,'the run fails');
- assert.deepEqual(events.filter(event=>event.startsWith('write:')),[]);
- const report=w.saved();
- assert.equal(Object.hasOwn(report,'record'),false,'the published record described a state that never became final');
- assert.equal(Object.hasOwn(report,'recordAcceptedOnly'),false);
- assert.notEqual(report.status,'provisional');
- // What the switch-off worker reports for such a registration: it awaits a retry, fenced.
- assert.match(outcome.error,/Transaction UNDETERMINED/);
- assert.equal(report.status,'registration-pending');
- assert.equal(report.blockedConsensus,true);
- assert.equal(report.completedAt,undefined,'not a terminal outcome');
- assert.deepEqual(events.filter(event=>event.startsWith('read:')),['read:register:UNDETERMINED','read:register:UNDETERMINED']);
- assert.equal(events.some(event=>event.startsWith('accepted:')),false);
-});
+// Replay from a restart after the registration hash was saved. Only the worker
+// acting at ACCEPTED could also have checkpointed the provisional record.
+for(const scenario of ['appeal succeeds','finalized undetermined','canceled registration']){
+ test('accepted and final-only workers resume the same registration when '+scenario,async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-12-12T12:00:00Z')});
+  const reports=[];
+  for(const on of [false,true]){
+   const w=await acceptedWorld();t.after(w.cleanup);
+   w.resumeAcceptedRegistration(on);
+   const options={actOnAccepted:on};
+   if(scenario==='appeal succeeds'){
+    w.script('register',['UNDETERMINED'],{now:true});
+    assert.match((await w.run(options)).error,/Transaction UNDETERMINED/);
+    assert.equal(Boolean(w.saved().record),on);
+    assert.equal(w.saved().blockedConsensus,false);
+    assert.equal(w.index().needsResume,true);
+    w.script('register',['APPEAL_COMMITTING','FINALIZED']);
+    assert.equal((await w.run(options)).windowDeferred,true);
+    assert.equal(w.saved().record.status,'provisional');
+   }else{
+    if(scenario==='finalized undetermined'){
+     w.state.alterReceipt=(live,tx)=>tx.method==='register'?{...live,result:2,result_name:'MAJORITY_DISAGREE',
+      lifecycle:{state:'finalized',outcome:'undetermined'}}:live;
+     w.script('register',['FINALIZED'],{now:true});
+    }else w.script('register',['CANCELED'],{now:true});
+    assert.match((await w.run(options)).error,/Transaction (UNDETERMINED|CANCELED)/);
+    assert.equal(w.saved().record,undefined);
+    assert.equal(w.saved().blockedConsensus,true);assert.equal(w.index().needsResume,false);
+    assert.equal(w.saved().status,'registration-pending');assert.equal(w.saved().completedAt,undefined);
+    assert.equal((await w.run(options)).error,'Fenced claim on a current PR awaits its wallet retry');
+    const before=w.state.events.length;
+    assert.match((await w.run({...options,env:w.dispatch})).error,/Transaction (UNDETERMINED|CANCELED)/);
+    assert.ok(w.state.events.slice(before).some(event=>event.startsWith('read:register:')));
+    assert.deepEqual(w.state.events.filter(event=>event.startsWith('write:')),[]);
+   }
+   assert.equal(w.saved().transactions.register.hash,REGISTER);
+   assert.equal(w.state.events.includes('write:register'),false);
+   const final=structuredClone(w.saved());delete final.transactions.register.acceptedAt;
+   delete final.timings.register.acceptedMs;
+   reports.push(final);
+  }
+  assert.deepEqual(reports[1],reports[0]);
+ });
+}
 
 test('11. a pass woken while the window is open and nothing is final yet defers again without waiting',async t=>{
  const {w}=await acceptedPass(t);

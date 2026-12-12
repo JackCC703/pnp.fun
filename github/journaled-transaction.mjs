@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { abi } from 'genlayer-js';
+import { EvidenceChangedElsewhere } from './evidence-file.mjs';
 import { recoverReceipt } from './receipt-recovery.mjs';
 import { acceptedOrFinalized, clean, finalized, FinalizedExecutionError } from './runtime.mjs';
 import { studioEnvelopeFailure } from '../src/studio-client.mjs';
@@ -191,11 +192,15 @@ export async function journaledTransaction({
         try {
           await save();
         } catch (saveError) {
+          if (saveError instanceof EvidenceChangedElsewhere) throw saveError;
           // A partial save can leave a durable intent. Roll back only while this
           // attempt is known to be unsigned.
           delete transactions[stage];
           entry = undefined;
-          try { await save(); } catch { /* A surviving intent requires reconciliation. */ }
+          try { await save(); } catch (rollbackError) {
+            if (rollbackError instanceof EvidenceChangedElsewhere) throw rollbackError;
+            // A surviving intent requires reconciliation.
+          }
           throw saveError;
         }
       }

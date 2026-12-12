@@ -168,6 +168,39 @@ export function finalizedExecutionFailure(receipt,expected){
  return new FinalizedExecutionError(evidence,reason);
 }
 
+// These decided states can still go through an appeal. A canceled transaction
+// and a finalized disagreement cannot execute later under that hash.
+const appealableDecisions=new Set(['UNDETERMINED','LEADER_TIMEOUT','VALIDATORS_TIMEOUT']);
+const nonexecutions={
+ 2:['MAJORITY_DISAGREE','undetermined'],3:['MAJORITY_TIMEOUT','validators-timeout'],
+ 4:['DETERMINISTIC_VIOLATION','undetermined'],5:['NO_MAJORITY','undetermined'],
+};
+function finalReceipt(r,status,hash,expected){
+ const registration=expected?.method==='register'&&typeof expected.sender==='string'&&Array.isArray(expected.args);
+ const decision=Number.isInteger(r.result)&&nonexecutions[r.result];
+ const unexecuted=status==='FINALIZED'&&decision&&r.leader_only===false&&
+  r.lifecycle?.state==='finalized'&&r.lifecycle.outcome===decision[1]&&
+  (r.result_name??r.resultName)===decision[0]&&(r.resultName===undefined||r.resultName===decision[0]);
+ if(registration&&(unexecuted||status==='CANCELED'||appealableDecisions.has(status))){
+  verifyReceiptCall(r,{hash,...expected});
+  if(r.from_address?.toLowerCase()!==expected.sender.toLowerCase())throw Error('Registration receipt has an unexpected sender');
+  const label=unexecuted?r.lifecycle.outcome.toUpperCase():status;
+  throw Object.assign(Error('Transaction '+label+': '+hash),{hash,
+   code:appealableDecisions.has(status)?'STUDIO_REGISTER_DECIDED':'STUDIO_REGISTER_UNEXECUTED'});
+ }
+ if(status!=='FINALIZED'){
+  if(status==='CANCELED'||appealableDecisions.has(status))throw Error('Transaction '+status+': '+hash);
+  return;
+ }
+ if(leaderReceipt(r)?.execution_result!=='SUCCESS'||r.leader_only!==false){
+  const failure=finalizedExecutionFailure(r,expected&&{...expected,hash});
+  throw failure??Error('Finalized execution failed: '+hash);
+ }
+ verifyFinalizedOutcome(r);
+ if(expected)verifyReceipt(r,{hash,...expected});
+ return clean(r);
+}
+
 export async function finalized(client,hash,expected,{wait=sleep,now=Date.now}={}){
  const outcome=await pollWithAdaptiveBackoff({
   budgetMs:FINALIZED_POLL_BUDGET_MS,
@@ -176,16 +209,8 @@ export async function finalized(client,hash,expected,{wait=sleep,now=Date.now}={
   step:async()=>{
    const r=await retry(()=>client.getTransaction({hash}),{wait});
    const status=studioTransactionStatus(r);
-   if(status==='FINALIZED'){
-    if(leaderReceipt(r)?.execution_result!=='SUCCESS'||r.leader_only!==false){
-     const failure=finalizedExecutionFailure(r,expected&&{...expected,hash});
-     throw failure??Error('Finalized execution failed: '+hash);
-    }
-    verifyFinalizedOutcome(r);
-    if(expected)verifyReceipt(r,{hash,...expected});
-    return {settled:true,receipt:clean(r)};
-   }
-   if(['UNDETERMINED','CANCELED','LEADER_TIMEOUT','VALIDATORS_TIMEOUT'].includes(status))throw Error('Transaction '+status+': '+hash);
+   const receipt=finalReceipt(r,status,hash,expected);
+   if(receipt)return {settled:true,receipt};
    return {settled:false};
   },
   shouldContinue:state=>!state.settled,
@@ -207,20 +232,12 @@ export async function acceptedOrFinalized(client,hash,expected,{wait=sleep,now=D
   step:async()=>{
    const r=await retry(()=>client.getTransaction({hash}),{wait});
    const status=studioTransactionStatus(r);
-   if(status==='FINALIZED'){
-    if(leaderReceipt(r)?.execution_result!=='SUCCESS'||r.leader_only!==false){
-     const failure=finalizedExecutionFailure(r,expected&&{...expected,hash});
-     throw failure??Error('Finalized execution failed: '+hash);
-    }
-    verifyFinalizedOutcome(r);
-    if(expected)verifyReceipt(r,{hash,...expected});
-    return {settled:true,receipt:clean(r),final:true};
-   }
+   const receipt=finalReceipt(r,status,hash,expected);
+   if(receipt)return {settled:true,receipt,final:true};
    if(status==='ACCEPTED'&&expected&&acceptedOutcome(r,{independent:expected.independent===true})){
     verifyReceiptCall(r,{hash,...expected});
     return {settled:true,receipt:clean(r),final:false};
    }
-   if(['UNDETERMINED','CANCELED','LEADER_TIMEOUT','VALIDATORS_TIMEOUT'].includes(status))throw Error('Transaction '+status+': '+hash);
    return {settled:false};
   },
   shouldContinue:state=>!state.settled,

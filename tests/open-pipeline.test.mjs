@@ -1,6 +1,7 @@
 // Rolling pipeline: a claim's pass ends while its challenge window runs, and the
 // drain starts the next claim and merges each one as its window closes.
 import test from 'node:test';
+import {EvidenceChangedElsewhere} from '../github/evidence-file.mjs';
 import assert from 'node:assert/strict';
 import {
  PIPELINE_IDLE_POLL_MS,PIPELINE_LONG_IDLE_MS,PIPELINE_LONG_RUN_MIN_BUDGET_MS,PIPELINE_MAX_CLAIMS,PIPELINE_END_CHECK_MS,pipelineLongRun,pipelineMaxClaims,
@@ -589,6 +590,13 @@ test('a temporary service failure stops the pass at once and leaves open windows
  assert.deepEqual(result.outcomes.map(o=>o.status),['window-open','temporary-error']);
  assert.equal(w.statuses().c1,'provisional');
  assert.equal(w.index.find(e=>e.id==='c1').needsResume,true);
+});
+
+test('an evidence conflict defers only that claim step',async()=>{
+ const w=world([{failStart:new EvidenceChangedElsewhere()},{}]);
+ const result=await drainOpenClaimPipeline(w.options);
+ assert.deepEqual(w.order(),['start c1','start c2','merge c2']);
+ assert.deepEqual(result.outcomes.map(o=>o.status),['deferred','window-open','completed']);
 });
 
 test('a claim failure does not stop the pass, and a failed merge pass is not repeated in the same job',async()=>{

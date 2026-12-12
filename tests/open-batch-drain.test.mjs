@@ -564,10 +564,11 @@ test('executeOpenClaim forwards options cleanly and open-batch-drain CLI drains 
  const protoDir=path.join(tmp,'protocol'),probDir=path.join(tmp,'problem');
  fs.mkdirSync(path.join(protoDir,'contracts'),{recursive:true});
  fs.copyFileSync(path.join(ROOT,'contracts/research_v5.py'),path.join(protoDir,'contracts/research_v5.py'));
- execFileSync('git',['init','-q'],{cwd:protoDir});
- execFileSync('git',['add','contracts/research_v5.py'],{cwd:protoDir});
- execFileSync('git',['-c','user.name=t','-c','user.email=t@example.test','commit','-q','-m','pin'],{cwd:protoDir});
- const pinSha=execFileSync('git',['rev-parse','HEAD'],{cwd:protoDir,encoding:'utf8'}).trim();
+ const git=(...args)=>execFileSync('git',args,{cwd:protoDir,encoding:'utf8',
+  env:{...process.env,GIT_CONFIG_GLOBAL:'/dev/null',GIT_CONFIG_NOSYSTEM:'1'}}).trim();
+ git('init','-q');git('add','contracts/research_v5.py');
+ git('-c','user.name=t','-c','user.email=t@example.test','commit','-q','-m','pin');
+ const pinSha=git('rev-parse','HEAD');
 
  const cliPolicy={
   version:5,problem:'verified-ethereum',repository:'Owner/problem',branch:'research',

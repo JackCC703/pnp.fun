@@ -34,7 +34,6 @@ async function processReview(options) {
   const rotate = retryHash !== undefined && retryHash === entry?.hash;
   if (retryHash !== undefined && (!hashPattern.test(retryHash) || options.recoverOnly || (!rotate && !previous.includes(retryHash))))
     throw Error('Retry must name the original review transaction');
-  if (rotate && (entry.receipt || entry.failedReceipt)) throw Error('A settled execution cannot be retried');
   const excluded = rotate ? [...previous,retryHash] : previous;
   if (rotate || !entry?.hash) {
     for (const hash of excluded) {

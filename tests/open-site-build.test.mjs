@@ -263,9 +263,9 @@ test('snapshot build passes previous settled rows to readTrackFeed so one open r
  const {fromRlp}=await import('viem');
  const id='yang-mills',f=fixture(t,'MuncleUscles/p-vs-np');
  f.write(f.protocol,'scripts/capture-open-ledger.mjs',`import fs from 'node:fs';\nfs.writeFileSync(process.argv[3],JSON.stringify({version:1,completedAt:'2026-12-09T10:00:00Z',count:'0',offset:0,records:[],impacts:[]}));\n`);
- execFileSync('git',['add','.'],{cwd:f.protocol});
- execFileSync('git',['-c','user.name=Test','-c','user.email=test@example.invalid','-c','commit.gpgsign=false','-c','core.hooksPath=/dev/null','commit','-qm','Update snapshot fixture'],{cwd:f.protocol});
- const protocolCommit=execFileSync('git',['rev-parse','HEAD'],{cwd:f.protocol,encoding:'utf8'}).trim();
+ f.git(f.protocol,'add','.');
+ f.git(f.protocol,'-c','user.name=Test','-c','user.email=test@example.invalid','commit','-qm','Update snapshot fixture');
+ const protocolCommit=f.git(f.protocol,'rev-parse','HEAD');
  f.descriptor.protocol.commit=protocolCommit;
  f.write(f.problem,'.open-math/open.json',json(f.descriptor));
  const prevRows=[
@@ -319,7 +319,9 @@ test('snapshot build passes previous settled rows to readTrackFeed so one open r
   }
   return new Response('',{status:404});
  });
- await buildOpenSite({directory:f.problem,destination:f.output,snapshot:true,protocolCheckout:f.protocol},{rendererRoot:f.renderer});
+ // The builder captures its profile request on import, so bind it to this fixture's fetch.
+ const {buildOpenSite:buildSnapshot}=await import('../scripts/build-open-site.mjs?mock-snapshot');
+ await buildSnapshot({directory:f.problem,destination:f.output,snapshot:true,protocolCheckout:f.protocol},{rendererRoot:f.renderer});
  assert.deepEqual(getCalls,['pr-3']);
  const built=JSON.parse(fs.readFileSync(path.join(f.output,'problem.json'),'utf8'));
  assert.deepEqual(built.trackActivity[id].rows.map(r=>r.id),['pr-1','pr-2','pr-3']);

@@ -319,6 +319,22 @@ test('explicit same-round retry preserves the undetermined hash and broadcasts o
   assert.equal(h.state.calls.filter(x => x === 'write').length,1);
 });
 
+test('only the exact native review can veto a retry with a stored receipt',async()=>{
+  for(const key of ['receipt','failedReceipt'])for(const allowed of [true,false]){
+    const h=harness({[stage]:{hash,[key]:{hash,form:'short-v1'}}});
+    const result=allowed?{result:2,result_name:'MAJORITY_DISAGREE',lifecycle:{state:'finalized',outcome:'undetermined'}}:
+      key==='failedReceipt'?{consensus_data:{leader_receipt:[{execution_result:'ERROR'}]}}:{};
+    const reads=[];
+    h.input.client.getTransaction=async({hash:id})=>{reads.push(id);return finalized(id===hash?result:{hash:secondHash});};
+    h.state.onWrite=()=>secondHash;
+    const run=journaledReview({...h.input,retryHash:hash});
+    if(allowed)assert.equal((await run).hash,secondHash);
+    else await assert.rejects(run,/Retry requires a finalized UNDETERMINED/);
+    assert.deepEqual(reads,allowed?[hash,secondHash]:[hash]);
+    assert.equal(h.state.calls.filter(call=>call==='write').length,allowed?1:0);
+  }
+});
+
 test('a retry cannot replace an accepted, pending, unrelated or ambiguous transaction',async()=>{
   for (const fields of [{},{statusName:'UNDETERMINED'},{from_address:other},{to_address:other},
     {result_name:'MAJORITY_AGREE'},{lifecycle:{state:'decided',outcome:'undetermined'}},{hash:secondHash}]){

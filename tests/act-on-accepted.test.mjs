@@ -290,40 +290,38 @@ test('the stage timing records how long acceptance took when the pass did not wa
  assert.deepEqual(report.timings.register,{at:new Date(1000).toISOString(),totalMs:10_500,scanMs:400,sendMs:600,acceptedMs:9000});
 });
 
-test('at the end of a failed pass an accepted-only record is confirmed, dropped or left marked',async()=>{
- const base=()=>({status:'provisional',record:{status:'provisional'},recordAcceptedOnly:true,transactions:{register:{hash}}});
- const never=async()=>assert.fail('not expected');
- // No marker: nothing to do, whatever the stages say.
- assert.equal(await settleOpenAcceptedRecord({report:{record:{status:'submitted'},transactions:{register:{hash,failedReceipt:{hash}}}},readFinal:never,save:never}),null);
- // The registration is not final yet: the marked record stays for the next pass.
- const pending=base();
- assert.equal(await settleOpenAcceptedRecord({report:pending,readFinal:never,save:never}),'pending');
- assert.equal(pending.recordAcceptedOnly,true);
- // The registration finalized as accepted: read finalized state.
- const confirmed=base();confirmed.transactions.register.receipt={hash};
- let reads=0;
- assert.equal(await settleOpenAcceptedRecord({report:confirmed,readFinal:async()=>{reads++;},save:never}),'confirmed');
- assert.equal(reads,1);
- // The registration finalized as failed: the record described a state that no longer exists.
- const dropped=base();dropped.transactions.register={hash,failedReceipt:{hash}};
- let saves=0;
- assert.equal(await settleOpenAcceptedRecord({report:dropped,readFinal:never,save:async()=>{saves++;}}),'dropped');
- assert.deepEqual([dropped.record,dropped.recordAcceptedOnly,dropped.status,saves],[undefined,undefined,'registration-pending',1]);
- // Studio ended the registration without executing it: the record is dropped as well.
- for(const status of ['UNDETERMINED','CANCELED','LEADER_TIMEOUT','VALIDATORS_TIMEOUT']){
-  const unexecuted=base();
-  let asked;
-  assert.equal(await settleOpenAcceptedRecord({report:unexecuted,readFinal:never,save:async()=>{},registerStatus:async h=>{asked=h;return status;}}),'dropped',status);
-  assert.equal(asked,hash);
-  assert.deepEqual([unexecuted.record,unexecuted.recordAcceptedOnly,unexecuted.status],[undefined,undefined,'registration-pending']);
+test('settling a marked record verifies the native registration regardless of the stored receipt',async()=>{
+ const base=()=>({evidenceJSON:'{"id":"x"}',status:'provisional',record:{status:'provisional'},
+  recordAcceptedOnly:true,transactions:{register:{hash}}});
+ const never=async()=>assert.fail('unexpected read');
+ assert.equal(await settleOpenAcceptedRecord({report:{transactions:{}},readFinal:never}),null);
+ for(const [name,live] of Object.entries({
+  hash:receipt('FINALIZED',{hash:'0x'+'d'.repeat(64)}),
+  method:receipt('FINALIZED',{method:'adjudicate'}),
+  args:receipt('FINALIZED',{args:['wrong witness']}),
+  sender:receipt('FINALIZED',{from_address:address}),
+  contract:receipt('FINALIZED',{to_address:sender}),
+  failure:receipt('FINALIZED',{txExecutionResult:2,txExecutionResultName:'FINISHED_WITH_ERROR',
+   consensus_data:{leader_receipt:[{execution_result:'ERROR'}]}}),
+  success:receipt('FINALIZED'),undetermined:receipt('UNDETERMINED'),
+ })){
+  const report=base(),register=report.transactions.register;
+  register.receipt=name==='hash'||name==='method'?structuredClone(live):
+   {form:'short-v1',hash,statusName:'FINALIZED',execution_result:'SUCCESS'};
+  if(name==='success')register.failedReceipt={hash,method:'register'};
+  let reads=0,final=0;
+  const settle=()=>settleOpenAcceptedRecord({report,address,sender,save:noWait,readFinal:()=>{final++;},
+   readRegistration:async h=>{reads++;assert.equal(h,hash);return live;}});
+  if(name==='success')assert.equal(await settle(),'confirmed');
+  else if(name==='failure'){
+   assert.equal(await settle(),'dropped');
+   assert.equal(report.record,undefined);assert.equal(register.receipt,undefined);
+   assert.equal(register.failedReceipt.hash,hash);
+  }else if(name==='undetermined'){
+   assert.equal(await settle(),'pending');assert.equal(report.recordAcceptedOnly,true);
+  }else{
+   await assert.rejects(settle);assert.equal(report.recordAcceptedOnly,true);
+  }
+  assert.equal(reads,1,name);assert.equal(final,name==='success'?1:0,name);
  }
- // Still on its way to finality, or unreadable: the marked record stays.
- for(const status of ['ACCEPTED','PENDING','COMMITTING',undefined]){
-  const waiting=base();
-  assert.equal(await settleOpenAcceptedRecord({report:waiting,readFinal:never,save:never,registerStatus:async()=>status}),'pending');
-  assert.equal(waiting.recordAcceptedOnly,true);
- }
- // A finalized receipt is not asked about again.
- const settled=base();settled.transactions.register.receipt={hash};
- assert.equal(await settleOpenAcceptedRecord({report:settled,readFinal:async()=>{},save:never,registerStatus:never}),'confirmed');
 });

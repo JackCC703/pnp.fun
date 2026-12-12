@@ -7,7 +7,7 @@ import {GitHub} from '../src/github.mjs';
 import {digest} from '../src/security.mjs';
 import {verifyOpenCheckout} from '../src/open-research.mjs';
 import {walletIntake} from '../src/wallet-intake.mjs';
-import {readEvidenceFile} from './evidence-file.mjs';
+import {EvidenceChangedElsewhere,readEvidenceFile} from './evidence-file.mjs';
 import {recoverResearchOperation,temporaryResearchFailure} from './research-recovery.mjs';
 import {loadWorkflowOpenProblem,needsDockerPlan,openIndexScope,positiveId,preverifyWaitEnabled,releaseOnlyClaim,selectOpenClaim,selectedBuildPlan,signedBefore,withChainPolicyGrace} from './open-select.mjs';
 import {createOpenOperatorClients,executeOpenClaim,openPipelineEnabled,safeError} from './open-worker.mjs';
@@ -201,6 +201,10 @@ export async function drainOpenClaimBatch({
    outcomes.push({commentId:selected.commentId,id:selected.id,status:'completed'});
   }catch(error){
    if(isFatalBatchError(error))throw error;
+   if(error instanceof EvidenceChangedElsewhere){
+    outcomes.push({commentId:selected.commentId,id:selected.id,status:'deferred'});
+    continue;
+   }
    const message=safeError(error);
    if(temporaryResearchFailure(error)){
     stopReason='temporary-failure';
@@ -461,6 +465,10 @@ export async function drainOpenClaimPipeline({
    outcomes.push({commentId:item.commentId,id:item.id,kind,status:result?.windowDeferred===true?'window-open':'completed'});
   }catch(error){
    if(isFatalBatchError(error))throw error;
+   if(error instanceof EvidenceChangedElsewhere){
+    outcomes.push({commentId:item.commentId,id:item.id,kind,status:'deferred'});
+    return;
+   }
    const message=safeError(error);
    if(temporaryResearchFailure(error)){
     halted=true;stopReason='temporary-failure';
