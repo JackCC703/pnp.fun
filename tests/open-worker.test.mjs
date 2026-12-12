@@ -16,9 +16,11 @@ import {
  noteResult,openVerifierFailure,readOpenBlobs,requireOpenNative,resolveOpenDependencies,validateOpenResult,
  verifyOpenAttestation,writeOpenDependencyManifest,
 } from '../github/open-verify.mjs';
-import {FinalizedExecutionError} from "../github/runtime.mjs";
+import {FinalizedExecutionError,clean} from "../github/runtime.mjs";
 import {prepareOpenPriorContext,settleOpenImpact,verifierRun,prepareWalletWork,blockedOpenConsensus,openEvidenceJSON,requireOpenRecord,expireUnregisteredOpenReport,openClaimFailureOutcome,adjudicateOpenRecord,recoverStaleOpenRegistration,bindOpenRegistration,
- savedRegisteredEvidence,releaseOnlyForFencedClaim,dispatchedCommentId,recordOpenFailure,openIndexEntry,executeOpenClaim} from '../github/open-worker.mjs';
+ savedRegisteredEvidence,releaseOnlyForFencedClaim,dispatchedCommentId,recordOpenFailure,openIndexEntry,executeOpenClaim,
+ writeOpenReport,evidenceWriteConflict,forgetOpenIndexWrites} from '../github/open-worker.mjs';
+import {serializeEvidenceFile} from '../github/evidence-file.mjs';
 
 const commit=x=>x.repeat(40);
 const hash=x=>x.repeat(64);
@@ -1076,7 +1078,7 @@ test('only a manual dispatch that names the comment counts as a maintainer dispa
 // claim, the verifier's exact register receipt, and an executor that counts writes.
 const REGISTER='0x'+hash('4'),REVIEW='0x'+hash('a'),RELEASES=['e','f','c','d','1','2'].map(x=>'0x'+hash(x));
 async function releaseWorld({retired=false,fenced=true,pr:prChange={},commentGone=false,eventName='schedule',inputs={},
- writeFails=null,outcomes=[],report:reportChange={},registered:registeredChange}={}){
+ writeFails=null,outcomes=[],report:reportChange={},registered:registeredChange,strict=false,repository}={}){
  const f=await fixture(),{problem:base,claim,candidate,attestation}=f;
  // The worker checks that it runs from the track's pinned commit of the contract source.
  const temp=fs.mkdtempSync(path.join(os.tmpdir(),'open-release-')),root=path.join(temp,'protocol'),eventPath=path.join(temp,'event.json');
@@ -1100,7 +1102,7 @@ async function releaseWorld({retired=false,fenced=true,pr:prChange={},commentGon
  const files=new Map([[file,report],['index.json',{entries:[{id:candidate.id,contract:d.contract,chainId:d.chainId,
   repository:d.repository,commentId:COMMENT,status:report.status,needsResume:!report.blockedConsensus,updatedAt:CREATED}]}]]);
  // `outcomes[n]` is how Studio ends the n-th release it accepts: FINALIZED unless named otherwise.
- const state={native:'submitted',pr:{...f.pr,...prChange},writeFails,outcomes,writes:[],releases:[],puts:0,tracker:[]};
+ const state={native:'submitted',pr:{...f.pr,...prChange},writeFails,outcomes,writes:[],releases:[],puts:0,tracker:[],evidence:[]};
  const receipt=(hash,from,method,args)=>({hash,from_address:from,to_address:d.contract,statusName:'FINALIZED',result:6,
   result_name:'MAJORITY_AGREE',leader_only:false,data:{calldata:{raw:[...Buffer.from(abi.calldata.encode({method,args}))]}},
   consensus_data:{leader_receipt:[{execution_result:'SUCCESS'}],validators:[{mode:'validator',vote:'agree',execution_result:'SUCCESS'}]}});
@@ -1132,11 +1134,26 @@ async function releaseWorld({retired=false,fenced=true,pr:prChange={},commentGon
    assert.equal(method,'get');assert.deepEqual(args,[candidate.id]);
    return {status:state.native,round:0,digest:digest(registered),evidence:JSON.parse(registered)};
   }};
- const blobOf=data=>{const bytes=Buffer.from(JSON.stringify(data)+'\n');return {...blob(bytes),type:'file'};};
- const github={repository:d.repository,pr:async()=>state.pr,branchHead:async()=>claim.base,request:async(endpoint,options={})=>{
+ // strict: the evidence branch as GitHub keeps it. Exact bytes and blob shas, a write naming a
+ // stale sha refused with 409 and one naming none for an existing file with 422, and a PUT
+ // response carrying the new sha. state.evidence logs each evidence request, and
+ // state.beforeEvidence runs first (to play another writer, or refuse a request).
+ const stored=new Map(),bytesOf=name=>stored.get(name)??Buffer.from(JSON.stringify(files.get(name))+'\n');
+ const github={repository:repository??d.repository,pr:async()=>state.pr,branchHead:async()=>claim.base,request:async(endpoint,options={})=>{
   if(endpoint===`/issues/comments/${COMMENT}`){if(commentGone)throw Error('GitHub 404');return f.comment;}
   const read=endpoint.match(/^\/contents\/(.+?)\?ref=evidence$/),write=options.method==='PUT'&&endpoint.match(/^\/contents\/(.+)$/);
-  if(read){if(!files.has(read[1]))throw Error('GitHub 404');return {...blobOf(files.get(read[1])),path:read[1]};}
+  if(strict&&(read||write)){
+   state.evidence.push(read?'GET '+read[1]:`PUT ${write[1]} ${options.body.sha??'-'}`);
+   await state.beforeEvidence?.(read?'GET':'PUT',(read||write)[1],options.body);
+  }
+  if(read){if(!files.has(read[1]))throw Error('GitHub 404');return {...blob(bytesOf(read[1])),type:'file',path:read[1]};}
+  if(write&&strict){
+   const name=write[1],bytes=Buffer.from(options.body.content,'base64');
+   if(files.has(name)&&!options.body.sha)throw Error('GitHub 422');
+   if(files.has(name)?options.body.sha!==blob(bytesOf(name)).sha:options.body.sha)throw Error('GitHub 409');
+   files.set(name,JSON.parse(bytes.toString()));stored.set(name,bytes);state.puts++;
+   return {content:{path:name,sha:blob(bytes).sha}};
+  }
   if(write){files.set(write[1],JSON.parse(Buffer.from(options.body.content,'base64').toString()));state.puts++;return {};}
   if(endpoint==='/check-runs')return {app:{id:options.body.name==='open-mathematics/evidence'?2:1}};
   if(endpoint===`/issues/${PR}/comments?per_page=100`||endpoint.startsWith('/pulls?'))return [];
@@ -1149,8 +1166,12 @@ async function releaseWorld({retired=false,fenced=true,pr:prChange={},commentGon
   try{return await run();}finally{Object.assign(console,{warn,log});}
  };
  const saved=()=>files.get(file);
- return {state,saved,candidate,
-  cleanup:()=>fs.rmSync(temp,{recursive:true,force:true}),
+ return {state,saved,candidate,files,file,problem,claim,
+  // Another tool writes an evidence file (index.json in its indented form).
+  put:(name,data)=>{files.set(name,structuredClone(data));stored.set(name,Buffer.from(name==='index.json'?JSON.stringify(data,null,2)+'\n':JSON.stringify(data)+'\n'));},
+  sha:name=>files.has(name)?blob(bytesOf(name)).sha:null,
+  // The worker keeps its last index write per process; a world never leaks it into the next test.
+  cleanup:()=>{forgetOpenIndexWrites();fs.rmSync(temp,{recursive:true,force:true});},
   // One worker run for this comment. Resolves to the error message of a failed run.
   run:(options={})=>quiet(()=>executeOpenClaim({commentId:String(COMMENT),problem,github,clients,protocolRoot:root,
    intake:{contract:address('7'),has:async()=>assert.fail('a release never consults the wallet intake')},...options,
@@ -1351,4 +1372,207 @@ test('a release that fails on the ordinary path is not selected again by every s
  assert.match(await w.run({intake}),/PR changed; rebase and sign a new claim/);
  assert.equal(w.saved().status,'expired');assert.equal(w.saved().record.status,'expired');
  assert.equal(await w.select(),null);
+});
+
+// --- The save path: what each save reads and writes on the evidence branch ---
+
+const shaOf=bytes=>blob(bytes).sha;
+const withoutStamp=({updatedAt,run,...content})=>content;
+// Records every evidence PUT a strict world receives (file, the sha it names, its bytes).
+// refuse(upload,uploads) may name an error GitHub answers that PUT with instead.
+function uploads(w,refuse=()=>null){
+ const seen=[];
+ w.state.beforeEvidence=(op,name,body)=>{
+  if(op!=='PUT')return;
+  const bytes=Buffer.from(body.content,'base64'),upload={name,sha:body.sha,bytes,data:JSON.parse(bytes.toString())};
+  seen.push(upload);
+  const error=refuse(upload,seen);
+  if(error){upload.refused=true;throw Error(error);}
+ };
+ return seen;
+}
+const putsOf=(seen,name)=>seen.filter(upload=>upload.name===name&&!upload.refused);
+const otherEntry=d=>({id:'pr-9-999999999999-999999999999',contract:d.contract,chainId:d.chainId,repository:d.repository,
+ commentId:COMMENT+9,status:'credited',needsResume:false,updatedAt:CREATED});
+
+test('a save writes the report under the sha it already holds and the index from its own last write',async t=>{
+ const w=await releaseWorld({pr:CLOSED,strict:true});t.after(w.cleanup);
+ const loaded=w.sha(w.file),index=w.sha('index.json'),seen=uploads(w);
+ assert.equal(await w.run(),null);
+ const log=w.state.evidence,first=log.findIndex(entry=>entry.startsWith('PUT '));
+ // The load and the release selection read; the impact drain reads the index after the claim.
+ assert.deepEqual(log.slice(0,first),[`GET ${w.file}`,'GET index.json',`GET ${w.file}`]);
+ assert.equal(log.at(-1),'GET index.json');
+ const reports=putsOf(seen,w.file),indexes=putsOf(seen,'index.json');
+ assert.equal(reports.length,7);assert.equal(indexes.length,7);
+ // No read before any report write; one index read, at the first save only. Each write names
+ // the sha of the load, then the sha GitHub returned for this run's previous write of that file.
+ assert.deepEqual(log.slice(first,-1),reports.flatMap((_,i)=>[
+  `PUT ${w.file} ${i?shaOf(reports[i-1].bytes):loaded}`,...(i?[]:['GET index.json']),
+  `PUT index.json ${i?shaOf(indexes[i-1].bytes):index}`]));
+ assert.deepEqual(w.saved(),reports.at(-1).data);
+});
+
+test('a new report is first written without a sha, then under the sha its first write returned',async t=>{
+ const w=await releaseWorld({fenced:false,strict:true});t.after(w.cleanup);
+ w.files.delete(w.file);
+ const seen=uploads(w);
+ await w.run({intake:{contract:address('7'),has:async()=>true}});
+ const reports=putsOf(seen,w.file);
+ assert.equal(reports.length,2);
+ assert.equal(reports[0].sha,undefined);
+ assert.equal(reports[1].sha,shaOf(reports[0].bytes));
+ assert.deepEqual(w.state.evidence.filter(entry=>entry.includes(w.file)),
+  [`GET ${w.file}`,`PUT ${w.file} -`,`PUT ${w.file} ${shaOf(reports[0].bytes)}`]);
+ assert.deepEqual(w.saved(),reports[1].data);
+});
+
+test('a report write refused for its sha is read again and retried once; a second refusal fails the save',async t=>{
+ // Another tool rewrote the report: GitHub refuses the stale sha, the worker reads the new
+ // sha and overwrites with its own report, as it always has.
+ {
+  const w=await releaseWorld({pr:CLOSED,strict:true});t.after(w.cleanup);
+  let other;
+  const seen=uploads(w,upload=>{
+   if(upload.name===w.file&&seen.filter(u=>u.name===w.file).length===2){
+    w.put(w.file,{...w.saved(),note:'another writer'});other=w.sha(w.file);
+   }
+  });
+  assert.equal(await w.run(),null);
+  const log=w.state.evidence,refused=log.indexOf(`PUT ${w.file} ${shaOf(putsOf(seen,w.file)[0].bytes)}`);
+  assert.deepEqual(log.slice(refused+1,refused+3),[`GET ${w.file}`,`PUT ${w.file} ${other}`]);
+  assert.equal(w.saved().note,undefined);assert.equal(w.saved().status,'expired');
+ }
+ // 422 (no or unknown sha) is retried the same way.
+ {
+  const w=await releaseWorld({pr:CLOSED,strict:true});t.after(w.cleanup);
+  const seen=uploads(w,upload=>upload.name===w.file&&seen.filter(u=>u.name===w.file).length===2?'GitHub 422':null);
+  assert.equal(await w.run(),null);
+  assert.equal(w.saved().status,'expired');
+ }
+ // Refused twice: the save fails as any failed write does, and the failure is then recorded.
+ {
+  const w=await releaseWorld({pr:CLOSED,strict:true});t.after(w.cleanup);
+  const seen=uploads(w,upload=>upload.name===w.file&&[2,3].includes(seen.filter(u=>u.name===w.file).length)?'GitHub 409':null);
+  assert.match(await w.run(),/GitHub 409/);
+  const attempts=seen.filter(u=>u.name===w.file);
+  assert.deepEqual(attempts.map(u=>Boolean(u.refused)),[false,true,true,false]);
+  assert.match(w.saved().error,/GitHub 409/);
+ }
+ // Any other refusal is never retried.
+ {
+  const w=await releaseWorld({pr:CLOSED,strict:true});t.after(w.cleanup);
+  const seen=uploads(w,upload=>upload.name===w.file&&seen.filter(u=>u.name===w.file).length===2?'GitHub 500':null);
+  assert.match(await w.run(),/GitHub 500/);
+  const attempts=seen.filter(u=>u.name===w.file);
+  assert.equal(attempts.filter(u=>u.refused).length,1);
+  // The next report write is the failure record, not a retry of the refused one.
+  assert.match(attempts[2].data.error,/GitHub 500/);
+ }
+});
+
+test('an index written by another tool between saves is read again, keeps its change and gets this claim\'s entry',async t=>{
+ const w=await releaseWorld({pr:CLOSED,strict:true});t.after(w.cleanup);
+ const d=w.problem.deployment;
+ let other;
+ const seen=uploads(w,upload=>{
+  if(upload.name==='index.json'&&seen.filter(u=>u.name==='index.json').length===3){
+   const index=structuredClone(w.files.get('index.json'));
+   index.entries.push(otherEntry(d));
+   w.put('index.json',index);other=w.sha('index.json');
+  }
+ });
+ assert.equal(await w.run(),null);
+ const indexes=seen.filter(u=>u.name==='index.json');
+ assert.equal(indexes[2].refused,undefined);
+ const log=w.state.evidence,refused=log.indexOf(`PUT index.json ${shaOf(indexes[1].bytes)}`);
+ assert.deepEqual(log.slice(refused+1,refused+3),['GET index.json',`PUT index.json ${other}`]);
+ const entries=w.files.get('index.json').entries;
+ assert.deepEqual(entries.find(entry=>entry.id===otherEntry(d).id),otherEntry(d));
+ const own=entries.filter(entry=>entry.id===w.candidate.id);
+ assert.equal(own.length,1);assert.equal(own[0].status,'expired');assert.equal(own[0].updatedAt,w.saved().updatedAt);
+ // Later saves write on top of the merged index without reading it again.
+ assert.equal(indexes.at(-1).sha,shaOf(indexes.at(-2).bytes));
+});
+
+test('a save that would upload what this run last saved is skipped; the first save of a run never is',async t=>{
+ const w=await releaseWorld({pr:CLOSED,strict:true});t.after(w.cleanup);
+ const seen=uploads(w);
+ assert.equal(await w.run(),null);
+ // This release run saves nine times; two of them change nothing and write nothing.
+ const reports=putsOf(seen,w.file);
+ assert.equal(reports.length,7);assert.equal(putsOf(seen,'index.json').length,7);
+ for(let i=1;i<reports.length;i++)assert.notDeepEqual(withoutStamp(reports[i].data),withoutStamp(reports[i-1].data),'save '+i);
+ // A run whose first save changes nothing still writes it, with a new updatedAt.
+ // The register receipt and native record this run saved make the next run's first save a no-op.
+ const again=await releaseWorld({pr:CLOSED,strict:true,report:{...withoutStamp(reports[0].data),record:reports[1].data.record}});t.after(again.cleanup);
+ const before=structuredClone(again.saved()),seenAgain=uploads(again);
+ assert.equal(await again.run(),null);
+ const first=putsOf(seenAgain,again.file)[0];
+ assert.deepEqual(withoutStamp(first.data),withoutStamp(before));
+ assert.notEqual(first.data.updatedAt,before.updatedAt);
+ // The record save that changed something last run changes nothing now, so one fewer write.
+ assert.equal(putsOf(seenAgain,again.file).length,6);
+});
+
+test('a save that failed part-way is never skipped, so the journal\'s rollback of a signing intent is written',async t=>{
+ const w=await releaseWorld({pr:CLOSED,strict:true});t.after(w.cleanup);
+ // The release intent reaches the report, then its index write fails.
+ const seen=uploads(w,upload=>upload.name==='index.json'&&seen.filter(u=>u.name==='index.json').length===3?'GitHub 500':null);
+ assert.match(await w.run(),/GitHub 500/);
+ const reports=putsOf(seen,w.file);
+ assert.ok(reports[2].data.transactions.expire);
+ // The rollback equals what the save before the intent wrote, and is still written.
+ assert.deepEqual(withoutStamp(reports[3].data),withoutStamp(reports[1].data));
+ assert.match(reports[4].data.error,/GitHub 500/);
+});
+
+test('the uploaded report and index bytes are exactly what the former save path uploaded',async t=>{
+ const w=await releaseWorld({pr:CLOSED,strict:true});t.after(w.cleanup);
+ const index=structuredClone(w.files.get('index.json')),seen=uploads(w);
+ assert.equal(await w.run(),null);
+ for(const upload of seen)assert.ok(upload.bytes.equals(serializeEvidenceFile(upload.name,clean(upload.data))),upload.name);
+ // The former path, given the first saved report and the index as it was.
+ const old=new Map([['index.json',index]]),sent=[];
+ await writeOpenReport({report:structuredClone(seen[0].data),problem:w.problem,claim:w.claim,id:w.candidate.id,commentId:COMMENT,
+  getFile:async file=>old.has(file)?{data:structuredClone(old.get(file)),sha:'0'.repeat(40)}:null,
+  putFile:async(file,data)=>{sent.push(serializeEvidenceFile(file,clean(data)));old.set(file,clean(data));}});
+ assert.ok(sent[0].equals(seen[0].bytes));
+ assert.ok(sent[1].equals(seen[1].bytes));
+ assert.match(sent[1].toString(),/^\{\n  "entries"/);
+});
+
+test('the index this process last wrote is kept per repository, and a later run recovers when it went stale',async t=>{
+ const w=await releaseWorld({pr:CLOSED,writeFails:Error('execution reverted'),strict:true});t.after(w.cleanup);
+ const firstRun=uploads(w);
+ assert.match(await w.run(),/execution reverted/);
+ const lastIndex=shaOf(putsOf(firstRun,'index.json').at(-1).bytes);
+ // Another repository's evidence branch never starts from this one's index.
+ const elsewhere=await releaseWorld({pr:CLOSED,strict:true,repository:'Owner/elsewhere'});t.after(elsewhere.cleanup);
+ const seenElsewhere=uploads(elsewhere),index=elsewhere.sha('index.json');
+ assert.equal(await elsewhere.run(),null);
+ const log=elsewhere.state.evidence,firstIndex=log.findIndex(entry=>entry.startsWith('PUT index.json'));
+ assert.deepEqual(log.slice(firstIndex-1,firstIndex+1),['GET index.json',`PUT index.json ${index}`]);
+ assert.equal(putsOf(seenElsewhere,'index.json').length,7);assert.equal(log.filter(entry=>entry.startsWith('PUT index.json')).length,7);
+ // Meanwhile another tool rewrote the first repository's index. The next run in this process
+ // starts from its own last write without reading, is refused, reads afresh and keeps that change.
+ const d=w.problem.deployment,changed=structuredClone(w.files.get('index.json'));
+ changed.entries.push(otherEntry(d));w.put('index.json',changed);
+ const other=w.sha('index.json');
+ w.age(7*3600_000);w.put(w.file,w.saved());w.state.writeFails=null;
+ const from=w.state.evidence.length;uploads(w);
+ assert.equal(await w.run(),null);
+ const again=w.state.evidence.slice(from),put=again.findIndex(entry=>entry.startsWith('PUT index.json'));
+ assert.ok(again[put-1].startsWith(`PUT ${w.file} `));
+ assert.deepEqual(again.slice(put,put+3),[`PUT index.json ${lastIndex}`,'GET index.json',`PUT index.json ${other}`]);
+ const entries=w.files.get('index.json').entries;
+ assert.deepEqual(entries.find(entry=>entry.id===otherEntry(d).id),otherEntry(d));
+ assert.equal(entries.find(entry=>entry.id===w.candidate.id).status,'expired');
+});
+
+test('only a refusal for the sha counts as a write conflict',()=>{
+ for(const status of [409,422])assert.equal(evidenceWriteConflict(Error('GitHub '+status)),true);
+ for(const message of ['GitHub 404','GitHub 403','GitHub 500','GitHub 4090','fetch failed','409'])
+  assert.equal(evidenceWriteConflict(Error(message)),false,message);
+ assert.equal(evidenceWriteConflict(undefined),false);
 });

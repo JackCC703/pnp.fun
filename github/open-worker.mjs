@@ -916,17 +916,33 @@ export function openIndexEntry({report,problem,claim,id,commentId,reportPath=`re
  };
 }
 
-export async function writeOpenReport({report,problem,claim,id,commentId,getFile,putFile}){
+// updateIndex (optional) owns the index read-modify-write: it hands apply the current index
+// and may call it again on a fresh read when its write was refused.
+export async function writeOpenReport({report,problem,claim,id,commentId,getFile,putFile,updateIndex}){
  const d=problem.deployment,reportPath=`reports/${id}.json`;
  await putFile(reportPath,report);
+ const apply=index=>{
+  if(!Array.isArray(index.entries))throw Error('Malformed evidence index');
+  index.mode='live-github-studio';
+  index.deployment=Object.fromEntries(['protocolVersion','contract','problem','repository','branch','chainId','windowSeconds'].map(key=>[key,d[key]]));
+  index.entries=index.entries.filter(entry=>entry.id!==id||!openIndexScope(entry,d));
+  index.entries.unshift(openIndexEntry({report,problem,claim,id,commentId,reportPath}));
+ };
+ if(updateIndex){await updateIndex(apply);return;}
  const index=(await getFile('index.json'))?.data||{entries:[]};
- if(!Array.isArray(index.entries))throw Error('Malformed evidence index');
- index.mode='live-github-studio';
- index.deployment=Object.fromEntries(['protocolVersion','contract','problem','repository','branch','chainId','windowSeconds'].map(key=>[key,d[key]]));
- index.entries=index.entries.filter(entry=>entry.id!==id||!openIndexScope(entry,d));
- index.entries.unshift(openIndexEntry({report,problem,claim,id,commentId,reportPath}));
+ apply(index);
  await putFile('index.json',index);
 }
+
+// GitHub refuses a contents write whose sha is not the file's current blob: 409 for a stale
+// sha, 422 for a missing one. Only these mean "read again and retry".
+export const evidenceWriteConflict=error=>/^GitHub (?:409|422)$/.test(String(error?.message));
+const BLOB_SHA=/^[a-f0-9]{40}$/;
+// index.json as this process last wrote it, per repository's evidence branch: the bytes and
+// the blob sha GitHub returned for them. Used only as the base of the next index write; a
+// sha that is no longer current makes GitHub refuse that write, so it can never hide a change.
+const openIndexWrites=new Map();
+export function forgetOpenIndexWrites(){openIndexWrites.clear();}
 
 const impactElapsed=(impact,now)=>now>Number(impact?.deadline)*1000+1500;
 
@@ -956,7 +972,7 @@ export function recordStageTiming(report,stage,timing,startedAt,endedAt=Date.now
  * has elapsed. Windows still running are skipped (never slept on). Each entry
  * is isolated; a failure leaves it needsResume for the normal resume path.
  */
-export async function drainElapsedCreditedImpacts({github,problem,native,executor,getFile,putFile,skipId,maxDrain=4,
+export async function drainElapsedCreditedImpacts({github,problem,native,executor,getFile,putFile,updateIndex,skipId,maxDrain=4,
  transact=journaledTransaction,now=Date.now,runUrl,syncComments=true,waitWindow}){
  const d=problem.deployment,settled=[];
  const index=(await getFile('index.json'))?.data;
@@ -982,7 +998,7 @@ export async function drainElapsedCreditedImpacts({github,problem,native,executo
    async function save(){
     otherReport.updatedAt=new Date(now()).toISOString();
     if(runUrl)otherReport.run=runUrl;
-    await writeOpenReport({report:otherReport,problem,claim,id:entry.id,commentId:entry.commentId,getFile,putFile});
+    await writeOpenReport({report:otherReport,problem,claim,id:entry.id,commentId:entry.commentId,getFile,putFile,updateIndex});
     if(syncComments){
      try{await syncOpenTrackingComment({github,prNumber:claim.pr,commentId:entry.commentId,
       body:formatOpenTrackingComment({report:otherReport,problem,candidate}),state:trackingState});}
@@ -1048,6 +1064,9 @@ async function main(){
  // The previous policy is acceptable for registration only while the chain's grace window is open.
  const problem=Object.hasOwn(loaded,'gracePolicy')?loaded:await withPolicyGrace(loaded,(method,args)=>native(method,args));
  const github=options.github||new GitHub({repository:d.repository,token:env.GITHUB_TOKEN});
+ // Current blob sha (null: absent) of each report this run last read or wrote, so a write
+ // needs no read first. Never kept for index.json, which only updateIndex writes from memory.
+ const blobShas=new Map();
  let comment,candidate;
  try{comment=await serviceStep('GitHub claim lookup',()=>github.request(`/issues/comments/${commentId}`));}
  catch(error){if(error.message!=='GitHub 404')throw error;}
@@ -1068,14 +1087,58 @@ async function main(){
  const pr=await serviceStep('GitHub pull request lookup',()=>github.pr(claim.pr));
  if(!candidate.recoveryOnly)requireClaimAuthor(candidate,comment,pr,d);
 
- async function getFile(file){return serviceStep('GitHub evidence read for '+file,()=>readEvidenceFile(github,file));}
- async function putFile(file,data){
-  const old=await getFile(file);
+ async function getFile(file){
+  const found=await serviceStep('GitHub evidence read for '+file,()=>readEvidenceFile(github,file));
+  if(file!=='index.json')blobShas.set(file,found?found.sha:null);
+  return found;
+ }
+ function writeEvidence(file,bytes,sha){
   return serviceStep('GitHub evidence write for '+file,()=>github.request(`/contents/${file}`,{method:'PUT',body:{
    message:`Record ${id} research evidence`,branch:'evidence',
-   content:serializeEvidenceFile(file,clean(data)).toString('base64'),
-   ...(old?{sha:old.sha}:{}),
+   content:bytes.toString('base64'),
+   ...(sha?{sha}:{}),
   }}));
+ }
+ async function putFile(file,data){
+  const bytes=serializeEvidenceFile(file,clean(data));
+  for(let retried=false;;retried=true){
+   const sha=blobShas.has(file)?blobShas.get(file):(await getFile(file))?.sha;
+   try{
+    const response=await writeEvidence(file,bytes,sha);
+    // A response without a sha (never from GitHub) means: read before the next write.
+    if(file!=='index.json'&&BLOB_SHA.test(response?.content?.sha??''))blobShas.set(file,response.content.sha);
+    else blobShas.delete(file);
+    return response;
+   }catch(error){
+    blobShas.delete(file);
+    // The worker owns its report, so after a refused write it overwrites the current blob, as
+    // it always did. An index written here has no change to re-apply, so it is never retried.
+    if(retried||file==='index.json'||!evidenceWriteConflict(error))throw error;
+   }
+  }
+ }
+ // One index read-modify-write. The base is this process's last write of the index when
+ // GitHub still holds it, else a fresh read. A refused write (another tool wrote the index
+ // since) drops that base, reads afresh, applies this change again and retries once.
+ async function updateIndex(apply){
+  const key=typeof github.repository==='string'&&github.repository?github.repository+'#evidence':null;
+  for(let retried=false;;retried=true){
+   const last=key&&openIndexWrites.get(key);
+   let sha,index;
+   if(last){sha=last.sha;index=JSON.parse(last.json);}
+   else{const found=await getFile('index.json');sha=found?.sha;index=found?.data||{entries:[]};}
+   apply(index);
+   const bytes=serializeEvidenceFile('index.json',clean(index));
+   try{
+    const response=await writeEvidence('index.json',bytes,sha);
+    if(key&&BLOB_SHA.test(response?.content?.sha??''))openIndexWrites.set(key,{sha:response.content.sha,json:bytes.toString()});
+    else if(key)openIndexWrites.delete(key);
+    return response;
+   }catch(error){
+    if(key)openIndexWrites.delete(key);
+    if(retried||!evidenceWriteConflict(error))throw error;
+   }
+  }
  }
  const reportPath=`reports/${id}.json`;
  const savedReport=(await getFile(reportPath))?.data;
@@ -1097,10 +1160,22 @@ async function main(){
   Array.isArray(report.transactions))throw Error('Report binding mismatch');
  if(terminal.has(report.status)||(report.status==='rejected'&&report.completedAt))throw Error('This exact claim has a terminal outcome');
  const trackingState={trackingCommentId:null,lastBody:null};
+ // The report as this run's last successful save wrote it, minus updatedAt and run. Null
+ // before the first save and after any failed one, since a failed save may have written
+ // part of its state (say the report but not the index): the next save then always writes.
+ let lastWritten=null;
  async function save(){
-  report.updatedAt=new Date().toISOString();
-  report.run=`https://github.com/${d.repository}/actions/runs/${env.GITHUB_RUN_ID}`;
-  await writeOpenReport({report,problem,claim,id,commentId,getFile,putFile});
+  const {updatedAt:_,run:__,...content}=report,written=JSON.stringify(clean(content));
+  // A save that would upload the same bytes as this run's previous one is skipped, and
+  // updatedAt stays as saved. The first save of a run always writes: the queue retries
+  // resumable claims oldest updatedAt first, so it is what moves a stuck claim to the back.
+  if(written!==lastWritten){
+   lastWritten=null;
+   report.updatedAt=new Date().toISOString();
+   report.run=`https://github.com/${d.repository}/actions/runs/${env.GITHUB_RUN_ID}`;
+   await writeOpenReport({report,problem,claim,id,commentId,getFile,putFile,updateIndex});
+   lastWritten=written;
+  }
   if(!candidate.recoveryOnly||releaseOnly){
    try{
     const body=formatOpenTrackingComment({report,problem,candidate,pr});
@@ -1406,7 +1481,7 @@ async function main(){
  // Settle other merged contributions whose impact window already elapsed.
  // Best effort only: a drain hiccup must never fail the primary claim.
  try{
-  const drained=await drainElapsedCreditedImpacts({github,problem,native,executor,getFile,putFile,skipId:id,
+  const drained=await drainElapsedCreditedImpacts({github,problem,native,executor,getFile,putFile,updateIndex,skipId:id,
    runUrl:`https://github.com/${d.repository}/actions/runs/${env.GITHUB_RUN_ID}`});
   if(drained.length)console.log('Settled deferred impact reserves:',drained.join(', '));
  }catch(error){console.warn('Could not drain elapsed impact windows:',safeError(error));}
