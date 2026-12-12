@@ -113,7 +113,7 @@
     "verified-ethereum": {
       "status": "live",
       "deployed": true,
-      "policy": "937054a9f8f6d216c5849d3384edb4d6dff1372f60576faa6ba59390caaa4ae1",
+      "policy": "4c12f3a1927907dc5b7c2f3e2a118f92573a3ccdfa3b9efb8fea01a349547e50",
       "milestones": [
         {
           "id": "ve-eip8141-leansphincs-execute-proof-frame",
@@ -176,7 +176,7 @@
     "pq-evm-blueprints": {
       "status": "live",
       "deployed": true,
-      "policy": "85fc7bd3727c1e148e5d58bcf5d079527a584ce8cc49814f9f5b868c80b15930",
+      "policy": "77580ddfcdad10983a0187bbc05913dd7728cb05bf148fc46fa6c280e8c1b08b",
       "milestones": [
         {
           "id": "ethlib-cl-a1-process-block-pq",
