@@ -144,3 +144,37 @@ test('every rendered expression that reads a variable gives the same result for 
  }
  assert.ok(checked>=40,'the workflows read variables in expressions this test evaluated');
 });
+
+test('the worker job timeout and budget env follow OPEN_WORKER_BUDGET_MINUTES, and the timeout is always the budget plus 30 minutes',t=>{
+ const budgets={'120':150,'180':210,'240':270,'300':330};
+ const bad=['60','90','121','360','abc','0',' 300','','300 ','3e2'];
+ for(const policy of policies){
+  const text=render(policy,t)['research.yml'];
+  const mine=variableExpressions(text).filter(expression=>/OPEN_WORKER_BUDGET_MINUTES/.test(expression));
+  const timeout=mine.filter(expression=>/\[format\(/.test(expression)),env=mine.filter(expression=>!/\[format\(/.test(expression));
+  assert.equal(timeout.length,1,'one timeout expression');
+  assert.equal(env.length,1,'one env expression');
+  // The timeout line belongs to the worker job; the sweep line sits beside the budget in the same env block.
+  assert.match(text,/\n    timeout-minutes: \$\{\{ fromJSON\('\{"120":150,"180":210,"240":270,"300":330\}'\)\[format\('\{0\}', vars\.OPEN_WORKER_BUDGET_MINUTES\)\] \|\| (90|75) \}\}\n/);
+  const fallback=policy.version===6?75:90;
+  const run=value=>{
+   const vars=value===undefined?{}:{OPEN_WORKER_BUDGET_MINUTES:value};
+   const minutes=evaluateExpression(timeout[0],{vars});
+   assert.equal(typeof minutes,'number',`timeout-minutes must be a number, got ${JSON.stringify(minutes)}`);
+   return {timeout:minutes,budget:evaluateExpression(env[0],{vars})??''};
+  };
+  const label=`${JSON.stringify(policy)}`;
+  for(const [value,minutes] of Object.entries(budgets)){
+   const got=run(value);
+   assert.equal(got.timeout,minutes,`${label} ${value}`);
+   assert.equal(got.budget,value,`${label} ${value}`);
+   // The job's timeout leaves 30 minutes after the budget it is told.
+   assert.equal(got.timeout,Number(got.budget)+30,`${label} ${value}`);
+  }
+  for(const value of [undefined,...bad]){
+   const got=run(value);
+   assert.equal(got.timeout,fallback,`${label} ${JSON.stringify(value)}`);
+   assert.equal(got.budget,'',`${label} ${JSON.stringify(value)}`);
+  }
+ }
+});

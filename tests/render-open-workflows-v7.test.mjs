@@ -22,9 +22,13 @@ function renderPolicy(policy,t){
  const out=JSON.parse(execFileSync(process.execPath,['scripts/render-open-workflows.mjs',directory,protocolCommit],{encoding:'utf8',stdio:'pipe'}));
  return {out,read:name=>fs.readFileSync(path.join(directory,'.github/workflows',name),'utf8')};
 }
-const timeouts=text=>[...text.matchAll(/timeout-minutes: (\d+)/g)].map(m=>Number(m[1]));
+// A literal timeout, or the default of the worker job's expression (the long job's budgets are tested apart).
+// Job timeouts only (four spaces deep): a literal, or the default of the worker job's expression (the long job's budgets are tested apart).
+const timeouts=text=>[...text.matchAll(/^    timeout-minutes: (?:(\d+)|\$\{\{ [^\n]* \|\| (\d+) \}\})\n/gm)].map(m=>Number(m[1]??m[2]));
+// Step timeouts (eight spaces deep), by step name.
+const stepTimeouts=text=>Object.fromEntries([...text.matchAll(/^      - name: ([^\n]+)\n(?:        (?:id|if): [^\n]+\n)*        timeout-minutes: (\d+)\n/gm)].map(m=>[m[1],Number(m[2])]));
 const diskSteps=text=>(text.match(/- name: Free runner disk space/g)||[]).length;
-const cleanupBeforeBuild=/- name: Free runner disk space\n(?:        if: [^\n]+\n)?        run: \|\n          sudo rm -rf [^\n]+\n          df -h \/\n      - name: [^\n]+\n(?:        working-directory: protocol\n)?(?:        if: [^\n]+\n)?        run: bash github\/build-full-lean-v7\.sh/;
+const cleanupBeforeBuild=/- name: Free runner disk space\n(?:        if: [^\n]+\n)?        run: \|\n          sudo rm -rf [^\n]+\n          df -h \/\n      - name: [^\n]+\n(?:        working-directory: protocol\n)?(?:        if: [^\n]+\n)?(?:        timeout-minutes: \d+\n)?        run: bash github\/build-full-lean-v7\.sh/;
 
 test('renders preverify and verify-readiness for Policy v6 and v7',t=>{
  for(const version of [6,7]){
@@ -108,6 +112,19 @@ test('Policy v7 timeouts are widened; Policy v6 timeouts are unchanged',t=>{
  assert.deepEqual(timeouts(v7('verify-readiness.yml')),[60]);
  assert.deepEqual(timeouts(v8('preflight.yml')),[55]);
  assert.deepEqual(timeouts(v7('federation.yml')),[30]);
+});
+
+test('the worker job\'s steps before the drain keep the old job timeout as their own, so a long job\'s timeout does not cover a hang there',t=>{
+ const steps={'Select a valid signed claim':90,'Build pinned isolated Lean':90,"Verify and implement GenLayer's final decision":90};
+ assert.deepEqual(stepTimeouts(renderPolicy({version:7},t).read('research.yml')),steps);
+ assert.deepEqual(stepTimeouts(renderPolicy({version:8},t).read('research.yml')),{...steps,'Build pinned isolated ratchet checker':90});
+ assert.deepEqual(stepTimeouts(renderPolicy({version:6},t).read('research.yml')),Object.fromEntries(Object.keys(steps).map(name=>[name,75])));
+ // The drain and the reconciliation have none: the pipeline limits its own calls.
+ for(const version of [6,7,8]){
+  const text=renderPolicy({version},t).read('research.yml');
+  assert.doesNotMatch(text,/name: Batch-drain pre-verified claims\n        timeout-minutes/);
+  for(const file of ['preverify.yml','federation.yml'])assert.deepEqual(stepTimeouts(renderPolicy({version},t).read(file)),{},file);
+ }
 });
 
 test('free-disk step precedes every Lean v7 build and is absent on v6 and ratchet-only tracks',t=>{
@@ -254,5 +271,7 @@ test('preverify.yml sweeps on a schedule, one serialized job per slot, with a ma
   assert.equal((preverify.match(/^  [a-z]+:\n    if: >-/gm)||[]).length,1,'still one job');
  }
  const research=renderPolicy({version:7},t).read('research.yml');
- assert.doesNotMatch(research,/OPEN_PREVERIFY_SWEEP|4-59\/15/);
+ // The worker only reads the sweep's switch (a long job waits at a claim the sweep can take); it has no sweep of its own.
+ assert.doesNotMatch(research,/OPEN_PREVERIFY_SWEEP_SLOTS|4-59\/15|sweep-/);
+ assert.equal((research.match(/OPEN_PREVERIFY_SWEEP/g)||[]).length,2,'one env line');
 });

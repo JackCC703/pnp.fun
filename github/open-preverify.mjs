@@ -111,21 +111,26 @@ export async function sweepPreverifyCandidate({github,problem,entries,readEviden
  const window=Math.min(waiting.length,MAX_SWEEP_FUNDING_CHECKS);
  const start=waiting.length>window?(Math.floor(now()/SWEEP_TICK_MS)*window)%waiting.length:0;
  let canonicalHead;
+ // Why each claim asked about was left, so a tick that takes nothing says why in its log.
+ const left=new Map();
+ const leave=reason=>{left.set(reason,(left.get(reason)||0)+1);};
  for(let step=0;step<window;step++){
   const {item,comment,parsed}=waiting[(start+step)%waiting.length];
   // A run named for this claim or its pull request is already verifying it. Other sweep
   // slots take other comment ids, so their markers are not read here.
-  if(await pending(parsed)===true)continue;
-  if(!await intake.has(parsed))continue;
+  if(await pending(parsed)===true){leave('its own run is in flight');continue;}
+  if(!await intake.has(parsed)){leave('not funded');continue;}
   const pr=await github.pr(item.number);
-  if(!openOnClaim(pr,parsed.claim,d.branch))continue;
-  try{requireClaimAuthor(parsed,comment,pr,d);}catch{continue;}
+  if(!openOnClaim(pr,parsed.claim,d.branch)){leave('pull request not open on the signed head');continue;}
+  try{requireClaimAuthor(parsed,comment,pr,d);}catch{leave('comment not by the pull request author');continue;}
   canonicalHead??=await github.branchHead(d.branch);
-  if(!(await mergeable({github,claim:parsed.claim,pr,canonicalHead})).ok)continue;
-  if(!await needsPreverify({github,problem,candidate:parsed,authorId:pr.user.id,entries,readEvidence}))continue;
+  if(!(await mergeable({github,claim:parsed.claim,pr,canonicalHead})).ok){leave('the worker would not select it');continue;}
+  if(!await needsPreverify({github,problem,candidate:parsed,authorId:pr.user.id,entries,readEvidence})){leave('already attested or verified');continue;}
+  log.log(`Sweep: taking ${parsed.id} (claim comment ${parsed.commentId}), one of ${waiting.length} unverified claims.`);
   return {candidate:parsed,authorId:pr.user.id,sweep:true};
  }
- if(waiting.length)log.log(`Sweep: asked about ${window} of ${waiting.length} unverified claims; none can be taken now.`);
+ if(waiting.length)log.log(`Sweep: asked about ${window} of ${waiting.length} unverified claims; none can be taken now (${[...left].map(([reason,count])=>`${count} ${reason}`).join(', ')}).`);
+ else log.log('Sweep: no claim is without a result, an earlier sweep or an index entry; nothing to do.');
  return null;
 }
 

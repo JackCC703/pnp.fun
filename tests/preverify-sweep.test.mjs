@@ -323,3 +323,24 @@ test('the artifact list also says which claims a sweep already took',async()=>{
  assert.deepEqual([...state.verified],['pr-1-a']);
  assert.deepEqual([...state.attempted],['pr-2-b']);
 });
+
+test('every sweep tick says in one line what it took, or why it took nothing',async()=>{
+ const lines=[],log={log:line=>lines.push(line),warn(){}};
+ // A claim is taken: its id and comment are named.
+ const q=await queue(3);
+ const picked=await sweep(q,{log,pending:async claim=>claim.commentId===9001});
+ assert.equal(picked.candidate.commentId,9002);
+ assert.deepEqual(lines,[`Sweep: taking ${picked.candidate.id} (claim comment 9002), one of 3 unverified claims.`]);
+ // Nothing can be taken: the reasons are counted.
+ lines.length=0;
+ assert.equal(await sweep(q,{log,pending:async claim=>claim.commentId===9001,intake:{has:async()=>false}}),null);
+ assert.deepEqual(lines,['Sweep: asked about 3 of 3 unverified claims; none can be taken now (1 its own run is in flight, 2 not funded).']);
+ lines.length=0;
+ assert.equal(await sweep(q,{log,mergeable:async()=>({ok:false})}),null);
+ assert.deepEqual(lines,['Sweep: asked about 3 of 3 unverified claims; none can be taken now (3 the worker would not select it).']);
+ // No claim waits at all: the tick is not silent.
+ lines.length=0;
+ const [c1,c2,c3]=q.claims;
+ assert.equal(await sweep(q,{log,state:known([c1.id],[c2.id]),entries:[{id:c3.id,status:'verifying'}]}),null);
+ assert.deepEqual(lines,['Sweep: no claim is without a result, an earlier sweep or an index entry; nothing to do.']);
+});
