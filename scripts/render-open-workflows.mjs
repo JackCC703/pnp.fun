@@ -310,12 +310,14 @@ permissions:
   actions: read
   contents: read${v7?'\n  packages: read':''}
 jobs:
+  # A variable that is not set is null, and GitHub compares null with a string as numbers,
+  # so null equals '0'. format() makes the variable a string before it is compared.
   preverify:
     if: >-
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'schedule' && !contains(fromJSON('["0","off","false"]'), vars.OPEN_PREVERIFY_SWEEP)) ||
-      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'skipped' && !contains(fromJSON('["0","off","false","schedule"]'), vars.OPEN_PREVERIFY_SWEEP)) ||
+      (github.event_name == 'schedule' && !contains(fromJSON('["0","off","false"]'), format('{0}', vars.OPEN_PREVERIFY_SWEEP))) ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'skipped' && !contains(fromJSON('["0","off","false","schedule"]'), format('{0}', vars.OPEN_PREVERIFY_SWEEP))) ||
       (github.event.action == 'created' && github.event.issue.pull_request && (startsWith(github.event.comment.body, 'Open-Mathematics-Claim: ') || startsWith(github.event.comment.body, 'Open-Mathematics-Process: '))))
     environment: protocol
     # One job for every trigger except the sweep, which runs one job per slot.
