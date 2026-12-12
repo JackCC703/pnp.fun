@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
-import {openGateDecision,selectOpenClaimOrQueue} from '../github/open-select.mjs';
+import {GATE_MAX_WAITING,GATE_SCHEDULE_MAX_WAITING,countWaitingWorkerRuns,gateWaitingLimit,openGateDecision,selectOpenClaimOrQueue} from '../github/open-select.mjs';
 
 const claim=commentId=>({id:'pr-1-'+commentId,commentId});
 function selectors({triggered=null,queued=null}={}){
@@ -69,7 +69,7 @@ test('the gate command lets every non-comment trigger queue without selecting, a
    const run=spawnSync(process.execPath,[script,'--gate'],{encoding:'utf8',env:{PATH:process.env.PATH,GITHUB_EVENT_NAME:eventName,GITHUB_OUTPUT:output}});
    assert.equal(run.status,0,run.stderr);
    assert.equal(fs.readFileSync(output,'utf8'),'work=true\n');
-   assert.match(run.stdout,/always queues for the executor/);
+   assert.match(run.stdout,eventName==='schedule'?/this scheduled run queues for the executor/:/always queues for the executor/);
   }
   const missing=spawnSync(process.execPath,[script,'--gate'],{encoding:'utf8',env:{PATH:process.env.PATH,GITHUB_EVENT_NAME:'schedule'}});
   assert.notEqual(missing.status,0);
@@ -79,4 +79,76 @@ test('the gate command lets every non-comment trigger queue without selecting, a
   assert.notEqual(comment.status,0);
   assert.equal(fs.existsSync(output)?fs.readFileSync(output,'utf8'):'','');
  }finally{fs.rmSync(dir,{recursive:true,force:true});}
+});
+
+test('a claim or wake comment does not queue when enough worker runs already wait, and its claim is reported as waiting',async()=>{
+ const found=value=>async()=>value;
+ const counted=[];
+ const waitingRuns=value=>async()=>{counted.push(value);return value;};
+ const wake={comment:{id:70,body:'Open-Mathematics-Process: 7'}};
+ for(const event of [{comment:{id:7,body:'Open-Mathematics-Claim: abc'}},wake]){
+  // At the limit the run stays out; one below it queues as before.
+  assert.deepEqual(await openGateDecision({eventName:'issue_comment',event,selectQueued:found({selected:claim(7),fallback:false}),waitingRuns:waitingRuns(4),maxWaiting:4}),
+   {work:false,reason:'executor queue covered',commentId:7,waiting:4});
+  assert.deepEqual(await openGateDecision({eventName:'issue_comment',event,selectQueued:found({selected:claim(7),fallback:false}),waitingRuns:waitingRuns(3),maxWaiting:4}),
+   {work:true,reason:'triggering claim',commentId:7});
+ }
+ // The fallback claim is somebody else's: the same rule applies.
+ assert.equal((await openGateDecision({eventName:'issue_comment',event:wake,selectQueued:found({selected:claim(9),fallback:true}),waitingRuns:waitingRuns(100),maxWaiting:4})).work,false);
+ // Without a selectable claim the count is never read: the "no eligible claim" answer and its hint are unchanged.
+ counted.length=0;
+ assert.deepEqual(await openGateDecision({eventName:'issue_comment',event:wake,selectQueued:found({selected:null,fallback:true}),waitingRuns:waitingRuns(100),maxWaiting:4}),
+  {work:false,reason:'no eligible claim'});
+ assert.deepEqual(counted,[]);
+});
+
+test('retry comments, dispatches and recovery runs are never stopped by the count',async()=>{
+ const selectQueued=async()=>({selected:claim(7),fallback:false});
+ const full=async()=>100;
+ assert.deepEqual(await openGateDecision({eventName:'issue_comment',event:{comment:{id:71,body:'Open-Mathematics-Retry: 7 0x'+'a'.repeat(64)}},selectQueued,waitingRuns:full,maxWaiting:4}),
+  {work:true,reason:'triggering claim',commentId:7});
+ for(const eventName of ['workflow_dispatch','workflow_run','push'])
+  assert.deepEqual(await openGateDecision({eventName,event:{inputs:{comment_id:'7'}},selectQueued,waitingRuns:full,maxWaiting:4,scheduleMaxWaiting:8}),
+   {work:true,reason:'non-comment trigger'});
+});
+
+test('a scheduled run stays out only above its own higher limit',async()=>{
+ const never=async()=>{throw Error('a scheduled run never selects in the gate');};
+ assert.deepEqual(await openGateDecision({eventName:'schedule',selectQueued:never,waitingRuns:async()=>8,maxWaiting:4,scheduleMaxWaiting:8}),
+  {work:false,reason:'executor queue covered',waiting:8});
+ assert.deepEqual(await openGateDecision({eventName:'schedule',selectQueued:never,waitingRuns:async()=>7,maxWaiting:4,scheduleMaxWaiting:8}),
+  {work:true,reason:'non-comment trigger'});
+ assert.ok(GATE_SCHEDULE_MAX_WAITING>GATE_MAX_WAITING,'the schedule keeps queueing after comment runs stop');
+});
+
+test('an unreadable count or a rule turned off stops nothing',async()=>{
+ const selectQueued=async()=>({selected:claim(7),fallback:false});
+ const event={comment:{id:7,body:'Open-Mathematics-Claim: abc'}};
+ for(const waiting of [null,undefined,NaN,-1,'100',1.5]){
+  assert.equal((await openGateDecision({eventName:'issue_comment',event,selectQueued,waitingRuns:async()=>waiting,maxWaiting:4})).work,true,String(waiting));
+  assert.equal((await openGateDecision({eventName:'schedule',waitingRuns:async()=>waiting,scheduleMaxWaiting:8})).work,true,String(waiting));
+ }
+ let read=0;
+ const counting=async()=>{read++;return 100;};
+ assert.equal((await openGateDecision({eventName:'issue_comment',event,selectQueued,waitingRuns:counting,maxWaiting:0})).work,true);
+ assert.equal((await openGateDecision({eventName:'schedule',waitingRuns:counting,scheduleMaxWaiting:0})).work,true);
+ assert.equal((await openGateDecision({eventName:'issue_comment',event,selectQueued})).work,true,'the default is off for direct callers');
+ assert.equal(read,0,'a rule that is off does not spend a request');
+});
+
+test('the limit comes from a repository variable: empty keeps the default, 0/off/false turns the rule off',()=>{
+ for(const raw of [undefined,null,'','  ','abc','-3','4.5','1000','0x4'])assert.equal(gateWaitingLimit(raw,4),4,String(raw));
+ for(const raw of ['0','off','OFF','false',' 0 '])assert.equal(gateWaitingLimit(raw,4),0,raw);
+ assert.equal(gateWaitingLimit('12',4),12);
+ assert.equal(gateWaitingLimit(' 2 ',4),2);
+});
+
+test('the count is one request for runs that wait on the lock, and never throws',async()=>{
+ const paths=[];
+ const github=answer=>({request:async path=>{paths.push(path);if(answer instanceof Error)throw answer;return answer;}});
+ assert.equal(await countWaitingWorkerRuns(github({total_count:37,workflow_runs:[{}]})),37);
+ assert.deepEqual(paths,['/actions/workflows/research.yml/runs?status=pending&per_page=1']);
+ assert.equal(await countWaitingWorkerRuns(github({total_count:0,workflow_runs:[]})),0);
+ for(const bad of [Error('GitHub 502'),null,{},{total_count:'37'},{total_count:-1},[]])
+  assert.equal(await countWaitingWorkerRuns(github(bad)),null);
 });

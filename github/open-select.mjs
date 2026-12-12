@@ -860,20 +860,75 @@ export async function selectReadyClaim({selectFirst,scan,plan,pending,awaiting=a
  }
 }
 
+// Gate admission by executor queue depth. Every worker run scans the whole queue once it
+// holds the lock, so a run that only wakes the worker adds nothing when enough runs already
+// wait there, and GitHub fails a run outright once about 100 wait in one concurrency group.
+export const GATE_MAX_WAITING=4;
+export const GATE_SCHEDULE_MAX_WAITING=8;
+const RESEARCH_WORKFLOW_FILE='research.yml';
+
+/** A limit from a repository variable: empty or unreadable gives the default; 0, off or false turns the rule off. */
+export function gateWaitingLimit(raw,fallback){
+ const text=String(raw??'').trim();
+ if(/^(0|off|false)$/i.test(text))return 0;
+ return /^[1-9][0-9]{0,2}$/.test(text)?Number(text):fallback;
+}
+
 /**
- * Gate decision for a run that has not queued for the executor lock yet. Only a
- * comment-triggered run can be filtered out; schedule, dispatch and recovery runs
- * always proceed. The gate grants nothing: selection runs again under the lock.
+ * Worker runs whose `process` job waits for the executor lock: GitHub reports exactly
+ * those as `pending`. One request. Never throws; null means the count could not be read.
  */
-export async function openGateDecision({eventName,selectQueued}){
+export async function countWaitingWorkerRuns(github){
+ try{
+  const listed=await github.request(`/actions/workflows/${RESEARCH_WORKFLOW_FILE}/runs?status=pending&per_page=1`);
+  return Number.isSafeInteger(listed?.total_count)&&listed.total_count>=0?listed.total_count:null;
+ }catch{return null;}
+}
+
+const retryComment=event=>/^Open-Mathematics-Retry: /.test(String(event?.comment?.body??''));
+
+/**
+ * Gate decision for a run that has not queued for the executor lock yet. Dispatch and
+ * recovery runs always proceed. A comment-triggered run stops when it finds no work. A
+ * claim or wake comment also stops when `maxWaiting` worker runs already wait for the
+ * lock, and a scheduled run when `scheduleMaxWaiting` do: the claim stays in the queue
+ * and the waiting runs take it. A retry comment is never stopped by the count, and an
+ * unreadable count stops nothing. The gate grants nothing: selection runs again under the lock.
+ */
+export async function openGateDecision({eventName,event={},selectQueued,waitingRuns=async()=>null,maxWaiting=0,scheduleMaxWaiting=0}){
+ const covered=async limit=>{
+  if(!(limit>0))return null;
+  const waiting=await waitingRuns();
+  return Number.isSafeInteger(waiting)&&waiting>=limit?waiting:null;
+ };
+ if(eventName==='schedule'){
+  const waiting=await covered(scheduleMaxWaiting);
+  return waiting===null?{work:true,reason:'non-comment trigger'}:{work:false,reason:'executor queue covered',waiting};
+ }
  if(eventName!=='issue_comment')return {work:true,reason:'non-comment trigger'};
  const {selected,fallback}=await selectQueued();
- return selected?{work:true,reason:fallback?'queued claim':'triggering claim',commentId:selected.commentId}:{work:false,reason:'no eligible claim'};
+ if(!selected)return {work:false,reason:'no eligible claim'};
+ const waiting=retryComment(event)?null:await covered(maxWaiting);
+ if(waiting!==null)return {work:false,reason:'executor queue covered',commentId:selected.commentId,waiting};
+ return {work:true,reason:fallback?'queued claim':'triggering claim',commentId:selected.commentId};
 }
 
 async function main(){
  const gate=process.argv.includes('--gate');
  if(!process.env.GITHUB_OUTPUT)throw Error('GitHub output file required');
+ if(gate&&process.env.GITHUB_EVENT_NAME==='schedule'){
+  // Needs only the repository name and the job token, so it works without a problem checkout.
+  const limit=gateWaitingLimit(process.env.OPEN_GATE_SCHEDULE_MAX_WAITING,GATE_SCHEDULE_MAX_WAITING);
+  let decision={work:true};
+  if(limit>0&&process.env.GITHUB_REPOSITORY&&process.env.GITHUB_TOKEN){
+   const github=new GitHub({repository:process.env.GITHUB_REPOSITORY,token:process.env.GITHUB_TOKEN});
+   decision=await openGateDecision({eventName:'schedule',waitingRuns:()=>countWaitingWorkerRuns(github),scheduleMaxWaiting:limit});
+  }
+  fs.appendFileSync(process.env.GITHUB_OUTPUT,`work=${decision.work?'true':'false'}\n`);
+  console.log(decision.work?'Gate: this scheduled run queues for the executor.':
+   `Gate: ${decision.waiting} worker runs already wait for the executor (limit ${limit}) and each scans the whole queue; this scheduled run does not join them.`);
+  return;
+ }
  if(gate&&process.env.GITHUB_EVENT_NAME!=='issue_comment'){
   fs.appendFileSync(process.env.GITHUB_OUTPUT,'work=true\n');
   console.log('Gate: this trigger always queues for the executor.');
@@ -896,9 +951,14 @@ async function main(){
  const selectQueued=()=>selectOpenClaimOrQueue({github,problem,...trigger,readEvidence,intake,
   pollIntake:gate||process.env.OPEN_SELECT_INTAKE_POLL!=='0'});
  if(gate){
-  const decision=await openGateDecision({eventName:trigger.eventName,selectQueued});
+  const maxWaiting=gateWaitingLimit(process.env.OPEN_GATE_MAX_WAITING,GATE_MAX_WAITING);
+  const decision=await openGateDecision({eventName:trigger.eventName,event:trigger.event,selectQueued,
+   waitingRuns:()=>countWaitingWorkerRuns(github),maxWaiting});
   fs.appendFileSync(process.env.GITHUB_OUTPUT,`work=${decision.work?'true':'false'}\n`);
-  console.log(decision.work?`Gate: work found (${decision.reason}); queueing for the executor.`:'Gate: no eligible signed claim; not queueing for the executor.');
+  console.log(decision.work?`Gate: work found (${decision.reason}); queueing for the executor.`:
+   decision.reason==='executor queue covered'?
+    `Gate: claim comment ${decision.commentId} is eligible and stays in the queue. ${decision.waiting} worker runs already wait for the executor (limit ${maxWaiting}) and the first to reach the claim takes it; this run does not join them.`:
+    'Gate: no eligible signed claim; not queueing for the executor.');
   return;
  }
  const pending=preverifyWaitEnabled(process.env)?preverifyPendingReader({github}):async()=>false;

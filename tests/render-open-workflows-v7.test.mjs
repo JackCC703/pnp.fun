@@ -68,6 +68,9 @@ test('the gate job filters runs outside the executor queue and the process job d
   assert.match(gate,/    outputs:\n      work: \$\{\{ steps\.gate\.outputs\.work \}\}\n/);
   assert.match(gate,/        id: gate\n        run: node github\/open-select\.mjs --gate\n/);
   assert.match(gate,/github\.event_name == 'schedule' \|\| github\.event_name == 'workflow_dispatch'/);
+  // Both gate limits come from repository variables, so either rule can be changed or turned off without a release.
+  assert.match(gate,/          OPEN_GATE_MAX_WAITING: \$\{\{ vars\.OPEN_GATE_MAX_WAITING \|\| '' \}\}\n          OPEN_GATE_SCHEDULE_MAX_WAITING: \$\{\{ vars\.OPEN_GATE_SCHEDULE_MAX_WAITING \|\| '' \}\}\n/);
+  assert.doesNotMatch(process,/OPEN_GATE_/);
   // A failed gate lets the run through; only a successful "no work" answer skips the queue.
   assert.match(process,/^\n  process:\n    needs: gate\n(?:    #[^\n]*\n)?    if: >-\n      \$\{\{ !cancelled\(\) && needs\.gate\.result != 'skipped' &&\n      \(needs\.gate\.result != 'success' \|\| needs\.gate\.outputs\.work != 'false'\) \}\}\n/);
   assert.equal((research.match(/group: research-executor/g)||[]).length,1);
