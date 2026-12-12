@@ -20,6 +20,7 @@ import {canonical,digest,message} from '../src/security.mjs';
 import {FULL_LEAN} from '../src/full-lean.mjs';
 import {sha256,openNativeConfiguration} from '../src/open-research.mjs';
 import {readOpenClaimComment} from '../github/open-select.mjs';
+import {drainClaimExecutor,drainOpenClaimPipeline} from '../github/open-batch-drain.mjs';
 import {adaptivePollDelay,FINALIZED_POLL_BUDGET_MS} from '../github/runtime.mjs';
 import {runOpenWorkerStep,executeOpenClaim,openEvidenceJSON,V6_HEADER_FIELDS} from '../github/open-worker.mjs';
 
@@ -259,7 +260,7 @@ async function acceptedWorld({large=false}={}){
  const since=()=>{const events=state.events.slice(mark);mark=state.events.length;return events;};
  const eventPath=path.join(temp,'dispatch.json');
  fs.writeFileSync(eventPath,JSON.stringify({inputs:{comment_id:String(COMMENT)}}));
- return {state,saved,id,tx,script,since,github,clients,
+ return {state,saved,id,tx,script,since,github,clients,problem,candidate,
   snapshot:()=>({files:[...files],pr:state.pr,txs:state.txs}),
   restore(snapshot){
    for(const [name,value] of snapshot.files)files.set(name,value);
@@ -953,4 +954,57 @@ test('unidentified consumed register nonce fences only the claim until a dispatc
  assert.equal(w.saved().transactions.register.receipt.hash,REGISTER);
  assert.equal(w.saved().operatorStop,undefined);
  assert.equal(w.state.events.filter(e=>e==='write:register').length,1);
+});
+
+test('a warm scan sends the same requests through the real executor as a cold scan',async t=>{
+ async function run(readAhead){
+  const w=await acceptedWorld();t.after(w.cleanup);
+  const githubEvents=[],logs=[];
+  const jobGitHub={...w.github};
+  for(const [name,fn] of Object.entries(jobGitHub))if(typeof fn==='function')jobGitHub[name]=(...args)=>{
+   githubEvents.push(name==='request'?`${args[1]?.method??'GET'} ${args[0]}`:name);
+   return fn(...args);
+  };
+  const intake={contract:address('7'),has:async()=>{w.state.events.push('rpc:wallet_request');return true;}};
+  const execute=drainClaimExecutor({github:jobGitHub},async options=>{
+   // Even an unused PR or client hint crossing this boundary widens the executor API.
+   assert.deepEqual(Object.keys(options).sort(),['commentId','expectPreverifyRejection','github','intake','retryHash']);
+   assert.equal(options.github,jobGitHub);
+   const result=await w.run(options);
+   assert.equal(result.error,undefined,result.failure);
+   return result;
+  });
+  const seed={commentId:1,id:'first',claim:{pr:1}};
+  const scanGitHub={pr:async()=>w.state.pr,request:async()=>w.state.pr};
+  w.script('register',['ACCEPTED']);w.script('adjudicate',['ACCEPTED']);
+  const result=await drainOpenClaimPipeline({readAhead,maxClaims:2,strictBranch:async()=>false,github:scanGitHub,
+   problem:w.problem,readEvidence:async()=>null,intake,
+   selectClaim:async({excludeCommentIds,github})=>{
+    if(!excludeCommentIds.has(1))return seed;
+    if(excludeCommentIds.has(COMMENT))return null;
+    await github.pr(PR);
+    return w.candidate;
+   },
+   planBuild:async()=>({needs_lean:false}),claimKeys:async()=>({known:false}),
+   executeClaim:call=>call.commentId===1?new Promise(resolve=>setImmediate(resolve)):execute(call),
+   log:{log:s=>logs.push(s),warn:s=>logs.push(s)}});
+  assert.equal(result.outcomes.at(-1).status,'window-open',JSON.stringify(result.outcomes));
+  assert.equal(logs.includes('Pipeline: used read-ahead.'),readAhead);
+  assert.ok(githubEvents.includes('pr')&&githubEvents.includes('bindAuthor')&&githubEvents.includes('GET /issues/comments/'+COMMENT));
+  return {github:githubEvents,studio:w.since()};
+ }
+ assert.deepEqual(await run(true),await run(false));
+});
+
+for(const change of ['deleted comment','moved head'])test('the real executor sends no Studio transaction for a '+change+' after selection',async t=>{
+ const w=await acceptedWorld();t.after(w.cleanup);
+ const github={...w.github};
+ if(change==='deleted comment'){
+  github.request=(path,options)=>{
+   if(path==='/issues/comments/'+COMMENT)throw Error('GitHub 404');
+   return w.github.request(path,options);
+  };
+ }else w.state.pr.head.sha=commit('b');
+ await w.run({github});
+ assert.deepEqual(w.state.txs,[]);
 });

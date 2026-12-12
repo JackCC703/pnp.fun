@@ -14,7 +14,7 @@ import {
  DEFAULT_MIN_REMAINING_MS,
  defaultJobBudgetMs,
  drainOpenClaimBatch,
- drainOpenClaimPipeline,
+ drainOpenClaimPipeline,pipelineCandidateKeys,
  isFatalBatchError,
  isPinnedSelectionTrigger,
  pinnedTriggerCommentId,
@@ -906,4 +906,130 @@ for(const pipeline of [false,true])test('pending registration yields to two fres
   assert.deepEqual(result.outcomes.map(o=>o.status),['completed','deferred']);
   assert.equal(result.stopReason,'queue-empty');
  }
+});
+
+// A signed queue using the real selector, plan and conflict keys. Record only the
+// requests between executor calls, so moving a request is distinguishable from adding one.
+async function readAheadQueue(readAhead,{arrives=false,change,failFirst=false,elapsed=1000,skip}={}){
+ const problem=makeProblem(8),items=await Promise.all([1,2].map(index=>makeQueuedClaim(problem,{index,preverified:true})));
+ const [first,second]=items,scope=problem.deployment,trace=[],logs=[],signed=new Map(),reports=new Map();
+ let phase='initial',clock=1_000_000,windows=[],visible=!arrives,deleted=false;
+ for(const item of items)item.pr.user.id=item.comment.user.id=item.index;
+ if(skip==='draft')second.pr.draft=true;
+ const active=()=>items.filter(item=>item===first||visible);
+ const record=event=>trace.push([phase,event]);
+ const github={repository:scope.repository,token:true,
+  graphql:async()=>{
+   record('list');
+   return {repository:{pullRequests:{pageInfo:{},nodes:active().map(({pr,comment})=>({
+    number:pr.number,state:'OPEN',isDraft:pr.draft,createdAt:pr.created_at,baseRefName:pr.base.ref,headRefOid:pr.head.sha,
+    comments:{pageInfo:{hasNextPage:false},nodes:deleted&&pr.number===second.prNumber?[]:[
+     {databaseId:comment.id,body:comment.body,createdAt:comment.created_at,updatedAt:comment.updated_at,author:{databaseId:pr.user.id}}]},
+   }))}}};
+  },
+  pr:n=>github.request('/pulls/'+n),branchHead:async()=> (await github.request('/git/ref/heads/research')).object.sha,
+  request:async path=>{
+   if(path.startsWith('/git/ref/')){record('ref');return {object:{type:'commit',sha:commit('9')}};}
+   const item=items.find(i=>path==='/pulls/'+i.prNumber);
+   if(item){record('pr'+item.index);return structuredClone(item.pr);}
+   if(path==='/contents/index.json?ref=evidence'){record('index');return {entries:structuredClone(windows)};}
+   const report=items.find(i=>path===`/contents/reports/${i.candidate.id}.json?ref=evidence`);
+   if(report){record('report'+report.index);return structuredClone(reports.get(report.index)??null);}
+   const artifact=items.find(i=>path==='/actions/artifacts?name='+i.candidate.id);
+   if(artifact){record('artifact'+artifact.index);return {ok:true,attestation:{evidence:{github_author_id:artifact.index}}};}
+   throw Error('Unexpected request '+path);
+  },
+ };
+ const readEvidence=file=>github.request(`/contents/${file}?ref=evidence`);
+ const fetchPreverify=async({github,candidate})=>{
+  if(!signed.has(candidate.id))signed.set(candidate.id,await github.request('/actions/artifacts?name='+candidate.id));
+  return signed.get(candidate.id);
+ };
+ const result=await drainOpenClaimPipeline({github,problem,readEvidence,readAhead,maxClaims:2,strictBranch:async()=>false,
+  intake:{has:async item=>item.commentId!==second.commentId||skip!=='unfunded'},
+  jobStartMs:clock,now:()=>clock,wait:async ms=>{clock+=ms;},
+  log:{log:s=>logs.push(s),warn:s=>logs.push(s)},
+  planBuild:args=>selectedBuildPlan({...args,fetchPreverify}),claimKeys:args=>pipelineCandidateKeys({...args,fetchPreverify}),
+  executeClaim:async({commentId})=>{
+   const item=items.find(i=>i.commentId===commentId);
+   if(reports.has(item.index)){windows=windows.filter(w=>w.id!==item.candidate.id);return;}
+   if(item===second){
+    phase='second';
+    if(change==='deleted at entry')deleted=true;
+    if(change==='moved at entry')second.pr.head.sha=commit('a');
+    // The executor's live state at entry can differ from both scans.
+    if(deleted||item.pr.head.sha!==item.claim.head)throw Error('Claim changed before registration');
+    return;
+   }
+   phase='step';
+   await new Promise(resolve=>setImmediate(resolve));
+   clock+=elapsed;visible=true;
+   if(change==='deleted')deleted=true;
+   if(change==='moved')second.pr.head.sha=commit('a');
+   phase='gap';
+   if(failFirst)throw Error('Claim failure');
+   const entry={id:item.candidate.id,commentId,repository:scope.repository,chainId:scope.chainId,contract:scope.contract,status:'provisional',
+    needsResume:true,updatedAt:new Date(clock).toISOString()};
+   windows.push(entry);
+   reports.set(item.index,{...entry,claim:{claim:item.claim},record:{deadline:Math.floor(clock/1000)+300},
+    attestation:{evidence:{github_author_id:item.index}}});
+   return {windowDeferred:true};
+  }});
+ const events=phase=>trace.filter(([when])=>when===phase).map(([,event])=>event);
+ return {result,logs,initial:events('initial'),step:events('step'),gap:events('gap'),tail:events('second')};
+}
+
+test('two signed claims keep the cold request sequence and move the listing and candidate reads out of the gap',async()=>{
+ const off=await readAheadQueue(false),on=await readAheadQueue(true);
+ assert.deepEqual(on.result,off.result);
+ assert.deepEqual(off.initial,['index','index','ref','list','pr1','report1','ref','report1','pr1','artifact1']);
+ assert.deepEqual(off.step,[]);
+ assert.deepEqual(off.gap,['index','report1','index','ref','list','pr2','report2','ref','report2','pr2','artifact2','report2','pr2']);
+ assert.deepEqual(off.tail,Array(8).fill('index'));
+ assert.deepEqual(on.tail,off.tail);
+ assert.deepEqual(on.initial,off.initial);
+ assert.deepEqual(on.gap,['index','report1','index','ref','ref']);
+ assert.equal(on.step.filter(s=>s==='list').length,1);
+ assert.equal(on.logs.filter(s=>s==='Pipeline: used read-ahead.').length,1);
+});
+
+test('a failed step discards a prepared listing and all candidate reads',async()=>{
+ const run=await readAheadQueue(true,{failFirst:true});
+ assert.equal(run.result.outcomes[0].status,'claim-error');
+ assert.ok(run.step.includes('list'));
+ assert.ok(run.gap.includes('list')&&run.gap.includes('pr2'));
+ assert.ok(!run.logs.includes('Pipeline: used read-ahead.'));
+});
+
+test('a five-minute step rereads its expired listing and candidate',async()=>{
+ const run=await readAheadQueue(true,{elapsed:300_000});
+ assert.ok(run.step.includes('list'));
+ assert.ok(run.gap.includes('list')&&run.gap.includes('pr2'));
+});
+
+test('a comment posted during the step is picked up exactly one scan later',async()=>{
+ const off=await readAheadQueue(false,{arrives:true}),on=await readAheadQueue(true,{arrives:true});
+ assert.deepEqual(on.result,off.result);
+ assert.deepEqual(off.gap.slice(0,5),['index','report1','index','ref','list']);
+ assert.deepEqual(on.gap.slice(0,8),['index','report1','index','ref','index','index','ref','list']);
+ assert.equal(on.gap.filter(r=>r==='pr2').length,off.gap.filter(r=>r==='pr2').length);
+});
+
+for(const change of ['deleted','moved'])test('a '+change+' claim seen during read-ahead cannot start a registration',async()=>{
+ const off=await readAheadQueue(false,{change}),on=await readAheadQueue(true,{change});
+ assert.equal(off.result.outcomes.some(o=>o.commentId===1002),false);
+ assert.deepEqual(on.result.outcomes.filter(o=>o.commentId===1002).map(o=>o.status),['claim-error']);
+});
+
+for(const skip of ['draft','unfunded'])test('both scans skip a '+skip+' signed claim',async()=>{
+ const off=await readAheadQueue(false,{skip}),on=await readAheadQueue(true,{skip});
+ assert.deepEqual(on.result,off.result);
+ assert.deepEqual(on.result.processedIds,[1001]);
+ assert.equal(on.result.stopReason,'queue-empty');
+});
+
+for(const change of ['deleted at entry','moved at entry'])test('both starts reject a claim '+change+' after the authoritative scan',async()=>{
+ const off=await readAheadQueue(false,{change}),on=await readAheadQueue(true,{change});
+ assert.deepEqual(on.result,off.result);
+ assert.deepEqual(on.result.outcomes.filter(o=>o.commentId===1002).map(o=>o.status),['claim-error']);
 });

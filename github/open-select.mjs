@@ -42,7 +42,7 @@ export async function requestPages(github,url,maxPages){
  return items;
 }
 
-const OPEN_PR_QUEUE_QUERY=`query($owner:String!,$name:String!,$branch:String!,$cursor:String,$size:Int!){
+export const OPEN_PR_QUEUE_QUERY=`query($owner:String!,$name:String!,$branch:String!,$cursor:String,$size:Int!){
   repository(owner:$owner,name:$name){
     pullRequests(states:OPEN,baseRefName:$branch,first:$size,after:$cursor,orderBy:{field:CREATED_AT,direction:ASC}){
       pageInfo{hasNextPage endCursor}
@@ -328,7 +328,8 @@ function awaitingFirstVerification(report){
 // pollIntake:false never waits for a wallet submission (the gate job already waited
 // outside the executor lock). skipResumableIds remembers saved claims this pass
 // found unselectable, so a repeated scan does not re-read them.
-export async function selectOpenClaim({github,problem,event={},eventName,readEvidence,intake,wait=delay,excludeCommentIds,skipCommentIds,pollIntake=true,skipResumableIds}){
+export async function selectOpenClaim({github,problem,event={},eventName,readEvidence,intake,wait=delay,excludeCommentIds,skipCommentIds,pollIntake=true,skipResumableIds,
+ listPulls=listOpenPullRequests,listComments=pullRequestComments}){
  const excluded=excludeCommentIds?new Set(Array.from(excludeCommentIds,Number).filter(positiveId)):null;
  const {deployment:d}=problem;
  if(![5,6].includes(d.protocolVersion)||github.repository!==d.repository)throw Error('Reviewed open research deployment required');
@@ -527,13 +528,13 @@ export async function selectOpenClaim({github,problem,event={},eventName,readEvi
  const waiting=new Set(entries.filter(waitsForRegistration).map(entry=>entry.commentId));
  const active=await firstResumable(resumable.filter(entry=>entry.status!=='credited'&&!waiting.has(entry.commentId)));
  if(active)return active;
- const prs=await listOpenPullRequests(github,d.branch,MAX_OPEN_PR_PAGES);
+ const prs=await listPulls(github,d.branch,MAX_OPEN_PR_PAGES);
  if(!prs)throw Error('Malformed PR queue');
  for(const item of prs.sort(oldest)){
   // The list summary carries state/draft/base; only mergeable needs the full PR read,
   // which is deferred until a comment could actually be selected.
   if(item.state!=='open'||item.draft===true||item.base?.ref!==d.branch)continue;
-  const comments=await pullRequestComments(github,item,MAX_COMMENT_PAGES);
+  const comments=await listComments(github,item,MAX_COMMENT_PAGES);
   if(!comments)throw Error('Malformed comment queue');
   let pr=null;
   for(const comment of comments.sort(oldest)){

@@ -1491,3 +1491,53 @@ test('long job: any reason from endEarly is the stop reason and is named in the 
  assert.deepEqual(w.order(),[]);
  assert.ok(lines.some(line=>line.startsWith('Pipeline stops starting claims (federation-waiting)')));
 });
+
+for(const [name,specs,options] of [
+ ['FIFO',[{},{},{}],{}],
+ ['same author',[{},{author:1},{}],{}],
+ ['pending pre-verification',[{},{needsDocker:true},{}],{preverifyPending:async item=>item.id==='c2',awaitingPreverify:async()=>true,preverifyIdleMs:0}],
+ ['short job needs Docker',[{},{needsDocker:true}],{}],
+ ['budget spent',[{reviewMs:45*MIN},{}],{}],
+ ['first step opens no window',[{endsAtStart:'credited'},{}],{}],
+]){
+ test('read-ahead preserves starts, holds, skips and outcomes for '+name,async()=>{
+  async function run(readAhead){
+   const w=world(specs),lines=[];
+   const result=await drainOpenClaimPipeline({...w.options,...options,readAhead,
+    log:{log:s=>{if(!s.includes('read-ahead'))lines.push(s);},warn:s=>lines.push(s)},
+    executeClaim:async args=>{await new Promise(resolve=>setImmediate(resolve));return w.options.executeClaim(args);}});
+   return {result,lines,events:w.events};
+  }
+  assert.deepEqual(await run(true),await run(false));
+ });
+}
+
+test('one speculative scan per eligible step, none past the batch limit, depth or job end',async()=>{
+ for(const [overrides,expected] of [
+  [{maxClaims:2},1],[{maxClaims:1},0],[{maxClaims:1,maxDepth:1},0],[{maxClaims:2,readAhead:false},0],
+  [{longRun:true,endEarly:async()=>'config-changed'},0],[{budgetMs:MIN},0],
+ ]){
+  const w=world([{},{}]),starts=[];
+  await drainOpenClaimPipeline({...w.options,readAhead:true,...overrides,
+   readAheadReads:github=>{starts.push(github);return w.options;}});
+  assert.equal(starts.length,expected);
+ }
+});
+
+test('a speculative hold is private even when the real step leaves the flight unchanged',async()=>{
+ const w=world([{endsAtStart:'credited'},{}]);
+ const log=[],base=w.options.executeClaim;
+ const result=await drainOpenClaimPipeline({...w.options,maxClaims:2,readAhead:true,log:{log:s=>log.push(s),warn:s=>log.push(s)},
+  executeClaim:async args=>{await new Promise(resolve=>setImmediate(resolve));return base(args);}});
+ assert.deepEqual(result.processedIds,[100,101]);
+ assert.ok(!log.some(s=>s.includes('holds claim')));
+});
+
+test('a step that fills the last depth slot starts no speculative scan',async()=>{
+ const w=world([{},{}]),steps=[],tasks=[];
+ await drainOpenClaimPipeline({...w.options,maxClaims:2,maxDepth:1,readAhead:true,
+  executeClaim:async args=>{steps.push(args.candidate?'start':'merge');await new Promise(r=>setImmediate(r));return w.options.executeClaim(args);},
+  readAheadReads:()=>{tasks.push(steps.at(-1));return {...w.options,preverifyPending:async()=>false};}});
+ assert.deepEqual(steps,['start','merge','start','merge']);
+ assert.deepEqual(tasks,['merge']);
+});
