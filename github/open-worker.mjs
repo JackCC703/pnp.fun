@@ -17,7 +17,7 @@ import {verifyOpenCheckout,withPolicyGrace} from '../src/open-research.mjs';
 import {exactOpenReport,loadWorkflowOpenProblem,openIndexScope,openTrackScope,positiveId,botComment,readOpenClaimComment,requireClaimAuthor,selectOpenRecoveryClaim,releaseUnfinished,staleOpenRecoveryPR,openClaimLive,advancedBranchHint,slugCollisionHint,requestPages,MAX_OPEN_PR_PAGES} from './open-select.mjs';
 import {isCanonicalAncestor,pathsCollide,requiresUpToDateBranch,submissionSlugCandidatePaths} from '../src/canonical-ancestor.mjs';
 import {requireOpenNative,verifyOpenAttestation} from './open-verify.mjs';
-import {claimFailureOutcome,expireStaleUnmergedClaim,retireUnexecutedRelease,releaseReason} from './claim-recovery.mjs';
+import {claimFailureOutcome,expireStaleUnmergedClaim,retireUnexecutedRelease,releaseReason,UNEXECUTED} from './claim-recovery.mjs';
 import {journaledTransaction} from './journaled-transaction.mjs';
 import {walletIntake} from '../src/wallet-intake.mjs';
 import {journaledReview} from './review-transaction.mjs';
@@ -379,16 +379,19 @@ export function openAcceptedStages({enabled=false,finalize}){
 /**
  * A report whose record was read from accepted state (`recordAcceptedOnly`), at the end
  * of a failed pass. With a finalized registration the record is read again from finalized
- * state ('confirmed'). With a registration that finalized as failed the record is dropped
- * ('dropped'): it described a state that no longer exists, and without it the failure is
- * the registration rejection it would be with the switch off. Otherwise the registration
- * is still not final and the marked record stays for the next pass ('pending').
+ * state ('confirmed'). With a registration that finalized as failed, or that Studio ended
+ * without executing (`registerStatus` reads Studio: UNDETERMINED, CANCELED or a timeout),
+ * the record is dropped ('dropped'): it described a state that no longer exists, and
+ * without it the report says what it would say with the switch off, a registration
+ * rejection or a registration that awaits its retry. Otherwise the registration is still
+ * not final and the marked record stays for the next pass ('pending').
  */
-export async function settleOpenAcceptedRecord({report,readFinal,save}){
+export async function settleOpenAcceptedRecord({report,readFinal,save,registerStatus}){
  if(report.recordAcceptedOnly!==true)return null;
  const register=report.transactions?.register;
  if(register?.receipt!=null){await readFinal();return 'confirmed';}
- if(register?.failedReceipt==null)return 'pending';
+ if(register?.failedReceipt==null&&
+    !(typeof register?.hash==='string'&&registerStatus&&UNEXECUTED.has(await registerStatus(register.hash))))return 'pending';
  delete report.record;delete report.recordAcceptedOnly;
  report.status='registration-pending';
  await save();
@@ -440,10 +443,13 @@ export async function runOpenV6Decision({id,report,claim,native,tx,recordState,w
  let record=await recordState();
  // `settle` is set when this pass may hold results that Studio has ACCEPTED and not yet
  // FINALIZED. Such a pass may send the first review of a freshly registered claim and end
- // at the open window, nothing else: before any other step (a later round's
+ // at the open window (again, when a later pass is woken before the window ends),
+ // nothing else: before any other step (a later round's
  // begin_adjudication included) every such result is finalized and the record is read
  // again from finalized state. settle() resolves true when it had something to finalize.
- if(settle&&!(record.status==='submitted'&&Number(record.round)===0&&witness!==undefined)&&await settle())record=await recordState();
+ // A pass woken while the window is still open ends there again, as the first pass did.
+ const windowOpen=current=>deferWindow===true&&current.status==='provisional'&&Number(current.deadline)*1000+1500-now()>WINDOW_DEFER_MIN_MS;
+ if(settle&&!(record.status==='submitted'&&Number(record.round)===0&&witness!==undefined)&&!windowOpen(record)&&await settle())record=await recordState();
  if(beforeAdjudicate&&['submitted','challenged'].includes(record.status))await beforeAdjudicate(record);
  if(await adjudicateOpenRecord({id,record,tx,witness}))record=await recordState();
  if(settle&&record.status!=='provisional'&&await settle())record=await recordState();
@@ -1465,9 +1471,12 @@ async function main(){
   // The saved record may come from accepted state. Confirm it from finalized state, or
   // drop it when the registration finalized as failed (a successful appeal executes an
   // accepted transaction again), so the report says what it would say with the switch off.
-  if(await settleOpenAcceptedRecord({report,readFinal:recordState,save}).catch(readError=>{
+  if(await settleOpenAcceptedRecord({report,readFinal:recordState,save,
+   registerStatus:async hash=>studioTransactionStatus(await retry(()=>verifier.getTransaction({hash})))}).catch(readError=>{
    failure+='\nFinalized record: '+safeError(readError);return 'unread';
   })==='dropped')console.warn('Registration did not finalize as accepted; the accepted record was dropped.');
+  // While the record is still accepted-only the registration is not final, and the recovery
+  // would wait for the same finality again; the next pass or the release sweep covers it.
   if(!candidate.recoveryOnly&&evidenceValidated&&report.recordAcceptedOnly!==true&&report.record&&
      ['submitted','provisional','challenged','approved'].includes(report.record.status)){
    try{await expireIfStale(await github.pr(claim.pr));}

@@ -151,7 +151,7 @@ async function acceptedWorld(){
  };
  // Contract state from the transactions Studio has FINALIZED (and, for accepted state, ACCEPTED).
  const record=withAccepted=>{
-  const applied=t=>t&&!t.failed&&(t.status==='FINALIZED'||(withAccepted&&t.status==='ACCEPTED'));
+  const applied=t=>t&&!t.failed&&(t.status==='FINALIZED'?!state.fail[t.method]:withAccepted&&t.status==='ACCEPTED');
   if(!applied(tx('register')))return null;
   const e=JSON.parse(evidenceJSON),dg=digest(evidenceJSON);
   const r={evidence:{...Object.fromEntries(V6_HEADER_FIELDS.map(k=>[k,e[k]])),verified_trunk_dependencies:[]},digest:dg,evidence_digest:dg,
@@ -170,7 +170,9 @@ async function acceptedWorld(){
  };
  const clients={
   verifier:{account:{address:verifier.address},readOperatorHistory:async()=>[],getTransaction:getTransaction(verifier.address),writeContract:writeContract(verifier.address)},
-  executor:{account:{address:d.executor},readOperatorHistory:async()=>[],getTransactionCount:async()=>5,getTransaction:getTransaction(d.executor),writeContract:writeContract(d.executor)},
+  executor:{account:{address:d.executor},readOperatorHistory:async()=>[],getTransactionCount:async()=>5,getChainId:async()=>61999,
+   // The merge reads its own finalized decision through this client. The fixture ends the pass there.
+   readContract:async()=>{state.events.push('merge:decision');throw Error('The fixture stops at the merge decision');},getTransaction:getTransaction(d.executor),writeContract:writeContract(d.executor)},
   reader:{getChainId:async()=>61999,readContract:async({functionName})=>{
    if(functionName==='get_config')return openNativeConfiguration(problem);
    if(functionName==='get_upgrade_state')return {upgrader:d.upgrader,current_code_hash:'',upgrades_frozen:false,code_revision:'1'};
@@ -396,12 +398,135 @@ test('7. a failure after an accepted register whose finality wait times out sett
  const review=events.indexOf('write:adjudicate');
  const after=events.slice(review+1);
  // One settle: exactly one budget of register reads, all still ACCEPTED, and no second wait.
- assert.equal(after.filter(event=>event.startsWith('read:register:')).length,pollsPerBudget());
- assert.equal(reads(after,'register','ACCEPTED'),pollsPerBudget());
+ // After the wait, one more read asks whether Studio ended the registration without executing it.
+ assert.equal(after.filter(event=>event.startsWith('read:register:')).length,pollsPerBudget()+1);
+ assert.equal(reads(after,'register','ACCEPTED'),pollsPerBudget()+1);
  assert.equal(after.some(event=>event.startsWith('write:')),false,'no release is attempted');
  assert.equal(after.some(event=>event.startsWith('native:')),false,'finalized state is not read while register is not final');
  const report=w.saved();
  assert.equal(report.recordAcceptedOnly,true);
  assert.equal(report.transactions.register.receipt,undefined);
  assert.equal(report.record.status,'submitted');
+});
+
+test('8. a review that cannot be sent and a register that then finalizes as failed end as a registration rejection',async t=>{
+ const w=await acceptedWorld();t.after(w.cleanup);
+ // Accepted first; the appeal's re-execution fails while the failure handler waits for finality.
+ w.script('register',['PENDING','ACCEPTED','ACCEPTED','FINALIZED']);
+ w.state.fail.register=true;
+ w.state.writeFails.adjudicate=Error('Studio refused the review call');
+ const outcome=await w.run();
+ const events=w.since();
+ assert.match(outcome.error??'',/Studio refused the review call/);
+ const review=events.indexOf('write:adjudicate');
+ assert.equal(reads(events.slice(0,review),'register','FINALIZED'),0,'register returned at ACCEPTED before the review');
+ assert.deepEqual(events.filter(event=>event.startsWith('write:')),['write:register','write:adjudicate'],'no release');
+ // The failed registration decides the outcome, not the review call that failed first.
+ const report=w.saved();
+ assert.equal(report.status,'rejected');
+ assert.equal(report.registrationRejection?.hash,REGISTER);
+ assert.equal(report.registrationRejection.reason,REJECTION);
+ assert.ok(report.completedAt);
+ assert.notEqual(report.blockedConsensus,true);
+ assert.equal(Object.hasOwn(report,'record'),false);
+ assert.equal(Object.hasOwn(report,'recordAcceptedOnly'),false);
+ assert.equal(w.index().needsResume,false);
+});
+
+test('9. a failed pass whose record is still accepted-only does not start the stale-claim recovery',async t=>{
+ const w=await acceptedWorld();t.after(w.cleanup);
+ w.script('register',['PENDING','ACCEPTED']);
+ // The pull request moves to another head at the moment the review call fails.
+ Object.defineProperty(w.state.writeFails,'adjudicate',{get(){w.state.pr.head={sha:commit('b')};return Error('Studio refused the review call');}});
+ const outcome=await w.run();
+ const events=w.since();
+ assert.match(outcome.error??'',/Studio refused the review call/);
+ const after=events.slice(events.indexOf('write:adjudicate')+1);
+ // One finality wait and one status read: the recovery would wait for the same finality again.
+ assert.equal(after.filter(event=>event.startsWith('read:register:')).length,pollsPerBudget()+1);
+ assert.equal(after.some(event=>event.startsWith('write:')),false,'no release on a registration that is not final');
+ assert.equal(after.some(event=>event.startsWith('native:')),false);
+ assert.equal(w.saved().recordAcceptedOnly,true);
+});
+
+test('10. a register that Studio ends without executing after an accepted pass leaves no accepted record behind',async t=>{
+ const {w}=await acceptedPass(t);
+ assert.equal(w.saved().recordAcceptedOnly,true);
+ assert.equal(w.saved().record.status,'provisional');
+ w.script('register',['UNDETERMINED'],{now:true});
+ const outcome=await w.run();
+ const events=w.since();
+ assert.ok(outcome.error,'the run fails');
+ assert.deepEqual(events.filter(event=>event.startsWith('write:')),[]);
+ const report=w.saved();
+ assert.equal(Object.hasOwn(report,'record'),false,'the published record described a state that never became final');
+ assert.equal(Object.hasOwn(report,'recordAcceptedOnly'),false);
+ assert.notEqual(report.status,'provisional');
+ // What the switch-off worker reports for such a registration: it awaits a retry, fenced.
+ assert.match(outcome.error,/Transaction UNDETERMINED/);
+ assert.equal(report.status,'registration-pending');
+ assert.equal(report.blockedConsensus,true);
+ assert.equal(report.completedAt,undefined,'not a terminal outcome');
+ assert.deepEqual(events.filter(event=>event.startsWith('read:')),['read:register:UNDETERMINED','read:register:UNDETERMINED']);
+ assert.equal(events.some(event=>event.startsWith('accepted:')),false);
+});
+
+test('11. a pass woken while the window is open and nothing is final yet defers again without waiting',async t=>{
+ const {w}=await acceptedPass(t);
+ const outcome=await w.run();
+ const events=w.since();
+ assert.equal(outcome.error,undefined,outcome.failure);
+ assert.equal(outcome.windowDeferred,true);
+ assert.deepEqual(events.filter(event=>event.startsWith('write:')),[]);
+ // One read of each transaction, both still ACCEPTED: no finality wait under the lock.
+ assert.deepEqual(events.filter(event=>event.startsWith('read:')),['read:register:ACCEPTED','read:adjudicate:ACCEPTED']);
+ assert.equal(events.some(event=>event.startsWith('native:')),false);
+ const report=w.saved();
+ assert.equal(report.recordAcceptedOnly,true);
+ assert.equal(report.status,'provisional');
+ for(const stage of ['register','adjudicate-r0'])assert.equal(report.transactions[stage].receipt,undefined,stage);
+});
+
+test('12. a review that finalizes as failed after acceptance is not credited and the record is read from finalized state',async t=>{
+ const {w}=await acceptedPass(t);
+ w.state.fail.adjudicate=true;
+ w.script('register',['FINALIZED'],{now:true});
+ w.script('adjudicate',['FINALIZED'],{now:true});
+ const outcome=await w.run();
+ const events=w.since();
+ assert.match(outcome.error??'',/Finalized execution failed/);
+ assert.deepEqual(events.filter(event=>event.startsWith('write:')),[],'no merge, no release, no second review in this pass');
+ assert.equal(events.some(event=>event.startsWith('accepted:')),false);
+ assert.ok(events.includes('native:get:submitted'),'finalized state has no review');
+ const report=w.saved();
+ assert.equal(report.transactions.register.receipt.status,'FINALIZED');
+ assert.equal(report.transactions['adjudicate-r0'].receipt,undefined);
+ assert.equal(report.record.status,'submitted');
+ assert.equal(report.record.verdict,null,'the accepted verdict is no longer published');
+ assert.equal(Object.hasOwn(report,'recordAcceptedOnly'),false);
+ assert.equal(report.mergeCommit,undefined);
+});
+
+test('13. the merge pass after the deadline finalizes both stages and reads finalized state before the merge decision',async t=>{
+ const {w}=await acceptedPass(t);
+ w.tx('adjudicate').deadline=Math.floor(Date.now()/1000)-5;
+ w.script('register',['ACCEPTED','FINALIZED']);
+ w.script('adjudicate',['ACCEPTED','FINALIZED']);
+ const outcome=await w.run();
+ const events=w.since();
+ // The fixture has no merge: the pass ends where the merge reads its own finalized decision.
+ assert.match(outcome.error??'',/The fixture stops at the merge decision/);
+ const merge=events.indexOf('merge:decision');
+ assert.notEqual(merge,-1,'the pass reached the merge');
+ const before=events.slice(0,merge);
+ assert.deepEqual(before.filter(event=>event.startsWith('write:')),[]);
+ for(const method of ['register','adjudicate'])assert.equal(reads(before,method,'FINALIZED')>=1,true,method+' is FINALIZED before the merge');
+ // The last record read before the merge is from finalized state, after both receipts.
+ const lastRead=before.findLast(event=>/^(native|accepted):/.test(event));
+ assert.equal(lastRead,'native:get:provisional');
+ assert.ok(before.lastIndexOf(lastRead)>before.indexOf('read:adjudicate:FINALIZED'));
+ const report=w.saved();
+ for(const stage of ['register','adjudicate-r0'])assert.equal(report.transactions[stage].receipt.status,'FINALIZED',stage);
+ assert.equal(Object.hasOwn(report,'recordAcceptedOnly'),false);
+ assert.equal(report.transactions.merge,undefined);
 });

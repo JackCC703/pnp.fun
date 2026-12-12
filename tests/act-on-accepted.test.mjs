@@ -255,11 +255,22 @@ test('only the first review of a freshly registered claim follows from an accept
  const outcome=await mistaken.run();
  assert.equal(outcome.windowDeferred,true);
  assert.equal(mistaken.events.includes('begin_adjudication'),false);
- // A resumed pass that finds the review already open settles before it does anything.
+ // A pass woken while the window is still open ends there again, as the first pass did:
+ // it checks the review transaction and waits for no finality under the lock.
  const resumed=decision({status:'provisional'});
  resumed.state.record.deadline=Math.floor((1_000_000_000+300_000)/1000);
- await resumed.run();
- assert.deepEqual(resumed.events.slice(0,3),['read','settle','read']);
+ assert.equal((await resumed.run()).windowDeferred,true);
+ assert.deepEqual(resumed.events,['read','adjudicate:verify']);
+ // Once the window is too short to defer, the same pass settles before it does anything.
+ const due=decision({status:'provisional'});
+ due.state.record.deadline=Math.floor((1_000_000_000+WINDOW_DEFER_MIN_MS-5000)/1000);
+ await due.run();
+ assert.deepEqual(due.events.slice(0,3),['read','settle','read']);
+ // So does a pass that may not defer at all.
+ const waiting=decision({status:'provisional'});
+ waiting.state.record.deadline=Math.floor((1_000_000_000+300_000)/1000);
+ await waiting.run({deferWindow:false});
+ assert.deepEqual(waiting.events.slice(0,3),['read','settle','read']);
  // A later round of a submitted record is not the first review either.
  const later=decision();
  later.state.record.round=2;
@@ -298,4 +309,21 @@ test('at the end of a failed pass an accepted-only record is confirmed, dropped 
  let saves=0;
  assert.equal(await settleOpenAcceptedRecord({report:dropped,readFinal:never,save:async()=>{saves++;}}),'dropped');
  assert.deepEqual([dropped.record,dropped.recordAcceptedOnly,dropped.status,saves],[undefined,undefined,'registration-pending',1]);
+ // Studio ended the registration without executing it: the record is dropped as well.
+ for(const status of ['UNDETERMINED','CANCELED','LEADER_TIMEOUT','VALIDATORS_TIMEOUT']){
+  const unexecuted=base();
+  let asked;
+  assert.equal(await settleOpenAcceptedRecord({report:unexecuted,readFinal:never,save:async()=>{},registerStatus:async h=>{asked=h;return status;}}),'dropped',status);
+  assert.equal(asked,hash);
+  assert.deepEqual([unexecuted.record,unexecuted.recordAcceptedOnly,unexecuted.status],[undefined,undefined,'registration-pending']);
+ }
+ // Still on its way to finality, or unreadable: the marked record stays.
+ for(const status of ['ACCEPTED','PENDING','COMMITTING',undefined]){
+  const waiting=base();
+  assert.equal(await settleOpenAcceptedRecord({report:waiting,readFinal:never,save:never,registerStatus:async()=>status}),'pending');
+  assert.equal(waiting.recordAcceptedOnly,true);
+ }
+ // A finalized receipt is not asked about again.
+ const settled=base();settled.transactions.register.receipt={hash};
+ assert.equal(await settleOpenAcceptedRecord({report:settled,readFinal:async()=>{},save:never,registerStatus:never}),'confirmed');
 });
