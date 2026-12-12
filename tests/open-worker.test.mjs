@@ -1134,6 +1134,11 @@ async function releaseWorld({retired=false,fenced=true,pr:prChange={},commentGon
    assert.equal(method,'get');assert.deepEqual(args,[candidate.id]);
    return {status:state.native,round:0,digest:digest(registered),evidence:JSON.parse(registered)};
   }};
+ // A lost broadcast in these runs comes from the same nonce-aware signer as production.
+ if(writeFails)clients.executor.writeContractWithIntent=async(call,beforeSign)=>{
+  await beforeSign({nonce:5});
+  return clients.executor.writeContract(call);
+ };
  // strict: the evidence branch as GitHub keeps it. Exact bytes and blob shas, a write naming a
  // stale sha refused with 409 and one naming none for an existing file with 422, and a PUT
  // response carrying the new sha. state.evidence logs each evidence request, and
@@ -1166,7 +1171,7 @@ async function releaseWorld({retired=false,fenced=true,pr:prChange={},commentGon
   try{return await run();}finally{Object.assign(console,{warn,log});}
  };
  const saved=()=>files.get(file);
- return {state,saved,candidate,files,file,problem,claim,
+ return {state,saved,candidate,files,file,problem,claim,github,
   // Another tool writes an evidence file (index.json in its indented form).
   put:(name,data)=>{files.set(name,structuredClone(data));stored.set(name,Buffer.from(name==='index.json'?JSON.stringify(data,null,2)+'\n':JSON.stringify(data)+'\n'));},
   sha:name=>files.has(name)?blob(bytesOf(name)).sha:null,
@@ -1743,5 +1748,40 @@ test('a deleted saved tracker is found or recreated once and other PATCH failure
   github.request=async()=>{throw Error('GitHub 503');};
   await assert.rejects(sync(),/GitHub 503/);
   assert.equal(report.trackingCommentId,id);
+ }
+});
+
+test('a late report PUT becomes the next save base only while its exact bytes are current',async t=>{
+ for(const foreign of [false,true]){
+  const w=await releaseWorld({pr:CLOSED,strict:true});t.after(w.cleanup);
+  let delayed,base,reads=0,landed,lateWrites=0;
+  w.state.beforeEvidence=(op,file,body)=>{
+   if(file!==w.file)return;
+   if(op==='PUT'&&!delayed){
+    base=body.sha;
+    delayed=JSON.parse(Buffer.from(body.content,'base64'));
+    throw Error('GitHub 502');
+   }
+   if(op==='GET'&&delayed)reads++;
+   if(op==='PUT'&&reads===1&&!landed){
+    assert.equal(w.sha(file),base);
+    w.put(file,delayed);landed=w.sha(file);
+    if(foreign)w.put(file,{...delayed,note:'another writer'});
+   }
+   if(op==='PUT'&&body.sha===landed)lateWrites++;
+  };
+  const error=await w.run();
+  if(foreign){
+   assert.equal(error,changed);assert.equal(w.saved().note,'another writer');
+   assert.equal(lateWrites,0);
+  }else{
+   assert.match(error,/GitHub 502/);
+   assert.equal(lateWrites,1);
+   assert.match(w.saved().error,/GitHub 502/);
+   w.state.beforeEvidence=null;
+   const content=Buffer.from(JSON.stringify(delayed)+'\n').toString('base64');
+   await assert.rejects(w.github.request('/contents/'+w.file,{method:'PUT',body:{sha:base,content}}),/GitHub 409/);
+   assert.match(w.saved().error,/GitHub 502/);
+  }
  }
 });

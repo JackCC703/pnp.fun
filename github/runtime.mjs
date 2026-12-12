@@ -175,7 +175,7 @@ const nonexecutions={
  2:['MAJORITY_DISAGREE','undetermined'],3:['MAJORITY_TIMEOUT','validators-timeout'],
  4:['DETERMINISTIC_VIOLATION','undetermined'],5:['NO_MAJORITY','undetermined'],
 };
-function finalReceipt(r,status,hash,expected){
+export function finalReceipt(r,status,hash,expected){
  const registration=expected?.method==='register'&&typeof expected.sender==='string'&&Array.isArray(expected.args);
  const decision=Number.isInteger(r.result)&&nonexecutions[r.result];
  const unexecuted=status==='FINALIZED'&&decision&&r.leader_only===false&&
@@ -201,7 +201,7 @@ function finalReceipt(r,status,hash,expected){
  return clean(r);
 }
 
-export async function finalized(client,hash,expected,{wait=sleep,now=Date.now}={}){
+export async function finalized(client,hash,expected,{wait=sleep,now=Date.now,deferPendingRegistration=false}={}){
  const outcome=await pollWithAdaptiveBackoff({
   budgetMs:FINALIZED_POLL_BUDGET_MS,
   wait,
@@ -211,6 +211,11 @@ export async function finalized(client,hash,expected,{wait=sleep,now=Date.now}={
    const status=studioTransactionStatus(r);
    const receipt=finalReceipt(r,status,hash,expected);
    if(receipt)return {settled:true,receipt};
+   if(deferPendingRegistration&&expected.method==='register'){
+    verifyReceiptCall(r,{hash,...expected});
+    if(r.from_address?.toLowerCase()!==expected.sender.toLowerCase())throw Error('Registration receipt has an unexpected sender');
+    throw Object.assign(Error('Transaction '+status+': '+hash),{hash,code:'STUDIO_REGISTER_DECIDED'});
+   }
    return {settled:false};
   },
   shouldContinue:state=>!state.settled,

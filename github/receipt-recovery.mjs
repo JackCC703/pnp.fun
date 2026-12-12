@@ -1,7 +1,7 @@
 import { operatorHistory } from './studio-history.mjs';
 import { abi } from 'genlayer-js';
-import { verifyReceipt } from '../src/studio.mjs';
-import { FinalizedExecutionError, finalizedExecutionFailure, studioTransactionStatus } from './runtime.mjs';
+import { verifyReceipt, verifyReceiptCall } from '../src/studio.mjs';
+import { finalReceipt, FinalizedExecutionError, finalizedExecutionFailure, studioTransactionStatus } from './runtime.mjs';
 
 const ADDRESS = /^0x[0-9a-f]{40}$/i;
 const HASH = /^0x[0-9a-f]{64}$/i;
@@ -36,7 +36,7 @@ function readHistoryCall(row) {
 // Null is an absence from this Studio history snapshot, which can lag a new broadcast.
 // `since` (epoch ms) is a time before which this exact call cannot have been sent.
 // It lets the history reader stop early; `complete` prefers the whole history.
-export async function recoverReceipt(client, { address, sender, method, args, independent = false, since, complete = false }) {
+export async function recoverReceipt(client, { address, sender, method, args, independent = false, since, complete = false, consumedNonce }) {
   if (typeof address !== 'string' || !ADDRESS.test(address) ||
       typeof sender !== 'string' || !ADDRESS.test(sender) ||
       typeof method !== 'string' || !method || !Array.isArray(args) || typeof independent !== 'boolean' ||
@@ -51,6 +51,7 @@ export async function recoverReceipt(client, { address, sender, method, args, in
 
   const matching = new Set();
   let operatorRows = 0;
+  const occupants = [];
   for (const row of history) {
     if (row?.to_address === null) continue;
     const own = matchesAddress(row?.from_address, sender);
@@ -74,14 +75,29 @@ export async function recoverReceipt(client, { address, sender, method, args, in
       throw Error('Complete Studio transaction history must contain at most 1,000 rows from the enrolled sender');
     }
     const call = readHistoryCall(row);
-    if (call.method !== method || !Buffer.from(abi.calldata.encode(call.args)).equals(expectedArgs)) continue;
+    if (call.method !== method || !Buffer.from(abi.calldata.encode(call.args)).equals(expectedArgs)) {
+      // Only a top-level signed call can account for the executor's envelope nonce.
+      if (Number.isSafeInteger(consumedNonce) && row.type === 2 && row.nonce === consumedNonce &&
+          row.triggered_by_hash === null && call.method && HASH.test(row.hash)) occupants.push({ row, call });
+      continue;
+    }
     if (typeof row.hash !== 'string' || !HASH.test(row.hash)) {
       throw Error('Matching Studio transaction has a malformed hash');
     }
     matching.add(row.hash.toLowerCase());
   }
 
-  if (!matching.size) return null;
+  if (!matching.size) {
+    if (occupants.length !== 1) return null;
+    const [{ row, call }] = occupants;
+    let receipt;
+    try { receipt = await client.getTransaction({ hash: row.hash }); }
+    catch { return null; } // A missing receipt cannot identify the other envelope.
+    if (receipt?.nonce !== consumedNonce || !matchesAddress(receipt.from_address, sender)) return null;
+    try { verifyReceiptCall(receipt, { hash: row.hash, address, ...call }); }
+    catch { return null; }
+    return { differentCall: row.hash };
+  }
   if (matching.size !== 1) {
     throw Object.assign(Error('Ambiguous Studio history contains multiple matching transactions'), {
       code: 'AMBIGUOUS_STUDIO_HISTORY',
@@ -107,6 +123,17 @@ export async function recoverReceipt(client, { address, sender, method, args, in
     throw Object.assign(Error(`Matching Studio transaction ${hash} failed receipt verification: ${cause.message}`, { cause }), {
       code: 'STUDIO_MATCH_INVALID', hash,
     });
+  }
+  if (method === 'register') {
+    try {
+      const verified = finalReceipt(receipt, status, hash, { address, sender, method, args, independent });
+      if (verified) return { hash, receipt: verified };
+    } catch (error) {
+      if (error instanceof FinalizedExecutionError || ['STUDIO_REGISTER_DECIDED','STUDIO_REGISTER_UNEXECUTED'].includes(error.code)) throw error;
+      throw Object.assign(Error(`Matching Studio transaction ${hash} failed receipt verification: ${error.message}`), {
+        code: 'STUDIO_MATCH_INVALID', hash,
+      });
+    }
   }
   if (status !== 'FINALIZED') {
     throw Object.assign(Error(`Matching Studio transaction ${hash} has not finalized (${status ?? 'unknown status'})`), {

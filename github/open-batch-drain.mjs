@@ -192,13 +192,13 @@ export async function drainOpenClaimBatch({
   processedIds.add(selected.commentId);
   log.log(`Batch drain [${outcomes.length+1}/${maxAdditional}]: executing no-Docker claim comment ${selected.commentId} (${selected.id}).`);
   try{
-   await executeClaim({
+   const result=await executeClaim({
     commentId:selected.commentId,
     retryHash:selected.retryHash,
     candidate:selected,
     ...(batchIntake?{intake:batchIntake}:{}),
    });
-   outcomes.push({commentId:selected.commentId,id:selected.id,status:'completed'});
+   outcomes.push({commentId:selected.commentId,id:selected.id,status:result?.deferred?'deferred':'completed'});
   }catch(error){
    if(isFatalBatchError(error))throw error;
    if(error instanceof EvidenceChangedElsewhere){
@@ -462,7 +462,7 @@ export async function drainOpenClaimPipeline({
   const used=github?.usage?.();
   try{
    const result=await executeClaim(call);
-   outcomes.push({commentId:item.commentId,id:item.id,kind,status:result?.windowDeferred===true?'window-open':'completed'});
+   outcomes.push({commentId:item.commentId,id:item.id,kind,status:result?.deferred?'deferred':result?.windowDeferred===true?'window-open':'completed'});
   }catch(error){
    if(isFatalBatchError(error))throw error;
    if(error instanceof EvidenceChangedElsewhere){
@@ -496,10 +496,13 @@ export async function drainOpenClaimPipeline({
     !positiveId(entry.commentId)||typeof entry.id!=='string')continue;
    let cached=reports.get(entry.id);
    if(!cached||cached.updatedAt!==entry.updatedAt){
-    cached={updatedAt:entry.updatedAt,claim:inFlightClaim(entry,await readEvidence(`reports/${entry.id}.json`),d)};
+    const report=await readEvidence(`reports/${entry.id}.json`);
+    // A report save can land before its index update. A deferred registration has no merge pass.
+    const stopped=report?.id===entry.id&&report.commentId===entry.commentId&&(report.registrationPendingSince||report.operatorStop);
+    cached={updatedAt:entry.updatedAt,claim:stopped?null:inFlightClaim(entry,report,d)};
     reports.set(entry.id,cached);
    }
-   flight.push(cached.claim);
+   if(cached.claim)flight.push(cached.claim);
   }
   return flight;
  }

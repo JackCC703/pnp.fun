@@ -224,8 +224,14 @@ export async function executeDecision({id,chain,github,journal,evidenceCheck='op
   await journal.finalizedCheck?.({id:finalCheck.id,head:d.head,receiptHash:d.receiptHash});
   const current=await waitForMerge({d,github,policy,finalCheck,evidenceCheck,wait,now,verifySnapshot});
   let merged;
-  if(current.merged){merged={merged:true,sha:current.merge_commit_sha};}
-  else {if(current.state!=='open'||current.mergeable!==true)throw Error('PR not mechanically mergeable');merged=await github.merge(d.pr,d.head);}
+  if(current.merged){
+    if(journal.ownsMerge&&!journal.ownsMerge(d,current))throw new CanonicalMergeMismatch('PR merged before this claim was approved');
+    merged={merged:true,sha:current.merge_commit_sha};
+  }else{
+    if(current.state!=='open'||current.mergeable!==true)throw Error('PR not mechanically mergeable');
+    await journal.beforeMerge?.(d);
+    merged=await github.merge(d.pr,d.head);
+  }
   if(!merged.merged||!merged.sha)throw Error('Merge not confirmed');
   // Exact-base merges need [base, head] and an identical tree; non-strict rulesets
   // may also produce [P, head] for a canonical descendant P of the signed base,
@@ -234,11 +240,17 @@ export async function executeDecision({id,chain,github,journal,evidenceCheck='op
     await verifyCanonicalMergeCommit({github,...objects,branch:d.branch,headSha:d.head,baseSha:d.base,mergeSha:merged.sha,
       checkCanonicalBranch:false,allowAncestor:!policy.required_status_checks.strict});
   }catch(error){
-    if(error instanceof CanonicalMergeMismatch)throw Error('Merge commit does not bind approved base and head: '+error.message);
+    if(error instanceof CanonicalMergeMismatch)throw new CanonicalMergeMismatch('Merge commit does not bind approved base and head: '+error.message);
     throw error;
   }
+  // GitHub can lag right after the merge this pass made. That stays an ordinary failure: the
+  // saved merge intent lets the next pass verify the same merge again. A merge found already
+  // made and still not on the branch is a mismatch for an operator.
   const confirmed=await github.pr(d.pr);
-  if(!confirmed.merged||confirmed.base.ref!==d.branch||confirmed.head.sha!==d.head||confirmed.merge_commit_sha!==merged.sha||!await github.canonicalMerge(d.branch,merged.sha))throw Error('Merge is not confirmed on the canonical branch');
+  if(!confirmed.merged||confirmed.base.ref!==d.branch||confirmed.head.sha!==d.head||confirmed.merge_commit_sha!==merged.sha||await github.canonicalMerge(d.branch,merged.sha)!==true){
+    const message='Merge is not confirmed on the canonical branch';
+    throw current.merged?new CanonicalMergeMismatch(message):Error(message);
+  }
   await journal.record(id,merged.sha);
   // Persisted journal + on-contract idempotency recover a crash after merge.
   await chain.confirmMerge(id,d.head,merged.sha);

@@ -79,7 +79,8 @@ export async function readOperatorHistory({ address, sender, since, complete = f
       if (row.type === 2 && typeof calldata !== 'string') throw Error('Missing Studio history calldata');
       calldataBytes += typeof calldata === 'string' ? calldata.length : 0;
       if (calldataBytes > pageBytes) throw Error('Studio history calldata exceeds the byte limit');
-      rows.push({ hash: row.hash, type: row.type, from_address: row.from_address, to_address: row.to_address, data: { calldata } });
+      rows.push({ hash: row.hash, type: row.type, from_address: row.from_address, to_address: row.to_address,
+        nonce: row.nonce, triggered_by_hash: row.triggered_by_hash, data: { calldata } });
     }
     offset += items.length;
     if (bounded && !reachedBound && offset >= MAX_HISTORY_SCAN_ROWS && offset < total) {

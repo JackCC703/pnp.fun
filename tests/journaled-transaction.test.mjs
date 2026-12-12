@@ -366,46 +366,82 @@ test('automatic recovery reconciles a lost broadcast response without a second w
  assert.equal(runs.flatMap(run => run.state.calls).filter(call => call==='write').length,1);
 });
 
-test('a dropped unbroadcast intent clears only after settled nonces, grace window or consumed nonce, and a second empty history check', async () => {
-  const dropped = harness();
-  dropped.state.onWrite = () => { throw Error('HTTP 502 Bad Gateway'); };
-  await assert.rejects(dropped.run(), /HTTP 502/);
-  const stale = structuredClone(dropped.state.saved[0]);
+const signedAt = '2026-12-05T10:00:00.000Z';
+const afterGrace = () => Date.parse(signedAt) + 120_000;
+function localSigner(h, nonce) {
+  h.input.client.writeContractWithIntent = async (call, sign) => {
+    await sign({ nonce, signedAt });
+    return h.input.client.writeContract(call);
+  };
+}
+async function lostHash() {
+  const h = harness();
+  localSigner(h, 10);
+  h.state.onSave = () => { if (h.transactions[stage]?.hash) throw Error('lost hash save'); };
+  await assert.rejects(h.run(), /lost hash save/);
+  assert.equal(h.state.calls.filter(call => call === 'write').length, 1);
+  return structuredClone(h.state.saved[0]);
+}
 
-  const tooFresh = harness(structuredClone(stale));
-  tooFresh.input.client.getTransactionCount = async () => 10;
-  await assert.rejects(
-    tooFresh.run({ staleIntentAt: '2026-12-05T10:00:00.000Z', now: () => Date.parse('2026-12-05T10:01:00.000Z') }),
-    /Ambiguous broadcast/
-  );
+test('consumed nonce with empty history keeps the intent until the exact broadcast appears', async () => {
+  const durable = await lostHash();
+  const h = harness(structuredClone(durable)), waits = [];
+  h.input.client.getTransactionCount = async () => 11;
+  await assert.rejects(h.run({ wait: async ms => waits.push(ms), now: afterGrace }), { code: 'STUDIO_NONCE_UNRESOLVED' });
+  assert.equal(waits.reduce((sum, ms) => sum + ms, 0), 30_000);
+  assert.ok(h.state.calls.filter(call => call === 'history').length > 2);
+  assert.deepEqual(h.transactions, durable);
+  assert.ok(!h.state.calls.includes('write'));
+  const later = harness(structuredClone(h.transactions));
+  later.state.history = [historyRow()];
+  assert.equal((await later.run()).hash, hash);
+  assert.ok(!later.state.calls.includes('write'));
+  assert.equal(later.state.saved.at(-1)[stage].receipt.hash, hash);
+});
 
-  const mempoolPending = harness(structuredClone(stale));
-  mempoolPending.input.client.getTransactionCount = async ({ blockTag }) => blockTag === 'pending' ? 11 : 10;
-  await assert.rejects(
-    mempoolPending.run({ staleIntentAt: '2026-12-05T10:00:00.000Z', now: () => Date.parse('2026-12-05T10:05:00.000Z') }),
-    /Ambiguous broadcast/
-  );
+test('only an identified different call at the consumed nonce permits another signature', async () => {
+  const durable = await lostHash();
+  for (const proof of ['different call','different nonce','child transaction','unbound receipt']) {
+    const h = harness(structuredClone(durable));
+    const data = encode(method, ['other claim', 1]);
+    h.state.history = [{ ...historyRow(secondHash), data: { calldata: data.toString('base64') },
+      triggered_by_hash: proof === 'child transaction' ? hash : null, nonce: proof === 'different nonce' ? 11 : 10 }];
+    const read = h.input.client.getTransaction;
+    h.input.client.getTransaction = async query => query.hash === secondHash
+      ? finalized({ hash: secondHash, nonce: proof === 'unbound receipt' ? 9 : 10, data: { calldata: { raw: [...data] } } })
+      : read(query);
+    h.input.client.getTransactionCount = async () => 12;
+    localSigner(h, 12);
+    if (proof === 'different call') {
+      assert.equal((await h.run({ wait: async () => {} })).hash, hash);
+      assert.equal(h.state.calls.filter(call => call === 'write').length, 1);
+      assert.deepEqual(h.transactions[stage].replacedNonce, { nonce: 10, hash: secondHash });
+    } else {
+      await assert.rejects(h.run({ wait: async () => {} }), { code: 'STUDIO_NONCE_UNRESOLVED' });
+      assert.deepEqual(h.transactions, durable);
+      assert.ok(!h.state.calls.includes('write'));
+    }
+  }
+});
 
-  const settled = harness(structuredClone(stale));
-  settled.input.client.getTransactionCount = async () => 10;
-  const recoveredWrite = await settled.run({
-    staleIntentAt: '2026-12-05T10:00:00.000Z',
-    now: () => Date.parse('2026-12-05T10:05:00.000Z'),
-  });
-  assert.equal(recoveredWrite.hash, hash);
-  assert.equal(settled.state.calls.filter(c => c === 'write').length, 1);
-
-  const staleRecoverOnly = harness(structuredClone(stale));
-  staleRecoverOnly.input.client.getTransactionCount = async () => 10;
-  await assert.rejects(
-    staleRecoverOnly.run({
-      recoverOnly: true,
-      staleIntentAt: '2026-12-05T10:00:00.000Z',
-      now: () => Date.parse('2026-12-05T10:05:00.000Z'),
-    }),
-    { code: 'RECOVERY_STAGE_MISSING' }
-  );
-  assert.deepEqual(staleRecoverOnly.transactions, {});
+test('a dropped broadcast can only be replaced at the original unconsumed nonce after grace', async () => {
+  const durable = await lostHash();
+  for (const condition of ['settled','too fresh','pending','nonce raced','older intent','recovery only','lower nonce']) {
+    const h = harness(structuredClone(durable));
+    if (condition === 'older intent') delete h.transactions[stage].nonce;
+    localSigner(h, condition === 'nonce raced' ? 11 : condition === 'lower nonce' ? 9 : 10);
+    h.input.client.getTransactionCount = async ({ blockTag }) => condition === 'pending' && blockTag === 'pending'
+      ? 11 : condition === 'lower nonce' ? 9 : 10;
+    const run = h.run({ now: condition === 'too fresh' ? () => Date.parse(signedAt) : afterGrace, recoverOnly: condition === 'recovery only' });
+    if (condition === 'settled') {
+      assert.equal((await run).hash, hash);
+      assert.equal(h.state.calls.filter(c => c === 'write').length, 1);
+    } else {
+      await assert.rejects(run, /Check Studio history|Ambiguous broadcast/);
+      assert.ok(h.transactions[stage].intent);
+      assert.ok(!h.state.calls.includes('write'));
+    }
+  }
 });
 
 test('journaledReview uses adaptive backoff for appeal polling while preserving the exact 5-minute deadline', async t => {

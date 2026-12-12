@@ -4,12 +4,16 @@
 // finalized state only and `nativeAccepted` from accepted state. Every Studio read and write
 // is logged in order in `state.events`.
 import test from 'node:test';
+import {EvidenceChangedElsewhere} from '../github/evidence-file.mjs';
+import {REGISTRATION_WAIT_MS,legacyRegistrationFence} from '../github/open-select.mjs';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {execFileSync} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
+import {serialize,deserialize} from 'node:v8';
 import {privateKeyToAccount} from 'viem/accounts';
 import {abi} from 'genlayer-js';
 import {canonical,digest,message} from '../src/security.mjs';
@@ -17,7 +21,7 @@ import {FULL_LEAN} from '../src/full-lean.mjs';
 import {sha256,openNativeConfiguration} from '../src/open-research.mjs';
 import {readOpenClaimComment} from '../github/open-select.mjs';
 import {adaptivePollDelay,FINALIZED_POLL_BUDGET_MS} from '../github/runtime.mjs';
-import {executeOpenClaim,openEvidenceJSON,V6_HEADER_FIELDS} from '../github/open-worker.mjs';
+import {runOpenWorkerStep,executeOpenClaim,openEvidenceJSON,V6_HEADER_FIELDS} from '../github/open-worker.mjs';
 
 const commit=x=>x.repeat(40);
 const hash=x=>x.repeat(64);
@@ -255,7 +259,12 @@ async function acceptedWorld({large=false}={}){
  const since=()=>{const events=state.events.slice(mark);mark=state.events.length;return events;};
  const eventPath=path.join(temp,'dispatch.json');
  fs.writeFileSync(eventPath,JSON.stringify({inputs:{comment_id:String(COMMENT)}}));
- return {state,saved,id,tx,script,since,dispatch:{GITHUB_EVENT_NAME:'workflow_dispatch',GITHUB_EVENT_PATH:eventPath},
+ return {state,saved,id,tx,script,since,github,clients,
+  snapshot:()=>({files:[...files],pr:state.pr,txs:state.txs}),
+  restore(snapshot){
+   for(const [name,value] of snapshot.files)files.set(name,value);
+   Object.assign(state,{pr:snapshot.pr,txs:snapshot.txs});
+  },dispatch:{GITHUB_EVENT_NAME:'workflow_dispatch',GITHUB_EVENT_PATH:eventPath},
   resumeAcceptedRegistration(on){
    state.txs.push({hash:REGISTER,from:d.verifier,method:'register',args:[evidenceJSON],status:'ACCEPTED',queue:[]});
    report.transactions.register={hash:REGISTER};
@@ -270,8 +279,9 @@ async function acceptedWorld({large=false}={}){
   // One worker pass for this comment. Resolves to the pass's result, or {error} for a failed pass.
   run:(options={})=>{
    since();
-   return fast(()=>executeOpenClaim({commentId:String(COMMENT),problem,github,clients,protocolRoot:root,pipeline:true,actOnAccepted:true,
-    intake:{contract:address('7'),has:async()=>{state.events.push('rpc:wallet_request');return true;}},...options,env:{GITHUB_RUN_ID:'1',GITHUB_EVENT_NAME:'schedule',...options.env}}))
+   const pass=()=>executeOpenClaim({commentId:String(COMMENT),problem,github,clients,protocolRoot:root,pipeline:true,actOnAccepted:true,
+    intake:{contract:address('7'),has:async()=>{state.events.push('rpc:wallet_request');return true;}},...options,env:{GITHUB_RUN_ID:'1',GITHUB_EVENT_NAME:'schedule',...options.env}});
+   return fast(()=>options.primary?runOpenWorkerStep(pass):pass())
     .then(result=>result,error=>({error:String(error.message).split('\n')[0],failure:String(error.message)}));
   },
  };
@@ -536,11 +546,13 @@ for(const scenario of ['appeal succeeds','finalized undetermined','canceled regi
    const options={actOnAccepted:on};
    if(scenario==='appeal succeeds'){
     w.script('register',['UNDETERMINED'],{now:true});
-    assert.match((await w.run(options)).error,/Transaction UNDETERMINED/);
+    assert.equal((await w.run(options)).deferred,true);
+    assert.match(w.saved().error,/Transaction UNDETERMINED/);
     assert.equal(Boolean(w.saved().record),on);
     assert.equal(w.saved().blockedConsensus,false);
     assert.equal(w.index().needsResume,true);
     w.script('register',['APPEAL_COMMITTING','FINALIZED']);
+    assert.equal((await w.run(options)).deferred,true);
     assert.equal((await w.run(options)).windowDeferred,true);
     assert.equal(w.saved().record.status,'provisional');
    }else{
@@ -752,4 +764,193 @@ test('a credited report containing 60 KB of registered evidence stays below 150 
  t.diagnostic(JSON.stringify({evidence,bytes}));
  assert.ok(evidence>=60_000&&evidence<=65_536,String(evidence));
  assert.ok(bytes<150_000,String(bytes));
+});
+
+async function mergeWorld(t){
+ const {w}=await acceptedPass(t);
+ w.tx('adjudicate').deadline=Math.floor(Date.now()/1000)-5;
+ w.script('register',['FINALIZED']);
+ w.script('adjudicate',['FINALIZED']);
+ return w;
+}
+
+for(const stop of ['intent save','commit save conflict','commit save failure','crash after merge','final check save']){
+ test('merge recovery from the remote report after '+stop,async t=>{
+  if(process.env.TEST_MERGE_REMOTE){
+   const w=await acceptedWorld();t.after(w.cleanup);
+   w.restore(deserialize(fs.readFileSync(0)));
+   w.github.merge=async()=>assert.fail('the PR already merged');
+   const outcome=await w.run();
+   assert.equal(outcome.status,'credited',outcome.failure);
+   assert.equal(w.saved().mergeCommit,w.state.pr.merge_commit_sha);
+   assert.equal(w.state.events.filter(e=>e==='write:confirm_merge').length,1);
+   return;
+  }
+  const w=await mergeWorld(t);
+  const request=w.github.request,merge=w.github.merge;
+  let interrupt=true,merges=0;
+  w.github.request=async(url,options)=>{
+   if(interrupt&&options?.method==='PUT'&&url.startsWith('/contents/reports/')){
+    const next=JSON.parse(Buffer.from(options.body.content,'base64'));
+    if(stop==='commit save conflict'&&next.mergeCommit)throw new EvidenceChangedElsewhere();
+    if(stop==='commit save failure'&&next.mergeCommit||stop==='intent save'&&next.mergeIntent||
+      stop==='final check save'&&next.finalizedCheck)throw Error(stop);
+   }
+   return request(url,options);
+  };
+  w.github.merge=async(...args)=>{
+   merges++;
+   assert.equal(w.saved().mergeIntent?.head,w.state.pr.head.sha,'intent must be durable before the GitHub merge');
+   assert.equal(w.saved().mergeIntent.base,w.state.pr.base.sha);
+   assert.ok(Number.isFinite(Date.parse(w.saved().mergeIntent.at)));
+   const result=await merge(...args);
+   if(interrupt&&stop==='crash after merge')throw new EvidenceChangedElsewhere();
+   return result;
+  };
+  const failed=await w.run();
+  assert.ok(failed.error);
+  assert.equal(merges,['intent save','final check save'].includes(stop)?0:1);
+  assert.equal(w.saved().mergeCommit,undefined);
+  assert.equal(w.state.events.includes('write:confirm_merge'),false);
+  if(merges===1){
+   // Only the fake remote evidence, GitHub PR and Studio transactions survive the worker.
+   execFileSync(process.execPath,['--test','--experimental-test-isolation=none','--test-name-pattern=^merge recovery from the remote report after '+stop+'$',
+    fileURLToPath(import.meta.url)],{env:{...process.env,NODE_TEST_CONTEXT:'',TEST_MERGE_REMOTE:'1'},input:serialize(w.snapshot())});
+   return;
+  }
+  interrupt=false;
+  const outcome=await w.run();
+  assert.equal(outcome.status,'credited',outcome.failure);
+  assert.equal(w.saved().mergeCommit,w.state.pr.merge_commit_sha);
+  assert.equal(merges,1);
+  assert.equal(w.state.events.filter(e=>e==='write:confirm_merge').length,1);
+ });
+}
+
+for(const proof of ['no intent','different head','different base','wrong parents','off branch','open PR']){
+ test('saved merge intent recovery checks '+proof,async t=>{
+  const w=await mergeWorld(t),report=w.saved();
+  if(proof!=='no intent')report.mergeIntent={head:proof==='different head'?commit('e'):report.head,
+   base:proof==='different base'?commit('e'):report.base,at:new Date().toISOString()};
+  if(proof!=='open PR')Object.assign(w.state.pr,{merged:true,state:'closed',merge_commit_sha:commit('5')});
+  if(proof==='wrong parents')w.github.commit=async sha=>({sha,parents:[],tree:{sha:commit('6')}});
+  if(proof==='off branch')w.github.canonicalMerge=async()=>false;
+  const outcome=await w.run();
+  if(proof==='open PR')assert.equal(outcome.status,'credited',outcome.failure);
+  else{
+   assert.equal(outcome.deferred,true);
+   assert.equal(w.saved().blockedConsensus,true);assert.equal(w.index().needsResume,false);
+   assert.match(w.saved().error,/PR merged before|approved base and head|canonical branch/);
+   assert.equal(w.state.events.includes('write:confirm_merge'),false);
+  }
+ });
+}
+
+for(const on of [false,true])for(const final of ['success','undetermined']){
+ test(`lost register hash recovers UNDETERMINED then finalized ${final}, accepted switch ${on}`,async t=>{
+  const w=await acceptedWorld();t.after(w.cleanup);
+  w.resumeAcceptedRegistration(false);
+  delete w.saved().transactions.register.hash;
+  // Lose the hash save after the verifier has already signed.
+  const call=w.tx('register'),bytes=Buffer.from(abi.calldata.encode({method:'register',args:call.args}));
+  w.saved().transactions.register.intent={address:w.saved().contract.toLowerCase(),sender:call.from.toLowerCase(),
+   method:'register',argsSha256:createHash('sha256').update(abi.calldata.encode(call.args)).digest('hex'),independent:false};
+  w.clients.verifier.readOperatorHistory=async()=>[{hash:REGISTER,type:2,from_address:call.from,
+   to_address:w.saved().contract,data:{calldata:bytes.toString('base64')}}];
+  w.script('register',['UNDETERMINED'],{now:true});
+  const options={actOnAccepted:on};
+  assert.equal((await w.run(options)).deferred,true);
+  assert.equal(w.saved().blockedConsensus,false);
+  assert.equal(w.saved().transactions.register.hash,REGISTER);
+  assert.equal(w.saved().transactions.register.receipt,undefined);
+  assert.ok(w.saved().registrationPendingSince);
+  assert.equal(reads(w.since(),'register','UNDETERMINED'),1);
+  w.script('register',['FINALIZED'],{now:true});
+  if(final==='undetermined')w.state.alterReceipt=live=>({...live,result:2,result_name:'MAJORITY_DISAGREE',
+   lifecycle:{state:'finalized',outcome:'undetermined'}});
+  const outcome=await w.run(options);
+  if(final==='success'){
+   assert.equal(outcome.windowDeferred,true,outcome.failure);
+   assert.equal(w.saved().transactions.register.receipt.hash,REGISTER);
+  }else{
+   assert.match(outcome.error,/Transaction UNDETERMINED/);
+   assert.equal(w.saved().blockedConsensus,true);
+   assert.equal(w.index().needsResume,false);
+  }
+  assert.equal(w.saved().registrationPendingSince,undefined);
+  assert.equal(w.state.events.includes('write:register'),false);
+ });
+}
+
+test('registration wait age fences the claim and dispatch verifies its saved hash after finality',async t=>{
+ const w=await acceptedWorld();t.after(w.cleanup);
+ t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-12-12T12:00:00Z')});
+ w.resumeAcceptedRegistration(true);
+ w.script('register',['UNDETERMINED'],{now:true});
+ assert.equal((await w.run()).deferred,true);
+ assert.equal(await w.run({primary:true}),0,'a deferred primary step lets the workflow drain');
+ const since=w.saved().registrationPendingSince;
+ assert.equal(REGISTRATION_WAIT_MS,150*60_000);
+ t.mock.timers.tick(REGISTRATION_WAIT_MS-1);
+ assert.equal((await w.run()).deferred,true);
+ assert.equal(w.saved().registrationPendingSince,since);
+ assert.equal(w.saved().blockedConsensus,false);
+ t.mock.timers.tick(1);
+ assert.equal((await w.run()).deferred,true);
+ assert.equal(w.saved().registrationPendingSince,since);
+ assert.equal(w.saved().blockedConsensus,true);
+ assert.equal(w.index().needsResume,false);
+ assert.equal(w.saved().transactions.register.hash,REGISTER);
+ assert.equal(w.saved().completedAt,undefined);
+ assert.match((await w.run()).error,/Inspect the saved hash/);
+ w.script('register',['FINALIZED'],{now:true});
+ assert.equal((await w.run({env:w.dispatch})).windowDeferred,true);
+ assert.equal(w.saved().operatorStop,undefined);
+});
+
+test('only the exact historical nonfinal register fence reopens automatically',async t=>{
+ const w=await acceptedWorld();t.after(w.cleanup);
+ w.resumeAcceptedRegistration(false);
+ const report=w.saved();
+ report.blockedConsensus=true;report.status='registration-pending';
+ report.error=`Matching Studio transaction ${REGISTER} has not finalized (LEADER_TIMEOUT)`;
+ assert.equal(legacyRegistrationFence(report),true);
+ for(const altered of [{completedAt:CREATED},{error:report.error+' (other failure)'},{error:report.error.replace(REGISTER,REVIEW)},
+  {transactions:{register:{hash:REGISTER,failedReceipt:{hash:REGISTER}}}},{transactions:{register:{hash:REGISTER,receipt:{hash:REGISTER}}}}])
+  assert.equal(legacyRegistrationFence({...report,...altered}),false);
+ w.script('register',['FINALIZED'],{now:true});
+ assert.equal((await w.run()).windowDeferred,true);
+ assert.equal(w.saved().blockedConsensus,undefined);
+});
+
+test('unidentified consumed register nonce fences only the claim until a dispatch recovers its hash',async t=>{
+ const w=await acceptedWorld();t.after(w.cleanup);
+ const verifier=w.clients.verifier;
+ verifier.writeContractWithIntent=async(call,sign)=>{
+  await sign({nonce:5,signedAt:new Date().toISOString()});
+  return verifier.writeContract(call);
+ };
+ verifier.getTransactionCount=async()=>6;
+ const request=w.github.request;
+ w.github.request=async(url,options)=>{
+  if(options?.method==='PUT'&&url.startsWith('/contents/reports/')&&JSON.parse(Buffer.from(options.body.content,'base64')).transactions.register?.hash)
+   throw new EvidenceChangedElsewhere();
+  return request(url,options);
+ };
+ assert.match((await w.run()).error,/Evidence changed/);
+ w.github.request=request;
+ assert.equal(w.saved().transactions.register.nonce,5);
+ assert.equal((await w.run()).deferred,true);
+ assert.match(w.saved().error,/nonce 5, stage register/);
+ assert.equal(w.saved().blockedConsensus,true);assert.equal(w.index().needsResume,false);
+ assert.equal(w.saved().completedAt,undefined);
+ assert.ok(w.saved().transactions.register.intent);
+ assert.match((await w.run()).error,/Check Studio history/);
+ const tx=w.tx('register');
+ verifier.readOperatorHistory=async()=>[{hash:REGISTER,type:2,from_address:tx.from,to_address:w.saved().contract,
+  data:{calldata:Buffer.from(abi.calldata.encode({method:'register',args:tx.args})).toString('base64')}}];
+ assert.equal((await w.run({env:w.dispatch})).windowDeferred,true);
+ assert.equal(w.saved().transactions.register.receipt.hash,REGISTER);
+ assert.equal(w.saved().operatorStop,undefined);
+ assert.equal(w.state.events.filter(e=>e==='write:register').length,1);
 });

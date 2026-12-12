@@ -14,6 +14,7 @@ import {
  DEFAULT_MIN_REMAINING_MS,
  defaultJobBudgetMs,
  drainOpenClaimBatch,
+ drainOpenClaimPipeline,
  isFatalBatchError,
  isPinnedSelectionTrigger,
  pinnedTriggerCommentId,
@@ -549,7 +550,8 @@ test('trigger classification distinguishes pinned comment/recovery runs from unp
   fs.writeFileSync(path.join(dir,'.open-math/open-policy.json'),JSON.stringify({version}));
   execFileSync(process.execPath,['scripts/render-open-workflows.mjs',dir,commit('6')],{cwd:ROOT,encoding:'utf8'});
   const research=fs.readFileSync(path.join(dir,'.github/workflows/research.yml'),'utf8');
-  // The drain runs in every job that holds the lock, even after a failed claim step.
+  // The drain uses Actions' implicit success() condition. A deferred primary returns 0.
+  assert.match(research,/if: steps.claim.outputs.comment_id != ''\n        timeout-minutes: (75|90)\n        run: node github\/open-worker\.mjs/);
   assert.match(research,/- name: Batch-drain pre-verified claims\n        run: node github\/open-batch-drain\.mjs\n        env:\n          PRIMARY_COMMENT_ID: \$\{\{ steps\.claim\.outputs\.comment_id \}\}/);
   assert.match(research,/run: node github\/open-batch-drain\.mjs\n        env:\n(?:          [^\n]+\n)+          STUDIO_API_KEY: \$\{\{ secrets\.STUDIO_API_KEY \}\}/);
  }
@@ -866,4 +868,42 @@ test('an unreadable run list (null) behaves like not pending in the batch drain'
  const result=await drainOpenClaimBatch({...h.options,preverifyPending:async()=>null});
  assert.equal(result.stopReason,'needs-docker');
  assert.deepEqual(h.calls.executed,[]);
+});
+
+for(const pipeline of [false,true])test('pending registration yields to two fresh claims for three jobs, pipeline '+pipeline,async()=>{
+ const problem=makeProblem(8),items=[];
+ const waiting=await makeQueuedClaim(problem,{index:1,note:true}),scope={repository:problem.deployment.repository,
+  chainId:problem.deployment.chainId,contract:problem.deployment.contract};
+ const stamp=new Date().toISOString();
+ items.push(waiting);
+ for(let index=2;index<=7;index++)items.push(await makeQueuedClaim(problem,{index,note:true}));
+ const h=buildQueueHarness(problem,items);
+ const available=new Set([waiting.commentId]);
+ h.entries.push({...scope,id:waiting.candidate.id,commentId:waiting.commentId,needsResume:true,
+  status:'registration-pending',updatedAt:stamp,registrationPendingSince:stamp});
+ h.reports.set(waiting.candidate.id,{...scope,id:waiting.candidate.id,pr:waiting.prNumber,head:waiting.claim.head,base:waiting.claim.base,
+  commentId:waiting.commentId,commentCreatedAt:waiting.candidate.createdAt,claim:waiting.candidate.envelope,
+  status:'registration-pending',transactions:{register:{hash:'0x'+hash('1')}},registrationPendingSince:stamp});
+ for(let job=0;job<3;job++){
+  const fresh=[];
+  for(const index of [2+job*2,3+job*2]){
+   const item=items[index-1];
+   available.add(item.commentId);fresh.push(item.commentId);
+  }
+  const opts={github:h.github,problem,readEvidence:h.readEvidence,intake:{has:async item=>available.has(item.commentId),canRetry:async()=>false}};
+  const primary=await selectOpenClaim({...opts,eventName:'schedule'});
+  assert.equal(primary.commentId,fresh[0]);
+  h.markCredited(h.byComment.get(primary.commentId));
+  const attempts=[];
+  const result=await (pipeline?drainOpenClaimPipeline:drainOpenClaimBatch)({...opts,primaryCommentId:primary.commentId,
+   jobStartMs:1,now:()=>1,maxDepth:1,maxClaims:5,planBuild:async()=>({needs_lean:false}),longRun:false,
+   executeClaim:async({commentId})=>{
+    attempts.push(commentId);
+    if(commentId===waiting.commentId)return {deferred:true};
+    h.markCredited(h.byComment.get(commentId));
+   },log:{log(){},warn(){}}});
+  assert.deepEqual(attempts,[fresh[1],waiting.commentId]);
+  assert.deepEqual(result.outcomes.map(o=>o.status),['completed','deferred']);
+  assert.equal(result.stopReason,'queue-empty');
+ }
 });

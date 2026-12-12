@@ -273,7 +273,7 @@ export async function selectOpenRecoveryClaim({github,problem,commentId,readEvid
  if(matches.length!==1)return null;
  const report=await readEvidence(`reports/${matches[0].id}.json`);
  if(!report||report.completedAt||['credited','rejected','invalid','expired'].includes(report.status))return null;
- if(automatic&&releaseFailedRecently(report))return null;
+ if(automatic&&(report.operatorStop||releaseFailedRecently(report)))return null;
  let candidate;
  try{candidate=await readOpenRecoveryClaim({report,problem,commentId});}catch{return null;}
  if(candidate.id!==matches[0].id)return null;
@@ -283,11 +283,23 @@ export async function selectOpenRecoveryClaim({github,problem,commentId,readEvid
  return await staleOpenRecoveryPR({github,candidate,pr,authorId,deployment:d})?candidate:null;
 }
 
+// A previous worker fenced the history reader's exact non-final registration message.
+export function legacyRegistrationFence(report){
+ const stage=report?.transactions?.register;
+ return report?.blockedConsensus===true&&report.status==='registration-pending'&&!report.record&&!report.completedAt&&!report.operatorStop&&
+  Object.keys(report.transactions??{}).length===1&&
+  /^0x[a-f0-9]{64}$/.test(stage?.hash)&&!stage.receipt&&!stage.failedReceipt&&
+  ['UNDETERMINED','LEADER_TIMEOUT','VALIDATORS_TIMEOUT'].some(status=>
+   report.error===`Matching Studio transaction ${stage.hash} has not finalized (${status})`);
+}
+
+export const REGISTRATION_WAIT_MS=150*60_000;
+
 export function eligibleOpenClaim({candidate,pr,deployment,canonicalHead,report,entries=[],explicit=false,baseEligible}){
  if(entries.some(e=>e.id===candidate.id&&(terminalEntry(e)||(!explicit&&e.status==='credited'&&e.needsResume!==true))))return false;
  if(report){
   if(!exactOpenReport(candidate,report,deployment)||TERMINAL.has(report.status)||(report.status==='rejected'&&report.completedAt)||
-   (!explicit&&(report.completedAt||report.blockedConsensus||report.status==='dependency-audit-pending')))return false;
+   (!explicit&&(report.completedAt||(report.blockedConsensus&&!legacyRegistrationFence(report))||report.status==='dependency-audit-pending')))return false;
   // A saved claim may need exact-receipt recovery after merge, or release after
   // its PR was closed/retargeted. Eligibility grants no write authority.
   return pr.merged!==true||(pr.head?.sha===candidate.claim.head&&pr.base.ref===deployment.branch);
@@ -364,6 +376,7 @@ export async function selectOpenClaim({github,problem,event={},eventName,readEvi
   }
   if(!report)report=await readEvidence(`reports/${item.id}.json`);
   if(requireSaved&&!report)return null;
+  if(!explicit&&report?.operatorStop)return null;
   const open=pr.state==='open'&&pr.merged===false&&pr.head?.sha===item.claim.head&&pr.base?.ref===d.branch;
   const baseEligible=open&&await baseCurrent(item.claim,pr);
   const current=open&&baseEligible;
@@ -380,7 +393,7 @@ export async function selectOpenClaim({github,problem,event={},eventName,readEvi
   // A fenced registered claim is never resumed here. Once its PR can no longer use it
   // (closed, retargeted, on another head, or unable to merge) only its slot is released.
   // An open PR on its signed head stays fenced; a merged PR is never released.
-  if(!explicit&&report?.blockedConsensus===true&&report.transactions?.register&&!current){
+  if(!explicit&&!legacyRegistrationFence(report)&&report?.blockedConsensus===true&&report.transactions?.register&&!current){
    const release=await selectOpenRecoveryClaim({github,problem,commentId,readEvidence,entries,automatic:true});
    return release&&release.abandonOnly!==true&&release.id===item.id?release:null;
   }
@@ -510,7 +523,9 @@ export async function selectOpenClaim({github,problem,event={},eventName,readEvi
  }
  // A merged result can wait on another attribution case indefinitely. It
  // should not consume every sweep while new contributor requests are ready.
- const active=await firstResumable(resumable.filter(entry=>entry.status!=='credited'));
+ const waitsForRegistration=entry=>entry.registrationPendingSince&&Date.now()-Date.parse(entry.registrationPendingSince)<REGISTRATION_WAIT_MS;
+ const waiting=new Set(entries.filter(waitsForRegistration).map(entry=>entry.commentId));
+ const active=await firstResumable(resumable.filter(entry=>entry.status!=='credited'&&!waiting.has(entry.commentId)));
  if(active)return active;
  const prs=await listOpenPullRequests(github,d.branch,MAX_OPEN_PR_PAGES);
  if(!prs)throw Error('Malformed PR queue');
@@ -522,7 +537,7 @@ export async function selectOpenClaim({github,problem,event={},eventName,readEvi
   if(!comments)throw Error('Malformed comment queue');
   let pr=null;
   for(const comment of comments.sort(oldest)){
-   if(excluded?.has(comment?.id)||skipCommentIds?.has(comment?.id))continue;
+   if(excluded?.has(comment?.id)||waiting.has(comment?.id)||skipCommentIds?.has(comment?.id))continue;
    // Exact pre-filters of candidate(): unparseable claims and terminal/credited index
    // entries can never be selected. No head-SHA pre-filter: a saved report stays
    // eligible on a moved head (eligibleOpenClaim recovery path).
@@ -538,7 +553,7 @@ export async function selectOpenClaim({github,problem,event={},eventName,readEvi
    skipCommentIds?.add(comment.id);
   }
  }
- return firstResumable(resumable.filter(entry=>entry.status==='credited'));
+ return firstResumable(resumable.filter(entry=>waiting.has(entry.commentId)||entry.status==='credited'));
 }
 
 // The credential-free notifier passes only a run ID. The protected worker

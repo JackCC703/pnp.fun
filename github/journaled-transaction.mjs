@@ -3,13 +3,14 @@ import { isDeepStrictEqual } from 'node:util';
 import { abi } from 'genlayer-js';
 import { EvidenceChangedElsewhere } from './evidence-file.mjs';
 import { recoverReceipt } from './receipt-recovery.mjs';
-import { acceptedOrFinalized, clean, finalized, FinalizedExecutionError } from './runtime.mjs';
+import { acceptedOrFinalized, clean, finalized, FinalizedExecutionError, pollWithAdaptiveBackoff } from './runtime.mjs';
 import { studioEnvelopeFailure } from '../src/studio-client.mjs';
 
 const ADDRESS = /^0x[0-9a-f]{40}$/i;
 const HASH = /^0x[0-9a-f]{64}$/i;
 const activeJournals = new WeakMap();
-const KNOWN_MATCH = new Set(['STUDIO_MATCH_UNFINALIZED', 'STUDIO_MATCH_UNAVAILABLE', 'STUDIO_MATCH_INVALID']);
+const KNOWN_MATCH = new Set(['STUDIO_MATCH_UNFINALIZED', 'STUDIO_MATCH_UNAVAILABLE', 'STUDIO_MATCH_INVALID', 'STUDIO_REGISTER_DECIDED', 'STUDIO_REGISTER_UNEXECUTED']);
+const NONCE_HISTORY_BUDGET_MS = 30_000;
 export const UNBROADCAST_GRACE_MS = 120_000;
 
 function validNonceCount(value) {
@@ -36,7 +37,7 @@ function sameIntent(saved, expected) {
 // with or without the option, waits for and verifies the FINALIZED receipt as before.
 export async function journaledTransaction({
   client, address, sender, method, args, independent = false, transactions, stage, save, recoverOnly = false,
-  staleIntentAt, now = Date.now, notBefore, timing, acceptAccepted = false, receiptForm,
+  staleIntentAt, now = Date.now, wait, notBefore, timing, acceptAccepted = false, receiptForm, deferPendingRegistration = false,
 }) {
   if (typeof address !== 'string' || !ADDRESS.test(address) ||
       typeof sender !== 'string' || !ADDRESS.test(sender) ||
@@ -123,13 +124,10 @@ export async function journaledTransaction({
     // notBefore is a time before which this exact call cannot exist (the signed claim
     // comment's creation). A saved intent means a broadcast may have happened, so that
     // scan stays complete whenever the history still fits the reader's row limit.
-    const lookup = () => recoverReceipt(client, notBefore === undefined ? expected
-      : { ...expected, since: notBefore, complete: Boolean(entry) });
-    if (!entry?.hash) {
-      let recovered;
-      mark('scanStartedAt');
+    async function lookup(consumedNonce) {
       try {
-        recovered = await lookup();
+        return await recoverReceipt(client, { ...expected, consumedNonce,
+          ...(notBefore === undefined ? {} : { since: notBefore, complete: Boolean(entry) }) });
       } catch (error) {
         if (error instanceof FinalizedExecutionError) {
           await rememberFailure(error);
@@ -143,37 +141,45 @@ export async function journaledTransaction({
         }
         throw error;
       }
+    }
 
+    if (!entry?.hash) {
+      mark('scanStartedAt');
+      const recovered = await lookup();
       mark('scanEndedAt');
       if (recovered) return await storeFinal(recovered.hash, clean(recovered.receipt), true);
+      let replaceNonce, differentCall;
+      const inspectNonce = nonce => Object.assign(Error(
+        `Check Studio history for signer ${sender}, nonce ${nonce ?? '(not recorded)'}, stage ${stage} before resuming this claim.`),
+        { code: 'STUDIO_NONCE_UNRESOLVED', stage });
       if (entry) {
-        const recordedNonce = Number.isSafeInteger(entry.nonce) && entry.nonce >= 0 ? entry.nonce : null;
+        const nonce = validNonceCount(entry.nonce);
         const recordedAt = Date.parse(entry.signedAt ?? staleIntentAt ?? '');
-        const ageConfirmed = Number.isFinite(recordedAt) && now() - recordedAt >= UNBROADCAST_GRACE_MS;
-        let droppedConfirmed = false;
-        if (!entry.transportFailure && !entry.ambiguousHistory &&
-            typeof client?.getTransactionCount === 'function' && (recordedNonce !== null || ageConfirmed)) {
-          const [latestRaw, pendingRaw] = await Promise.all([
-            client.getTransactionCount({ address: sender, blockTag: 'latest' }),
-            client.getTransactionCount({ address: sender, blockTag: 'pending' }),
-          ]);
-          const latestCount = validNonceCount(latestRaw);
-          const pendingCount = validNonceCount(pendingRaw);
-          const nonceConsumed = recordedNonce !== null && latestCount !== null && latestCount > recordedNonce;
-          const nonceSettled = latestCount !== null && latestCount === pendingCount &&
-            (recordedNonce === null || latestCount >= recordedNonce);
-          if (nonceSettled && (nonceConsumed || ageConfirmed)) {
-            const rechecked = await lookup();
-            if (rechecked) return await storeFinal(rechecked.hash, clean(rechecked.receipt), true);
-            droppedConfirmed = true;
+        const aged = Number.isFinite(recordedAt) && now() - recordedAt >= UNBROADCAST_GRACE_MS;
+        if (!entry.transportFailure && !entry.ambiguousHistory && typeof client?.getTransactionCount === 'function') {
+          const [latest, pending] = (await Promise.all(['latest', 'pending'].map(blockTag =>
+            client.getTransactionCount({ address: sender, blockTag })))).map(validNonceCount);
+          if (nonce !== null && latest !== null && latest > nonce) {
+            const { value } = await pollWithAdaptiveBackoff({ budgetMs: NONCE_HISTORY_BUDGET_MS, now, wait,
+              step: () => lookup(nonce), shouldContinue: found => !found });
+            if (value?.receipt) return await storeFinal(value.hash, clean(value.receipt), true);
+            if (!value?.differentCall) throw inspectNonce(nonce);
+            differentCall = value.differentCall;
+          } else if (aged && latest !== null && latest === pending) {
+            const found = await lookup();
+            if (found) return await storeFinal(found.hash, clean(found.receipt), true);
+            // Keep the old intent through the replacement signature. Between reading the
+            // nonce and signing, the old envelope could still arrive and advance the nonce.
+            if (nonce === null || recoverOnly || !client.writeContractWithIntent) throw inspectNonce(nonce);
+            replaceNonce = nonce;
           }
         }
-        if (!droppedConfirmed) {
+        if (differentCall && recoverOnly) {
+          delete transactions[stage];
+          await save();
+        } else if (!differentCall && replaceNonce === undefined) {
           throw Error(`Ambiguous broadcast for journal stage ${stage}. No matching call is visible yet.`);
         }
-        delete transactions[stage];
-        entry = undefined;
-        await save();
       }
       if (recoverOnly) {
         throw Object.assign(Error(`No existing call found for recovery-only journal stage ${stage}`), {
@@ -184,10 +190,22 @@ export async function journaledTransaction({
       if (!expectedSender(account, intent)) throw Error(`Journal stage ${stage} signing client has an unexpected sender`);
 
       async function saveBeforeSigning(meta = {}) {
-        if (entry) throw Error(`Journal stage ${stage} already has a signing intent`);
         const fields = {};
-        if (typeof meta?.signedAt === 'string' && Number.isFinite(Date.parse(meta.signedAt))) fields.signedAt = meta.signedAt;
-        if (Number.isSafeInteger(meta?.nonce) && meta.nonce >= 0) fields.nonce = meta.nonce;
+        if (typeof meta.signedAt === 'string' && Number.isFinite(Date.parse(meta.signedAt))) fields.signedAt = meta.signedAt;
+        if (Number.isSafeInteger(meta.nonce) && meta.nonce >= 0) fields.nonce = meta.nonce;
+        if (replaceNonce !== undefined || differentCall) {
+          if (replaceNonce !== undefined && meta.nonce !== replaceNonce) throw inspectNonce(replaceNonce);
+          if (differentCall) {
+            fields.replacedNonce = { nonce: entry.nonce, hash: differentCall };
+            delete entry.nonce;
+          }
+          replaceNonce = differentCall = undefined;
+          // Even if this save fails, the previous signing intent must survive.
+          remember(fields);
+          await save();
+          return;
+        }
+        if (entry) throw Error(`Journal stage ${stage} already has a signing intent`);
         remember(fields);
         try {
           await save();
@@ -233,8 +251,8 @@ export async function journaledTransaction({
     // The journal stores copies of receipts, so resume verifies the native transaction again.
     let receipt, final = true;
     try {
-      if (acceptAccepted) ({ receipt, final } = await acceptedOrFinalized(client, entry.hash, expected));
-      else receipt = await finalized(client, entry.hash, expected);
+      if (acceptAccepted && !deferPendingRegistration) ({ receipt, final } = await acceptedOrFinalized(client, entry.hash, expected));
+      else receipt = await finalized(client, entry.hash, expected, { deferPendingRegistration });
     } catch (error) {
       if (error instanceof FinalizedExecutionError) await rememberFailure(error);
       throw error;
