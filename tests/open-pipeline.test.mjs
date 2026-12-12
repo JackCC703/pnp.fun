@@ -1,6 +1,8 @@
 // Rolling pipeline: a claim's pass ends while its challenge window runs, and the
 // drain starts the next claim and merges each one as its window closes.
 import test from 'node:test';
+import {channel} from 'node:diagnostics_channel';
+import {studioRpcUsage} from '../github/studio-rpc-usage.mjs';
 import {EvidenceChangedElsewhere} from '../github/evidence-file.mjs';
 import assert from 'node:assert/strict';
 import {
@@ -348,7 +350,24 @@ function world(specs,{clock=0,inFlight=[]}={}){
 
 test('independent claims overlap their windows and each merges after its own window',async()=>{
  const w=world([{},{},{}]);
- const result=await drainOpenClaimPipeline(w.options);
+ const origin='https://studio.invalid',path='/api';
+ const rpc=studioRpcUsage(origin+path),lines=[];
+ const post=(route=path)=>channel('undici:request:create').publish({request:{method:'POST',origin,path:route}});
+ let paced=0;
+ const result=await drainOpenClaimPipeline({...w.options,github:{usage:()=>({requests:0})},
+  studioUsage:()=>({...rpc.usage(),requests:paced,waitMs:paced*100,rateLimitRetries:0}),
+  log:{log:line=>lines.push(line),warn(){}},
+  executeClaim:call=>rpc.duringStep(async()=>{
+   if(call.candidate){
+    post();
+    await rpc.asReader(async()=>{paced++;post();});
+    post('/another-endpoint');
+   }
+   return w.options.executeClaim(call);
+  }),
+ });
+ assert.ok(lines.includes('Pipeline: start step for claim 102 made 0 GitHub request(s); Studio RPC requests: 1 paced reader, 1 signer; 1 paced call(s) waited 100 ms total, 0 pacer rate-limit retries (-32029).'));
+ assert.ok(lines.includes('Pipeline: merge step for claim 100 made 0 GitHub request(s); Studio RPC requests: 0 paced reader, 0 signer; 0 paced call(s) waited 0 ms total, 0 pacer rate-limit retries (-32029).'));
  assert.equal(result.stopReason,'queue-empty');
  assert.deepEqual(w.order(),['start c1','start c2','start c3','merge c1','merge c2','merge c3']);
  assert.deepEqual(w.statuses(),{c1:'credited',c2:'credited',c3:'credited'});

@@ -15,6 +15,7 @@ import {pathsCollide,requiresUpToDateBranch,submissionSlugCandidatePaths} from '
 import {PREVERIFY_RUN_MAX_AGE_MS,fetchVerifiedPreverifyArtifact,preverifyArtifactName,preverifyHoldProbe,preverifyPendingReader,preverifyStartedName} from './preverify-cache.mjs';
 import {clientFor,sleep} from './runtime.mjs';
 import {withStudioBatchPacing} from './batch-studio-client.mjs';
+import {studioRpcUsage} from './studio-rpc-usage.mjs';
 import {readAheadEnabled,readOnlyQueueGitHub,stepReadMemo} from './open-read-ahead.mjs';
 
 const PROTOCOL_ROOT=process.env.OPEN_MATH_VERIFIER_DIR||fileURLToPath(new URL('../',import.meta.url));
@@ -339,15 +340,20 @@ function inFlightClaim(entry,report,deployment){
 
 // One line per claim step: how many GitHub requests it made and what the job token has left
 // of its hourly limit, as the last response reported it.
-export function githubUsageLine({kind,item,before,after,now}){
+export function githubUsageLine({kind,item,before,after,now,studioBefore,studioAfter}){
  const made=after.requests-before.requests;
  const left=Number.isFinite(after.remaining)?`; ${after.remaining}${Number.isFinite(after.limit)?` of ${after.limit}`:''} left in the token's limit`+
   (Number.isFinite(after.reset)?`, reset in ${Math.max(0,Math.ceil((after.reset*1000-now)/60_000))}m`:''):'';
- return `Pipeline: ${kind} step for claim ${item.commentId} made ${made} GitHub request(s)${left}.`;
+ const studio=studioBefore&&studioAfter
+  ? `; Studio RPC requests: ${studioAfter.reader-studioBefore.reader} paced reader, ${studioAfter.signer-studioBefore.signer} signer; `+
+    `${studioAfter.requests-studioBefore.requests} paced call(s) waited ${studioAfter.waitMs-studioBefore.waitMs} ms total, ${studioAfter.rateLimitRetries-studioBefore.rateLimitRetries} pacer rate-limit retries (-32029)`
+  : '';
+ return `Pipeline: ${kind} step for claim ${item.commentId} made ${made} GitHub request(s)${left}${studio}.`;
 }
 
 export async function drainOpenClaimPipeline({
  github,
+ studioUsage,
  problem,
  readEvidence,
  intake,
@@ -460,6 +466,7 @@ export async function drainOpenClaimPipeline({
   if(busy)throw Object.assign(Error('Pipeline claim steps must not overlap'),{fatal:true});
   busy=true;
   const used=github?.usage?.();
+  const studioBefore=studioUsage?.();
   try{
    const result=await executeClaim(call);
    outcomes.push({commentId:item.commentId,id:item.id,kind,status:result?.deferred?'deferred':result?.windowDeferred===true?'window-open':'completed'});
@@ -482,7 +489,7 @@ export async function drainOpenClaimPipeline({
   }finally{
    busy=false;
    const usage=github?.usage?.();
-   if(used&&usage)log.log(githubUsageLine({kind,item,before:used,after:usage,now:now()}));
+   if(used&&usage)log.log(githubUsageLine({kind,item,before:used,after:usage,now:now(),studioBefore,studioAfter:studioUsage?.()}));
   }
  }
 
@@ -935,7 +942,7 @@ async function main(){
    :'Primary FIFO scan selected no claim; checking the queue once more.');
  }
  const github=new GitHub({repository:d.repository,token:process.env.GITHUB_TOKEN});
- const clients=createOpenOperatorClients(d,process.env);
+ const clients=createOpenOperatorClients(d,process.env,pipeline?studioRpcUsage:undefined);
  const problem=await withChainPolicyGrace(loaded,clients.reader);
  const intake=walletIntake(problem,clients.reader);
  // A long job reads the evidence branch hundreds of times: one read that fails for a
@@ -977,6 +984,7 @@ async function main(){
  const execute=drainClaimExecutor({env:process.env,problem,github,clients,protocolRoot:PROTOCOL_ROOT,pipeline});
  const result=await (pipeline?drainOpenClaimPipeline:drainOpenClaimBatch)({
   github,
+  studioUsage:clients.rpc?()=>({...clients.reader.usage(),...clients.rpc.usage()}):undefined,
   problem,
   readEvidence,
   intake,
@@ -993,7 +1001,7 @@ async function main(){
   endEarly:limited(async()=>await trackConfigChanged({github,branch:loaded.descriptor?.configBranch,tree:configTree})?'config-changed':
    await federationWaiting({github,since:jobStart})?'federation-waiting':null),
   reconcile:longJob?limited(()=>reconcileAccounts()):undefined,
-  executeClaim:limited(call=>recoverResearchOperation(()=>execute(call))),
+  executeClaim:limited(call=>recoverResearchOperation(()=>clients.rpc?clients.rpc.duringStep(()=>execute(call)):execute(call))),
  });
  if(result.outcomes.length){
   console.log(`${pipeline?'Pipeline':'Batch drain'} ran ${result.outcomes.length} claim step(s) (stopReason=${result.stopReason}).`);

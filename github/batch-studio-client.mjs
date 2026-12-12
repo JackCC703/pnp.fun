@@ -28,31 +28,41 @@ function cooldown(error){
  return seconds*1000;
 }
 
-export function withStudioBatchPacing(client,{now=()=>Date.now(),wait=ms=>new Promise(resolve=>setTimeout(resolve,ms)),historyPage=fetchHistoryPage,intervalMs=studioReadInterval()}={}){
+export function withStudioBatchPacing(client,{now=()=>Date.now(),wait=ms=>new Promise(resolve=>setTimeout(resolve,ms)),historyPage=fetchHistoryPage,intervalMs=studioReadInterval(),runRequest=operation=>operation()}={}){
  const originals={};
  for(const method of ['readContract','getTransaction','getChainId','request','writeContract']){
   if(typeof client?.[method]!=='function')throw Error('Studio batch client is missing '+method);
   originals[method]=client[method].bind(client);
  }
  let queue=Promise.resolve(),nextStart=0;
+ const usage={requests:0,waitMs:0,rateLimitRetries:0};
  async function paced(operation){
+  const queuedAt=now();
   const slot=queue.then(async()=>{
    // Recheck after waiting: another read may have reported a shared cooldown.
    while(now()<nextStart)await wait(nextStart-now());
-   nextStart=now()+intervalMs;
+   const start=now();
+   nextStart=start+intervalMs;
+   return Math.max(0,start-queuedAt);
   });
   queue=slot.catch(()=>{});
-  await slot;
+  const waitMs=await slot;
   // Release the start queue before calling the original method. Originals use
   // the unmodified client, so internal request calls cannot enter this queue.
-  return operation();
+  return operation(waitMs);
+ }
+ function dispatch(operation,waitMs,retry=false){
+  usage.requests++;
+  usage.waitMs+=waitMs;
+  if(retry)usage.rateLimitRetries++;
+  return runRequest(operation);
  }
  async function read(operation){
   const started=now();let lastError;
   for(let attempt=1;attempt<=MAX_ATTEMPTS;attempt++){
-   try{return await paced(()=>{
+   try{return await paced(waitMs=>{
     if(lastError&&now()-started>MAX_RETRY_MS)throw lastError;
-    return operation();
+    return dispatch(operation,waitMs,attempt>1);
    });}
    catch(error){
     const delay=cooldown(error);
@@ -62,6 +72,7 @@ export function withStudioBatchPacing(client,{now=()=>Date.now(),wait=ms=>new Pr
   }
  }
  const wrapped={
+  usage:()=>({...usage}),
   readContract:(...args)=>read(()=>originals.readContract(...args)),
   getTransaction:(...args)=>read(()=>originals.getTransaction(...args)),
   getChainId:(...args)=>read(()=>originals.getChainId(...args)),
@@ -78,7 +89,7 @@ export function withStudioBatchPacing(client,{now=()=>Date.now(),wait=ms=>new Pr
   },
   // A rate limit or uncertain broadcast is returned to the existing journal.
   // This wrapper must never attempt a second write or a fresh judgment.
-  writeContract:(...args)=>paced(()=>originals.writeContract(...args)),
+  writeContract:(...args)=>paced(waitMs=>dispatch(()=>originals.writeContract(...args),waitMs)),
  };
  return new Proxy(client,{get(target,key){
   if(Object.hasOwn(wrapped,key))return wrapped[key];

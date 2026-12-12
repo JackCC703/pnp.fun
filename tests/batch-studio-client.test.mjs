@@ -21,12 +21,15 @@ function fixture(overrides={}){
 
 test('batch requests share a three-second start queue and retain original method receivers',async()=>{
  const f=fixture();
+ const before=f.paced.usage();
  const results=await Promise.all([
   f.paced.readContract({}),f.paced.getTransaction({hash}),
   f.paced.readOperatorHistory({address,sender:address}),
   f.paced.getChainId(),f.paced.writeContract({}),
  ]);
  assert.deepEqual(f.calls,[['read',0],['transaction',3000],['history',6000],['chain',9000],['write',12000]]);
+ assert.deepEqual(before,{requests:0,waitMs:0,rateLimitRetries:0});
+ assert.deepEqual(f.paced.usage(),{requests:5,waitMs:30000,rateLimitRetries:0});
  assert.equal(results[3],61999);assert.equal(results[4],hash);
  assert.equal(f.paced.account,f.client.account);assert.equal(f.client.readContract.name,'readContract');
 });
@@ -38,6 +41,7 @@ test('short explicit Studio cooldowns retry idempotent reads and delay the next 
  assert.equal(await paced.readContract({}),7);await paced.getTransaction({hash});
  assert.deepEqual(f.calls,[['read',0],['read',46000],['transaction',49000]]);
  assert.deepEqual(f.waits,[46000,3000]);
+ assert.deepEqual(paced.usage(),{requests:3,waitMs:49000,rateLimitRetries:1});
 });
 
 test('read cooldown recovery is bounded by both attempts and elapsed time',async()=>{
@@ -63,6 +67,7 @@ test('missing, long, hourly or daily cooldowns and generic or terminal errors ar
   let attempts=0;const f=fixture({readContract:()=>{attempts++;throw error;}});
   await assert.rejects(f.paced.readContract({}),e=>e===error);
   assert.equal(attempts,1);assert.deepEqual(f.waits,[]);
+   assert.deepEqual(f.paced.usage(),{requests:1,waitMs:0,rateLimitRetries:0});
  }
 });
 

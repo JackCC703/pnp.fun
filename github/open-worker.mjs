@@ -23,7 +23,7 @@ import {journaledTransaction} from './journaled-transaction.mjs';
 import {walletIntake} from '../src/wallet-intake.mjs';
 import {journaledReview} from './review-transaction.mjs';
 import {routedImpactCall} from './federation-worker.mjs';
-import {clientFor,read,readAccepted,clean,sleep,retry,studioTransactionStatus,FinalizedExecutionError} from './runtime.mjs';
+import {clientFor,read,readAccepted,clean,sleep,retry,studioTransactionStatus,FinalizedExecutionError,STUDIO_CLIENT_ENDPOINT} from './runtime.mjs';
 import {studioReadInterval,withStudioBatchPacing} from './batch-studio-client.mjs';
 import {classifyOpenWorkerStatus} from '../scripts/open-agent.mjs';
 import {assertNoteAllowance,creditedIndexIds,loadCreditedRecords,selectRelatedContributions} from '../src/note-cap.mjs';
@@ -1098,17 +1098,20 @@ export async function drainElapsedCreditedImpacts({github,problem,native,executo
  return settled;
 }
 
-export function createOpenOperatorClients(d,env=process.env){
+export function createOpenOperatorClients(d,env=process.env,observeRpc){
  const verifierKey=env.VERIFIER_SIGNING_KEY,executorKey=env.EXECUTOR_SIGNING_KEY;
  if(!verifierKey||!executorKey||createAccount(verifierKey).address.toLowerCase()!==d.verifier.toLowerCase()||
   createAccount(executorKey).address.toLowerCase()!==d.executor.toLowerCase())throw Error('Wrong enrolled operator');
  const verifier=clientFor(verifierKey),executor=clientFor(executorKey);
  // Pace every contract read (keyed: 100 ms, anonymous: 3 s, with -32029 retry);
  // verifier and executor write signing stay on the unwrapped clients.
- const reader=withStudioBatchPacing(executor,{intervalMs:studioReadInterval(env)});
+ // Counting requests is for the step log only: it must never stop a job.
+ let rpc;
+ try{rpc=observeRpc?.(executor[STUDIO_CLIENT_ENDPOINT]);}catch{}
+ const reader=withStudioBatchPacing(executor,{intervalMs:studioReadInterval(env),runRequest:rpc?.asReader});
  const native=(method,args)=>read(reader,d.contract,method,args);
  const nativeAccepted=(method,args)=>readAccepted(reader,d.contract,method,args);
- return {verifier,executor,reader,native,nativeAccepted};
+ return {verifier,executor,reader,native,nativeAccepted,rpc};
 }
 
 let nextClaimOptions;
