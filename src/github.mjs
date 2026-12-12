@@ -253,6 +253,6 @@ export async function executeDecision({id,chain,github,journal,evidenceCheck='op
   }
   await journal.record(id,merged.sha);
   // Persisted journal + on-contract idempotency recover a crash after merge.
-  await chain.confirmMerge(id,d.head,merged.sha);
-  return {status:'credited',mergeCommit:merged.sha};
+  const confirmation=await chain.confirmMerge(id,d.head,merged.sha);
+  return {status:confirmation?.creditPending===true?'credit-pending':'credited',mergeCommit:merged.sha};
 }

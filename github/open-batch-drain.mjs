@@ -10,7 +10,7 @@ import {walletIntake} from '../src/wallet-intake.mjs';
 import {EvidenceChangedElsewhere,readEvidenceFile} from './evidence-file.mjs';
 import {recoverResearchOperation,temporaryResearchFailure} from './research-recovery.mjs';
 import {listOpenPullRequests,pullRequestComments,loadWorkflowOpenProblem,needsDockerPlan,openIndexScope,positiveId,preverifyWaitEnabled,releaseOnlyClaim,selectOpenClaim,selectedBuildPlan,signedBefore,withChainPolicyGrace} from './open-select.mjs';
-import {createOpenOperatorClients,executeOpenClaim,openPipelineEnabled,safeError} from './open-worker.mjs';
+import {createOpenOperatorClients,executeOpenClaim,openCreditDueAt,openPipelineEnabled,safeError,WINDOW_MARGIN_MS} from './open-worker.mjs';
 import {pathsCollide,requiresUpToDateBranch,submissionSlugCandidatePaths} from '../src/canonical-ancestor.mjs';
 import {PREVERIFY_RUN_MAX_AGE_MS,fetchVerifiedPreverifyArtifact,preverifyArtifactName,preverifyHoldProbe,preverifyPendingReader,preverifyStartedName} from './preverify-cache.mjs';
 import {clientFor,sleep} from './runtime.mjs';
@@ -266,7 +266,6 @@ const LONG_RUN_MS_PER_CLAIM=5*60_000;
 export const pipelineLongRun=budgetMs=>Number.isFinite(budgetMs)&&budgetMs>=PIPELINE_LONG_RUN_MIN_BUDGET_MS;
 /** Claims one job may start: 12, or one per five minutes of a long job's budget. */
 export const pipelineMaxClaims=budgetMs=>pipelineLongRun(budgetMs)?Math.max(PIPELINE_MAX_CLAIMS,Math.ceil(budgetMs/LONG_RUN_MS_PER_CLAIM)):PIPELINE_MAX_CLAIMS;
-const WINDOW_MARGIN_MS=1500;
 const MAX_HOLDS_PER_SCAN=6;
 // How many claims one pass leaves waiting on pre-verification before it stops scanning.
 const MAX_PREVERIFY_WAITING=8;
@@ -331,11 +330,13 @@ export async function pipelineCandidateKeys({github,problem,selected,readEvidenc
 function inFlightClaim(entry,report,deployment){
  const deadline=Number(report?.record?.deadline);
  const bound=report?.id===entry.id&&report.commentId===entry.commentId&&report.contract===deployment.contract&&
-  report.chainId===deployment.chainId&&report.repository===deployment.repository&&report.status==='provisional'&&
-  Number.isSafeInteger(deadline)&&deadline>0;
+  report.chainId===deployment.chainId&&report.repository===deployment.repository;
+ const creditDueAt=bound?openCreditDueAt(report):undefined;
+ const window=bound&&report.status==='provisional'&&Number.isSafeInteger(deadline)&&deadline>0;
  // An unreadable in-flight report is due at once (its own pass reports the problem) and overlaps nothing.
- return {id:entry.id,pr:report?.claim?.claim?.pr??entry.pr,commentId:entry.commentId,dueAt:bound?deadline*1000+WINDOW_MARGIN_MS:0,
-  keys:bound?pipelineClaimKeys({id:entry.id,claim:report.claim?.claim,evidence:report.attestation?.evidence}):{id:entry.id,known:false}};
+ return {id:entry.id,pr:report?.claim?.claim?.pr??entry.pr,commentId:entry.commentId,creditPending:creditDueAt!==undefined,
+  dueAt:creditDueAt??(window?deadline*1000+WINDOW_MARGIN_MS:0),
+  keys:creditDueAt!==undefined||window?pipelineClaimKeys({id:entry.id,claim:report.claim?.claim,evidence:report.attestation?.evidence}):{id:entry.id,known:false}};
 }
 
 // One line per claim step: how many GitHub requests it made and what the job token has left
@@ -469,7 +470,12 @@ export async function drainOpenClaimPipeline({
   const studioBefore=studioUsage?.();
   try{
    const result=await executeClaim(call);
-   outcomes.push({commentId:item.commentId,id:item.id,kind,status:result?.deferred?'deferred':result?.windowDeferred===true?'window-open':'completed'});
+   outcomes.push({commentId:item.commentId,id:item.id,kind,status:result?.deferred?'deferred':result?.windowDeferred===true?'window-open':result?.status==='credit-pending'?'credit-pending':'completed'});
+   if(result?.status==='credit-pending'){
+    // The flight has the same ids but the merge has opened a short new wait.
+    reports.delete(item.id);
+    lastScanAt=-Infinity;
+   }
   }catch(error){
    dropMemo();
    if(isFatalBatchError(error))throw error;
@@ -500,7 +506,7 @@ export async function drainOpenClaimPipeline({
   if(index&&!Array.isArray(index.entries))throw Error('Malformed evidence index');
   const flight=[];
   for(const entry of index?.entries||[]){
-   if(!openIndexScope(entry,d)||entry.status!=='provisional'||entry.needsResume!==true||
+   if(!openIndexScope(entry,d)||(entry.status!=='provisional'&&!(entry.status==='approved'&&Number.isFinite(entry.creditDueAt)))||entry.needsResume!==true||
     !positiveId(entry.commentId)||typeof entry.id!=='string')continue;
    let cached=reports.get(entry.id);
    if(!cached||cached.updatedAt!==entry.updatedAt){
@@ -697,7 +703,7 @@ export async function drainOpenClaimPipeline({
    finally{busy=false;}
   }
   const flight=await readFlight();
-  const passKey=item=>`${item.id}:${item.dueAt}`;
+  const passKey=item=>`${item.id}:${item.creditPending?'credit':'window'}:${item.dueAt}`;
   // One merge pass per window in a short job. A long job tries a window that stayed
   // provisional again after a while, as the next job would have.
   const passed=item=>{
@@ -705,9 +711,13 @@ export async function drainOpenClaimPipeline({
    return Boolean(pass)&&!(long&&pass.count<PIPELINE_MERGE_PASSES&&now()-pass.at>=mergeRetryMs);
   };
   const pending=flight.filter(item=>!passed(item));
+  const depth=flight.filter(item=>item.creditPending||!passed(item)).length;
 
   // 1. A closed window goes first: merge or finalize the oldest one.
-  const due=pending.filter(item=>item.dueAt<=now()).sort((a,b)=>a.dueAt-b.dueAt||a.commentId-b.commentId)[0];
+  const ending=!starting||remaining()<=startReserveMs||startedCount>=maxClaims;
+  const credits=ending?pending.filter(item=>item.creditPending):[];
+  const toSettle=credits.length?credits:pending;
+  const due=toSettle.filter(item=>item.dueAt<=now()).sort((a,b)=>a.dueAt-b.dueAt||a.commentId-b.commentId)[0];
   if(due){
    // The steps after the drain need the margin under the job timeout, so a merge pass
    // starts only with its allowance of budget left.
@@ -718,8 +728,9 @@ export async function drainOpenClaimPipeline({
    }
    // A claim that stays provisional keeps its conflict keys.
    mergePasses.set(passKey(due),{count:(mergePasses.get(passKey(due))?.count||0)+1,at:now()});
-   log.log(`Pipeline: window closed for claim ${due.commentId} (${due.id}); merging or finalizing.`);
-   if(readAhead&&!pending.some(other=>other!==due&&other.dueAt<=now()))beginReadAhead(due,flight,pending.length-1);
+   log.log(due.creditPending?`Pipeline: settling merge confirmation for claim ${due.commentId} (${due.id}).`:
+    `Pipeline: window closed for claim ${due.commentId} (${due.id}); merging or finalizing.`);
+   if(readAhead&&!pending.some(other=>other!==due&&other.dueAt<=now()))beginReadAhead(due,flight,depth-1);
    else dropMemo();
    await step('merge',due,{commentId:due.commentId,...(batchIntake?{intake:batchIntake}:{})});
    // Defensive: no idle time is counted while a window is open, so this is already zero.
@@ -739,7 +750,7 @@ export async function drainOpenClaimPipeline({
    held.clear();
   }
   if(!starting)dropMemo();
-  const canStart=starting&&pending.length<maxDepth;
+  const canStart=starting&&depth<maxDepth;
   // An idle long job looks again less often than a job that waits beside open windows.
   const scanEveryMs=long&&!pending.length?Math.max(rescanMs,idlePollMs):rescanMs;
   if(canStart&&(signature!==scannedFlight||now()-lastScanAt>=scanEveryMs)){
@@ -755,7 +766,7 @@ export async function drainOpenClaimPipeline({
     if(readAhead){
      const opensWindow=!releaseOnlyClaim(selected)&&!rejectedStarts.has(selected.commentId);
      const predicted=opensWindow?[...flight,{id:selected.id,commentId:selected.commentId,keys:keys??{id:selected.id,known:false}}]:flight;
-     beginReadAhead(selected,predicted,pending.length+Number(opensWindow));
+     beginReadAhead(selected,predicted,depth+Number(opensWindow));
     }
     await step('start',selected,{commentId:selected.commentId,retryHash:selected.retryHash,candidate:selected,...(batchIntake?{intake:batchIntake}:{}),
      ...(rejectedStarts.has(selected.commentId)?{expectPreverifyRejection:true}:{})});
@@ -797,13 +808,13 @@ export async function drainOpenClaimPipeline({
     :'Pipeline complete: no open window and no startable claim.');
    break;
   }
-  const earliest=Math.min(...pending.map(item=>item.dueAt));
+  const earliest=Math.min(...toSettle.map(item=>item.dueAt));
   if(remaining()<earliest-now()+PIPELINE_MERGE_ALLOWANCE_MS){
    stopReason='time-budget';
    log.log(`Stopping pipeline with ${pending.length} window(s) open: not enough job budget to wait and merge; the next worker job resumes them.`);
    break;
   }
-  const until=starting&&pending.length<maxDepth?Math.min(earliest,lastScanAt+rescanMs):earliest;
+  const until=starting&&depth<maxDepth?Math.min(earliest,lastScanAt+rescanMs):earliest;
   await wait(Math.max(250,Math.min(until-now(),60_000)));
  }}finally{dropMemo();}
  return {outcomes,processedIds:[...started],stopReason:stopReason??'queue-empty'};

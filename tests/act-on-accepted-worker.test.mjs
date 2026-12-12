@@ -11,6 +11,7 @@ import {createHash} from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import {pathToFileURL} from 'node:url';
 import {execFileSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {serialize,deserialize} from 'node:v8';
@@ -22,7 +23,7 @@ import {sha256,openNativeConfiguration} from '../src/open-research.mjs';
 import {readOpenClaimComment} from '../github/open-select.mjs';
 import {drainClaimExecutor,drainOpenClaimPipeline} from '../github/open-batch-drain.mjs';
 import {adaptivePollDelay,FINALIZED_POLL_BUDGET_MS} from '../github/runtime.mjs';
-import {runOpenWorkerStep,executeOpenClaim,openEvidenceJSON,V6_HEADER_FIELDS} from '../github/open-worker.mjs';
+import {runOpenWorkerStep,executeOpenClaim,noteOpenInFlightAtAdjudication,openCreditDueAt,openEvidenceJSON,V6_HEADER_FIELDS} from '../github/open-worker.mjs';
 
 const commit=x=>x.repeat(40);
 const hash=x=>x.repeat(64);
@@ -194,7 +195,7 @@ async function acceptedWorld({large=false}={}){
   if(!r)throw Error('Unknown contribution '+id);
   return r;
  };
- const history=async()=>{state.events.push('rpc:history');return [];};
+ const history=async()=>{state.events.push('rpc:history');return state.history??[];};
  const chain=async()=>{state.events.push('rpc:chain');return 61999;};
  const clients={
   verifier:{account:{address:verifier.address},readOperatorHistory:history,getTransaction:getTransaction(verifier.address),writeContract:writeContract(verifier.address)},
@@ -278,9 +279,9 @@ async function acceptedWorld({large=false}={}){
   index:()=>files.get('index.json').entries.find(entry=>entry.id===id),
   cleanup:()=>fs.rmSync(temp,{recursive:true,force:true}),
   // One worker pass for this comment. Resolves to the pass's result, or {error} for a failed pass.
-  run:(options={})=>{
+  run:(options={},worker=executeOpenClaim)=>{
    since();
-   const pass=()=>executeOpenClaim({commentId:String(COMMENT),problem,github,clients,protocolRoot:root,pipeline:true,actOnAccepted:true,
+   const pass=()=>worker({commentId:String(COMMENT),problem,github,clients,protocolRoot:root,pipeline:true,actOnAccepted:true,
     intake:{contract:address('7'),has:async()=>{state.events.push('rpc:wallet_request');return true;}},...options,env:{GITHUB_RUN_ID:'1',GITHUB_EVENT_NAME:'schedule',...options.env}});
    return fast(()=>options.primary?runOpenWorkerStep(pass):pass())
     .then(result=>result,error=>({error:String(error.message).split('\n')[0],failure:String(error.message)}));
@@ -1007,4 +1008,245 @@ for(const change of ['deleted comment','moved head'])test('the real executor sen
  }else w.state.pr.head.sha=commit('b');
  await w.run({github});
  assert.deepEqual(w.state.txs,[]);
+});
+
+const creditOptions=value=>({env:{OPEN_WORKER_CREDIT_AFTER_FINALITY:value}});
+// A worker without this change must finish a report this one left pending. To replay a
+// real older revision, set OPEN_WORKER_REPLAY_REV to a commit in the local repository
+// (the parent of this change). Without it only this code with the switch off is run.
+const REPLAY_REV=/^[0-9a-f]{7,40}$/.test(process.env.OPEN_WORKER_REPLAY_REV??'')?process.env.OPEN_WORKER_REPLAY_REV:null;
+let previous;
+async function previousWorker(){
+ if(!REPLAY_REV)return null;
+ if(!previous){
+  // Extract the old dependency graph as well as its entry point. Packages resolve
+  // from this worktree's node_modules, so replay needs no install or network.
+  const root=path.resolve('.data/worker-replay/'+REPLAY_REV);
+  fs.mkdirSync(root,{recursive:true});
+  const archive=execFileSync('git',['archive',REPLAY_REV,'github','src','scripts','lean/full_lean/legacy_adapters.json'],{maxBuffer:16*1024*1024});
+  execFileSync('tar',['-xf','-','-C',root],{input:archive});
+  previous=(await import(pathToFileURL(path.join(root,'github/open-worker.mjs')))).executeOpenClaim;
+ }
+ return previous;
+}
+
+// Capture the GitHub request arguments, including the actual base64 report PUT
+// bodies. The Studio fake records its own requests in the same trace.
+async function creditMergeWorld(t,worker=executeOpenClaim,options={}){
+ const w=await acceptedWorld();t.after(w.cleanup);
+ const calls=[],bodies=[],checks=[],saves=[];
+ const github={...w.github};
+ for(const [name,fn] of Object.entries(github))if(typeof fn==='function')github[name]=(...args)=>{
+  calls.push([name,...structuredClone(args)]);
+  w.state.events.push('github:'+name);
+  if(name==='request'){
+   const [route,request]=args;
+   if(request?.method==='PUT'){
+    const bytes=Buffer.from(request.body.content,'base64');
+    saves.push([route,bytes]);
+    if(w.state.beforePut)w.state.beforePut(route,JSON.parse(bytes));
+   }
+   if(request?.body?.body)bodies.push(request.body.body);
+   if(route==='/check-runs')checks.push(request.body);
+  }
+  return fn(...args);
+ };
+ const run=(opts=options,which=worker)=>w.run({...opts,github},which);
+ w.script('register',['ACCEPTED']);w.script('adjudicate',['ACCEPTED']);
+ const start=await run();
+ assert.equal(start.windowDeferred,true,start.failure??'expected an open challenge window');
+ w.tx('adjudicate').deadline=Math.floor(Date.now()/1000)-5;
+ w.script('register',['FINALIZED'],{now:true});
+ w.script('adjudicate',['FINALIZED'],{now:true});
+ w.script('confirm_merge',['ACCEPTED','FINALIZED']);
+ return {...w,run,calls,bodies,checks,saves};
+}
+
+function assertUncredited(w){
+ const report=w.saved(),entry=w.index();
+ assert.equal(report.status,'provisional');
+ assert.equal(report.record.status,'provisional');
+ assert.equal(report.outcome,undefined);
+ for(const key of ['prCreditedPoints','walletTotalPoints','points','completedAt','impact','supersededNotified'])assert.equal(report[key],undefined,key);
+ assert.equal(entry.status,'provisional');assert.equal(entry.points,'0');
+ assert.ok(w.bodies.every(body=>!body.includes('Merged & credited')));
+ assert.ok(w.checks.every(check=>!/credited/i.test(check.output.title+' '+check.output.summary)));
+ assert.ok(!w.state.events.some(event=>event.endsWith(':get_impact')||event.endsWith(':get_points')));
+ assert.ok(!w.calls.some(([name,route])=>name==='request'&&route.startsWith('/pulls?')));
+ // No intermediate upload may leak credit and then undo it before the pass ends.
+ for(const [route,bytes] of w.saves){
+  const put=JSON.parse(bytes);
+  if(route.includes('/reports/')){
+   assert.notEqual(put.status,'credited');assert.notEqual(put.record?.status,'credited');
+   assert.notEqual(put.outcome?.status,'credited');assert.equal(put.prCreditedPoints,undefined);
+  }else if(route.endsWith('/index.json'))assert.ok(put.entries.every(e=>e.status!=='credited'&&(!e.points||e.points==='0')));
+ }
+}
+
+function publication(w){
+ const report=structuredClone(w.saved());
+ delete report.timings.merge;
+ delete report.transactions.merge.acceptedAt;
+ // GitHub assigns a fresh check id when a restarted pass verifies the merge.
+ if(report.finalizedCheck)delete report.finalizedCheck.id;
+ return {report,entry:w.index(),comments:w.bodies.filter((body,i)=>body!==w.bodies[i-1])};
+}
+
+test('credit switch off preserves all requests and uploaded bytes of the previous start and merge',async t=>{
+ t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-12-12T12:00:00Z')});
+ const old=await previousWorker(),traces=[];
+ for(const [worker,options] of [[old??executeOpenClaim,{}],[executeOpenClaim,{}],[executeOpenClaim,creditOptions('off')]]){
+  const w=await creditMergeWorld(t,worker,options);
+  const end=await w.run();assert.equal(end.status,'credited',end.failure??'expected the worker to finish the credit');
+  assert.equal(w.saved().transactions.merge.receipt.status,'FINALIZED');
+  traces.push({requests:w.calls,order:w.state.events,saves:w.saves});
+ }
+ assert.deepEqual(traces[1],traces[0]);assert.deepEqual(traces[2],traces[0]);
+});
+
+test('credit pending publishes only after the saved merge hash verifies at finality',async t=>{
+ t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-12-12T12:00:00Z')});
+ const off=await creditMergeWorld(t);
+ assert.equal((await off.run()).status,'credited');
+ const w=await creditMergeWorld(t,executeOpenClaim,creditOptions(' ON '));
+ assert.equal((await w.run()).status,'credit-pending');
+ const report=w.saved();
+ assert.equal(report.mergeCommit,w.state.pr.merge_commit_sha);
+ assert.equal(report.transactions.merge.hash,HASHES.confirm_merge);
+ assert.equal(report.transactions.merge.receipt,undefined);
+ assert.ok(report.transactions.merge.acceptedAt);
+ assertUncredited(w);
+ assert.equal(w.index().creditDueAt,Date.parse(report.transactions.merge.acceptedAt)+31_500);
+assert.equal(w.index().needsResume,true);
+ const next={transactions:{}};
+ await noteOpenInFlightAtAdjudication({report:next,record:{round:0},deployment:w.problem.deployment,id:'next',
+  readIndex:async()=>({entries:[w.index()]})});
+ assert.deepEqual(next.inFlightAtAdjudication['adjudicate-r0'].ids,[w.id]);
+ // Finality landed before the next job's first read of the record.
+ w.script('confirm_merge',['FINALIZED'],{now:true});
+ const outcome=await w.run();
+ assert.equal(outcome.status,'credited',outcome.failure??'unexpected worker outcome');
+ assert.equal(w.state.txs.filter(t=>t.method==='confirm_merge').length,1);
+ assert.equal(w.saved().transactions.merge.receipt.status,'FINALIZED');
+ assert.deepEqual(publication(w),publication(off));
+});
+
+for(const verdict of ['failed','undetermined'])test('credit pending clears after finalized '+verdict,async t=>{
+ t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-12-12T12:00:00Z')});
+ const results=[];
+ for(const on of [false,true]){
+  const w=await creditMergeWorld(t,executeOpenClaim,creditOptions(on?'true':'off'));
+  w.state.fail.confirm_merge=true;
+  if(verdict==='undetermined')w.state.alterReceipt=(r,tx)=>tx.method==='confirm_merge'&&tx.status==='FINALIZED'?
+   {...r,result:2,result_name:'MAJORITY_DISAGREE',lifecycle:{state:'finalized',outcome:'undetermined'},txExecutionResult:1,
+    txExecutionResultName:'FINISHED_WITH_RETURN',consensus_data:{leader_receipt:[{execution_result:'SUCCESS'}]}}:r;
+  let outcome=await w.run();
+  if(on){
+   assert.equal(outcome.status,'credit-pending',outcome.failure??'unexpected worker outcome');
+   assertUncredited(w);
+   outcome=await w.run();
+  }
+  assert.match(outcome.error,/Finalized execution failed|Invalid finalized consensus/);
+  assert.equal(w.state.pr.merged,true);
+  assert.equal(w.saved().transactions.merge.acceptedAt,undefined);
+  assert.equal(openCreditDueAt(w.saved()),undefined);
+  assert.equal(w.index().creditDueAt,undefined);
+  assertUncredited(w);
+  assert.equal(w.state.txs.filter(t=>t.method==='confirm_merge').length,1);
+  results.push({...publication(w),mergeTiming:w.saved().timings.merge});
+ }
+ assert.deepEqual(results[1],results[0]);
+});
+
+test('pending merge replay on the previous worker and with the switch disabled',async t=>{
+ for(const worker of [await previousWorker(),executeOpenClaim].filter(Boolean))for(const alreadyFinal of [false,true]){
+  const w=await creditMergeWorld(t,executeOpenClaim,creditOptions('1'));
+  assert.equal((await w.run()).status,'credit-pending');
+  if(alreadyFinal)w.script('confirm_merge',['FINALIZED'],{now:true});
+  else w.script('confirm_merge',['ACCEPTED','FINALIZED']);
+  const end=await w.run(creditOptions('off'),worker);
+  assert.equal(end.status,'credited',end.failure??'expected the worker to finish the credit');
+  assert.equal(w.index().needsResume,false);assert.equal(w.index().points,'400');
+  assert.equal(w.saved().prCreditedPoints,'400');assert.ok(w.saved().completedAt);
+  assert.equal(openCreditDueAt(w.saved()),undefined);
+  assert.equal(w.state.txs.filter(t=>t.method==='confirm_merge').length,1);
+  if(worker===executeOpenClaim||!alreadyFinal)assert.equal(w.saved().transactions.merge.receipt.status,'FINALIZED');
+  else assert.equal(w.saved().transactions.merge.receipt,undefined);
+ }
+});
+
+test('a crash after confirm_merge broadcast before the hash save recovers the exact call from history',async t=>{
+ const w=await creditMergeWorld(t,executeOpenClaim,creditOptions('1'));
+ w.state.beforePut=(route,data)=>{
+  if(route.includes('/reports/')&&data.transactions.merge?.hash)throw new EvidenceChangedElsewhere();
+ };
+ assert.ok((await w.run()).error);
+ assert.ok(w.saved().transactions.merge.intent);
+ assert.equal(w.saved().transactions.merge.hash,undefined);
+ delete w.state.beforePut;
+ const tx=w.tx('confirm_merge');
+ w.state.history=[{hash:tx.hash,from_address:tx.from,to_address:w.problem.deployment.contract,type:2,
+  data:{calldata:Buffer.from(abi.calldata.encode({method:tx.method,args:tx.args})).toString('base64')}}];
+ w.script('confirm_merge',['FINALIZED'],{now:true});
+ const end=await w.run();
+ assert.equal(end.status,'credited',end.failure??'expected the worker to finish the credit');
+ assert.equal(w.saved().transactions.merge.receipt.hash,tx.hash);
+ assert.equal(w.state.txs.filter(t=>t.method==='confirm_merge').length,1);
+});
+
+test('a credited native record cannot bypass a mismatched finalized merge receipt',async t=>{
+ const w=await creditMergeWorld(t,executeOpenClaim,creditOptions('1'));
+ assert.equal((await w.run()).status,'credit-pending');
+ w.script('confirm_merge',['FINALIZED'],{now:true});
+ w.state.alterReceipt=(r,tx)=>tx.method==='confirm_merge'?{...r,from_address:address('f')}:r;
+ const end=await w.run();
+ assert.match(end.error,/unexpected sender/);
+ assert.equal(w.saved().transactions.merge.receipt,undefined);
+ assertUncredited(w);
+});
+
+test('credit deferral requires both the pipeline and acting on accepted',async t=>{
+ for(const disabled of [{pipeline:false},{actOnAccepted:false}]){
+  const w=await creditMergeWorld(t);
+  const end=await w.run({...creditOptions('1'),...disabled});
+  assert.equal(end.status,'credited',end.failure??'expected the worker to finish the credit');
+  assert.equal(w.saved().transactions.merge.acceptedAt,undefined);
+  assert.equal(w.saved().transactions.merge.receipt.status,'FINALIZED');
+ }
+});
+
+test('only an exact successful accepted merge may yield the pass',async t=>{
+ for(const field of ['hash','to_address','from_address','method','args','execution']){
+  const w=await creditMergeWorld(t,executeOpenClaim,creditOptions('1'));
+  w.state.alterReceipt=(r,tx)=>{
+   if(tx.method!=='confirm_merge'||tx.status!=='ACCEPTED')return r;
+   if(field==='method'||field==='args')r.data.calldata.raw=[...abi.calldata.encode({
+    method:field==='method'?'other':tx.method,args:field==='args'?['other']:tx.args})];
+   else if(field==='execution')r.txExecutionResult=2;
+   else r[field]=field==='hash'?REGISTER:address('b');
+   return r;
+  };
+  const end=await w.run();
+  if(field==='execution'){
+   assert.equal(end.status,'credited',end.failure??'expected the worker to finish the credit');
+   assert.equal(w.saved().transactions.merge.receipt.status,'FINALIZED');
+  }else{
+   assert.match(end.error,/Invalid finalized execution receipt|Wrong contract method|unexpected sender/);
+   assertUncredited(w);
+  }
+  assert.equal(w.saved().transactions.merge.acceptedAt,undefined);
+ }
+});
+
+test('a resumed confirmation still at ACCEPTED waits for FINALIZED on the same hash',async t=>{
+ const w=await creditMergeWorld(t,executeOpenClaim,creditOptions('1'));
+ const pending=await w.run();
+ assert.equal(pending.status,'credit-pending');
+ assert.equal(pending.dueAt,w.index().creditDueAt);
+ w.script('confirm_merge',['ACCEPTED','FINALIZED']);
+ const end=await w.run(),events=w.since();
+ assert.equal(end.status,'credited',end.failure??'resume must wait for finality');
+ assert.deepEqual(events.filter(e=>e.startsWith('read:confirm_merge')),['read:confirm_merge:ACCEPTED','read:confirm_merge:FINALIZED']);
+ assert.ok(events.indexOf('native:get:credited')>events.indexOf('read:confirm_merge:FINALIZED'));
+ assert.equal(events.some(e=>e.startsWith('write:')),false);
 });

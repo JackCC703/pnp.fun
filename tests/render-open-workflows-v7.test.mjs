@@ -84,6 +84,7 @@ test('the gate job filters runs outside the executor queue and the process job d
   assert.match(process,/      OPEN_WORKER_PIPELINE: \$\{\{ vars\.OPEN_WORKER_PIPELINE \|\| '' \}\}\n/);
   assert.match(process,/      OPEN_WORKER_READ_AHEAD: \$\{\{ vars\.OPEN_WORKER_READ_AHEAD \|\| '' \}\}\n/);
   assert.match(process,/      OPEN_WORKER_ACT_ON_ACCEPTED: \$\{\{ vars\.OPEN_WORKER_ACT_ON_ACCEPTED \|\| '' \}\}\n/);
+  assert.match(process,/      OPEN_WORKER_CREDIT_AFTER_FINALITY: \$\{\{ vars\.OPEN_WORKER_CREDIT_AFTER_FINALITY \|\| '' \}\}\n/);
   assert.match(process,/      OPEN_WORKER_SHORT_RECEIPTS: \$\{\{ vars\.OPEN_WORKER_SHORT_RECEIPTS \|\| '' \}\}\n/);
   const steps=[...process.matchAll(/      - name: ([^\n]+)\n((?:        [^\n]+\n)+)/g)].map(([,name,body])=>({name,body}));
   const names=steps.map(step=>step.name);

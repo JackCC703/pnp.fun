@@ -339,6 +339,8 @@ export function openReleaseMethod(protocolVersion,transactions){
  return Object.keys(transactions).some(stage=>stage.startsWith('adjudicate-r')||stage.startsWith('begin-adjudicate-r'))?'release_unmerged':'release_unadjudicated';
 }
 
+export const WINDOW_MARGIN_MS=1500;
+const STUDIO_FINALITY_WINDOW_MS=30_000;
 // A window with less than this left is simply waited out.
 export const WINDOW_DEFER_MIN_MS=15_000;
 /** Rolling pipeline switch (ResearchV6 only): a claim's pass ends while its challenge window runs. */
@@ -460,7 +462,7 @@ function ownsOpenMerge(report,approved,pr){
  * therefore never merged into the canonical branch.
  */
 export async function runOpenV6Decision({id,report,claim,native,tx,recordState,waitWindow,github,expireIfStale,mergeAccepted,reconcileImpact,
- initialRecord,deferWindow=false,now=Date.now,beforeAdjudicate,settle}){
+ initialRecord,deferWindow=false,resumeMerge=false,now=Date.now,beforeAdjudicate,settle}){
  const witness=report.evidenceJSON;
  let record=initialRecord??await recordState();
  // `settle` is set when this pass may hold results that Studio has ACCEPTED and not yet
@@ -470,7 +472,7 @@ export async function runOpenV6Decision({id,report,claim,native,tx,recordState,w
  // begin_adjudication included) every such result is finalized and the record is read
  // again from finalized state. settle() resolves true when it had something to finalize.
  // A pass woken while the window is still open ends there again, as the first pass did.
- const windowOpen=current=>deferWindow===true&&current.status==='provisional'&&Number(current.deadline)*1000+1500-now()>WINDOW_DEFER_MIN_MS;
+ const windowOpen=current=>deferWindow===true&&current.status==='provisional'&&Number(current.deadline)*1000+WINDOW_MARGIN_MS-now()>WINDOW_DEFER_MIN_MS;
  if(settle&&!(record.status==='submitted'&&Number(record.round)===0&&witness!==undefined)&&!windowOpen(record)&&await settle())record=await recordState();
  if(beforeAdjudicate&&['submitted','challenged'].includes(record.status))await beforeAdjudicate(record);
  if(await adjudicateOpenRecord({id,record,tx,witness}))record=await recordState();
@@ -480,7 +482,7 @@ export async function runOpenV6Decision({id,report,claim,native,tx,recordState,w
   // deferWindow ends this pass at the verified provisional review while the challenge
   // window runs. A later pass under the same lock resumes here and merges or finalizes;
   // the contract accepts confirm_merge and finalize at any time after the deadline.
-  const remainingMs=Number(record.deadline)*1000+1500-now();
+  const remainingMs=Number(record.deadline)*1000+WINDOW_MARGIN_MS-now();
   if(deferWindow===true&&Number.isFinite(remainingMs)&&remainingMs>WINDOW_DEFER_MIN_MS)
    return {record,rejected:false,deferred:false,windowDeferred:true};
   if(settle&&await settle())record=await recordState();
@@ -490,6 +492,7 @@ export async function runOpenV6Decision({id,report,claim,native,tx,recordState,w
   record=await recordState();
   if(record.status==='challenged')throw Error('Challenge blocks merge. Resume this signed comment for another review.');
  }
+ let shouldMerge=record.status==='approved'||(resumeMerge&&record.status==='credited');
  if(record.status==='provisional'){
   const round=Number(record.round),current=await github.pr(claim.pr);
   // A crash after our own canonical merge resumes into confirm_merge.
@@ -507,12 +510,12 @@ export async function runOpenV6Decision({id,report,claim,native,tx,recordState,w
    await tx(`finalize-r${round}`,'finalize',[id,round]);
    record=await recordState();
    if(superseded)report.superseded=true;
-  }else{
-   report.outcome=await mergeAccepted(record);
-   record=await recordState();
-  }
- }else if(record.status==='approved'){
-  report.outcome=await mergeAccepted(record);
+  }else shouldMerge=true;
+ }
+ if(shouldMerge){
+  const outcome=await mergeAccepted(record);
+  if(outcome?.status==='credit-pending')return {record,creditPending:true};
+  report.outcome=outcome;
   record=await recordState();
  }
  if(record.status==='rejected')return {record,rejected:true};
@@ -946,9 +949,18 @@ export async function finishOpenV5Rejection({record,report,check,complete}){
  return complete(false);
 }
 
+// The journal saves acceptedAt atomically with the hash. Even an older worker can
+// finish this report without knowing about an extra field that needs clearing.
+export function openCreditDueAt(report){
+ const merge=report?.transactions?.merge;
+ if(!merge?.acceptedAt||!merge.hash||merge.receipt||merge.failedReceipt||report.blockedConsensus||!['provisional','approved'].includes(report.status))return;
+ const accepted=Date.parse(merge.acceptedAt);
+ if(Number.isFinite(accepted))return accepted+STUDIO_FINALITY_WINDOW_MS+WINDOW_MARGIN_MS;
+}
+
 /** Exact index.json entry for one open report (shared by the worker and the impact drain). */
 export function openIndexEntry({report,problem,claim,id,commentId,reportPath=`reports/${id}.json`}){
- const d=problem.deployment;
+ const d=problem.deployment,creditDueAt=openCreditDueAt(report);
  return {
   id,contract:d.contract,chainId:d.chainId,repository:d.repository,
   pr:claim.pr,head:claim.head,wallet:claim.wallet,policy:claim.policy,protocolCommit:claim.protocol_commit,
@@ -961,6 +973,7 @@ export function openIndexEntry({report,problem,claim,id,commentId,reportPath=`re
   impact:report.impact?Object.fromEntries(['downstream','status','budget','band_points','paid_points','returned_points','allocations','reason'].map(key=>[key,report.impact[key]])):null,
   dependencies:report.record?.evidence?.dependencies||[],report:reportPath,run:report.run,updatedAt:report.updatedAt,commentId,
   ...(report.registrationPendingSince?{registrationPendingSince:report.registrationPendingSince}:{}),
+  ...(creditDueAt!==undefined?{creditDueAt}:{}),
   needsResume:!report.completedAt&&!report.blockedConsensus&&!report.operatorStop&&!terminal.has(report.status)&&report.status!=='dependency-audit-pending',
  };
 }
@@ -1332,10 +1345,12 @@ async function main(){
    }
   }
   const transact=method==='adjudicate'?journaledReview:journaledTransaction;
-  const saved=report.transactions[stage];
+  const saved=report.transactions[stage],pendingMerge=stage==='merge'&&Boolean(saved?.acceptedAt);
   const timing={},startedAt=Date.now();
   // `final` calls decide a release or a recovery: they never return at ACCEPTED.
-  const early=!final&&accepted.early(method);
+  // A merge may yield only on its first send, after all earlier stages have settled.
+  const earlyMerge=method==='confirm_merge'&&creditAfterFinality&&!saved&&!recoverOnly;
+  const early=!final&&(earlyMerge||accepted.early(method));
   try{
    const result=await transact({
     client,address:d.contract,sender:client===verifier?d.verifier:d.executor,method,args,
@@ -1354,16 +1369,22 @@ async function main(){
    if(report.operatorStop?.stage===stage){
     delete report.operatorStop;delete report.blockedConsensus;delete report.error;
    }
-   if(early)accepted.note(stage,{client,method,args},result);
+   if(earlyMerge&&result.acceptedReceipt)return {creditPending:true};
+   if(stage==='merge')needsMergeReceipt=false;
+   if(early&&!earlyMerge)accepted.note(stage,{client,method,args},result);
    return result.hash;
   }catch(error){
+   if(pendingMerge&&blockedOpenConsensus(error)){
+    delete saved.acceptedAt;
+    if(report.timings?.merge)delete report.timings.merge.acceptedMs;
+   }
    if(stage==='register'&&(error instanceof FinalizedExecutionError||
     ['STUDIO_REGISTER_DECIDED','STUDIO_REGISTER_UNEXECUTED'].includes(error.code)))verifiedRegistration=error;
    throw error;
   }finally{
    // A stage that already held its receipt, or the same accepted transaction, is only
    // re-verified: keep its first timing. A retry that replaced the transaction is timed afresh.
-   const known=Boolean(saved?.receipt)||(Boolean(saved?.acceptedAt)&&report.transactions[stage]?.hash===saved.hash);
+   const known=Boolean(saved?.receipt)||((pendingMerge||Boolean(saved?.acceptedAt))&&report.transactions[stage]?.hash===saved.hash);
    if(!known)recordStageTiming(report,stage,timing,startedAt);
   }
  }
@@ -1387,17 +1408,23 @@ async function main(){
   if(evidence&&conclusion==='success'&&positiveId(result.id))report.evidenceCheck={id:result.id,head:claim.head,conclusion,externalId};
  }
  const pipeline=d.protocolVersion===6&&(options.pipeline??openPipelineEnabled(env))===true;
- let windowDeferred;
+ let windowDeferred,creditPending=false;
  // Off unless OPEN_WORKER_ACT_ON_ACCEPTED is set. A retry and a recovery pass never use it.
+ const actOnAccepted=pipeline&&typeof nativeAccepted==='function'&&(options.actOnAccepted??openActOnAcceptedEnabled(env))===true&&
+  !requestedRetry&&!candidate.recoveryOnly;
+ const creditAfterFinality=actOnAccepted&&/^(1|true|on)$/i.test(String(env.OPEN_WORKER_CREDIT_AFTER_FINALITY??'').trim());
+ // A restart can first see the credited native record before the journal has its receipt.
+ const priorMerge=report.transactions.merge;
+ const resumeMerge=Boolean(priorMerge&&(creditAfterFinality||priorMerge.acceptedAt)&&(!priorMerge.receipt||!report.outcome));
+ let needsMergeReceipt=resumeMerge;
  const accepted=openAcceptedStages({
-  enabled:pipeline&&typeof nativeAccepted==='function'&&(options.actOnAccepted??openActOnAcceptedEnabled(env))===true&&
-   !requestedRetry&&!candidate.recoveryOnly,
+  enabled:actOnAccepted,
   finalize:(stage,call)=>tx(stage,call.client,call.method,call.args,true,{final:true})});
  // Log which accepted claims the jury could not see, so the exposure can be audited.
  const noteInFlightAtAdjudication=record=>noteOpenInFlightAtAdjudication({report,record,deployment:d,id,retry:requestedRetry,
   readIndex:async()=>(await getFile('index.json'))?.data});
  async function waitWindow(record){
-  const deadline=Number(record.deadline)*1000+1500;
+  const deadline=Number(record.deadline)*1000+WINDOW_MARGIN_MS;
   if(!Number.isSafeInteger(deadline))throw Error('Invalid native deadline');
   while(Date.now()<=deadline)await sleep(Math.min(5000,Math.max(500,deadline-Date.now())));
  }
@@ -1417,6 +1444,8 @@ async function main(){
  async function recordState({settledImpact}={}){
   const acceptedOnly=accepted.pending();
   const record=requireOpenRecord(await (acceptedOnly?nativeAccepted:native)('get',[id]),report.evidenceJSON,{settledImpact,protocolVersion:d.protocolVersion});
+  // The driver recovers the exact merge call before this record can reach a save.
+  if(needsMergeReceipt&&record.status==='credited')return record;
   report.record=record;
   report.status=record.status;
   // The saved record and status come from accepted state until a later read of finalized state.
@@ -1535,9 +1564,15 @@ async function main(){
     return executeDecision({id,chain,github,evidenceCheck:'open-mathematics/evidence',journal:mergeJournal});
    };
    const outcome=await runOpenV6Decision({id,report,claim,native,tx:executorTx,initialRecord:record,recordState,waitWindow,github,expireIfStale,mergeAccepted,
-    deferWindow:pipeline,beforeAdjudicate:noteInFlightAtAdjudication,settle:()=>accepted.settle(),
+    deferWindow:pipeline,resumeMerge,beforeAdjudicate:noteInFlightAtAdjudication,settle:()=>accepted.settle(),
     reconcileImpact:current=>reconcileOpenImpact({id,record:current,report,native,waitWindow,recordState,save,tx:executorTx,witness:report.evidenceJSON,deferWindow:!impactResumeOnly})});
    record=outcome.record;
+   if(outcome.creditPending){
+    creditPending=true;
+    delete report.error;delete report.temporaryFailure;delete report.blockedConsensus;
+    await save();
+    return;
+   }
    if(outcome.windowDeferred){
     windowDeferred=await deferOpenChallengeWindow({report,record,save});
     console.log('Challenge window open until',new Date(Number(record.deadline)*1000).toISOString()+'; merge deferred to a later pass under this lock.');
@@ -1648,6 +1683,7 @@ async function main(){
   if(temporaryResearchFailure(cause))throw cause;
   throw Error(failure);
  }
+ if(creditPending)return {id,commentId,status:'credit-pending',dueAt:openCreditDueAt(report)};
  // Settle other merged contributions whose impact window already elapsed.
  // Best effort only: a drain hiccup must never fail the primary claim.
  try{

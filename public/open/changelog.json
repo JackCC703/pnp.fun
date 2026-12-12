@@ -3,6 +3,20 @@
   "entries": [
     {
       "date": "2026-12-12",
+      "title": "Credit for a merged contribution can appear about 30 seconds after the merge",
+      "summary": "Rolling out track by track: after your pull request is merged, the worker no longer waits for Studio to finalize the merge confirmation before it moves on to other claims. Points and the credit notice appear once the confirmation is final, usually about 30 seconds later, or at the next worker job if the current one ends first. Nothing is credited from a result that is not final. You do not need to do anything: follow the tracking comment on your pull request.",
+      "tracks": [
+        "verified-ethereum",
+        "keccak-proving",
+        "pq-evm-blueprints",
+        "post-quantum-signatures",
+        "pq-theory",
+        "pq-ratchets"
+      ],
+      "url": "https://ethpq.org/changelog/"
+    },
+    {
+      "date": "2026-12-12",
       "title": "Evidence reports store a short form of each Studio receipt",
       "summary": "Rolling out track by track: a claim's report file now keeps a short form of each Studio transaction receipt (transaction hash, addresses, status, result and times) instead of the full receipt. Nothing changes for claims or points. The full receipt, with validator votes and consensus history, stays on Studio under the same transaction hash. Reports written earlier keep their full receipts.",
       "tracks": [

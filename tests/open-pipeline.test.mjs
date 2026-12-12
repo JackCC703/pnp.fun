@@ -333,10 +333,25 @@ function world(specs,{clock=0,inFlight=[]}={}){
      maxOpen=Math.max(maxOpen,open());
      return {status:'provisional',windowDeferred:true};
     }
-    const deadlineMs=reports.get(c.id).record.deadline*1000;
+    const report=reports.get(c.id);
+    if(entry.creditDueAt){
+     events.push(['settle',c.id,clock]);
+     assert.ok(clock>=entry.creditDueAt);
+     delete entry.creditDueAt;
+     settle(c,'credited');return {status:'credited'};
+    }
+    const deadlineMs=report.record.deadline*1000;
     assert.ok(clock>=deadlineMs+1500,'a merge pass only starts after the window closed');
     events.push(['merge',c.id,clock,clock-deadlineMs]);
     clock+=c.mergeMs;
+    if(c.creditStatus){
+     const acceptedAt=new Date(clock).toISOString();
+     report.transactions={merge:{hash:'0x'+'c'.repeat(64),acceptedAt}};
+     entry.status=report.status=c.creditStatus;
+     entry.creditDueAt=clock+31_500;
+     entry.updatedAt=iso(clock);
+     return {status:'credit-pending'};
+    }
     if(c.failMerge)throw c.failMerge;
     if(c.challengedOnce){c.challengedOnce=false;openWindow(c,clock+WINDOW);return {status:'provisional',windowDeferred:true};}
     settle(c,c.verdict==='reject'?'rejected':'credited');
@@ -1559,4 +1574,48 @@ test('a step that fills the last depth slot starts no speculative scan',async()=
   readAheadReads:()=>{tasks.push(steps.at(-1));return {...w.options,preverifyPending:async()=>false};}});
  assert.deepEqual(steps,['start','merge','start','merge']);
  assert.deepEqual(tasks,['merge']);
+});
+
+for(const readAhead of [false,true])for(const status of ['provisional','approved']){
+ test(`credit pending holds its keys and depth slot (${status}, read-ahead ${readAhead})`,async()=>{
+  const w=world([{creditStatus:status,mergeMs:0},{author:1},{reviewMs:1000},{reviewMs:1000}],{clock:10_000,inFlight:[[0,1000]]});
+  const result=await drainOpenClaimPipeline({...w.options,maxDepth:2,readAhead});
+  assert.equal(result.outcomes[0].status,'credit-pending');
+  assert.deepEqual(w.order().slice(0,3),['merge c1','start c3','settle c1']);
+  assert.equal(w.events[2][2],41_500);
+  assert.ok(w.order().indexOf('start c2')>2);
+  assert.ok(w.order().indexOf('start c4')>2);
+  assert.equal(w.statuses().c1,'credited');
+ });
+}
+
+for(const end of ['queue-empty','time-budget','config-changed']){
+ test('job settles pending credit before ending for '+end,async()=>{
+  const w=world([{creditStatus:'provisional',mergeMs:0}],{clock:10_000,inFlight:[[0,1000]]});
+  const ending=end==='config-changed'?{longRun:true,endCheckMs:0,endEarly:()=>w.events.length?end:null}:
+   end==='time-budget'?{budgetMs:31_500+PIPELINE_MERGE_ALLOWANCE_MS}:{};
+  const result=await drainOpenClaimPipeline({...w.options,...ending,readAhead:true});
+  assert.deepEqual(w.order(),['merge c1','settle c1']);
+  assert.equal(result.stopReason,end);
+  assert.equal(w.events.at(-1)[2],41_500);
+ });
+}
+
+test('job ending below the wait and merge allowance leaves credit for the next job',async()=>{
+ const w=world([{creditStatus:'approved',mergeMs:0}],{clock:10_000,inFlight:[[0,1000]]});
+ const end=await drainOpenClaimPipeline({...w.options,budgetMs:31_500+PIPELINE_MERGE_ALLOWANCE_MS-1});
+ assert.equal(end.stopReason,'time-budget');
+ assert.deepEqual(w.order(),['merge c1']);
+ assert.equal(w.index[0].needsResume,true);
+ const next=await drainOpenClaimPipeline({...w.options,readAhead:true});
+ assert.deepEqual(w.order(),['merge c1','settle c1']);
+ assert.equal(next.outcomes[0].kind,'merge');
+ assert.equal(w.index[0].needsResume,false);
+});
+
+test('an ending job settles pending credit before another due merge uses its allowance',async()=>{
+ const w=world([{creditStatus:'provisional',mergeMs:0},{mergeMs:MIN}],{clock:10_000,inFlight:[[0,1000],[1,2000]]});
+ const end=await drainOpenClaimPipeline({...w.options,longRun:true,endCheckMs:0,endEarly:()=>w.events.length?'config-changed':null});
+ assert.equal(end.stopReason,'config-changed');
+ assert.deepEqual(w.order(),['merge c1','settle c1','merge c2']);
 });
