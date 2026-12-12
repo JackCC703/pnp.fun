@@ -218,6 +218,87 @@ class Lifter:
                 bits.append(t if one_when_true else z3.Not(t))
         return b, rests, bits
 
+    @staticmethod
+    def _bit_is_one(d):
+        """(x, b) if d is `Extract(b, b, x) == 1`, else None."""
+        if not z3.is_eq(d):
+            return None
+        x, one = d.children()
+        if z3.is_bv_value(x):
+            x, one = one, x
+        if not (z3.is_bv_value(one) and one.size() == 1 and one.as_long() == 1 and z3.is_app_of(x, z3.Z3_OP_EXTRACT)):
+            return None
+        high, low = x.params()
+        return (x.arg(0), high) if high == low else None
+
+    def _lane_range_tests(self, ds):
+        """The disjuncts `ds` of one Or, translated, with each SWAR range test replaced by lane comparisons;
+        None if there is none (the caller then translates as usual).
+
+        A word-wide range test is `(w | (w + K)) & H != 0`, H the top bit of every L-bit lane. z3.simplify
+        leaves it as bit tests: for lane j (bits [L*j, L*j + L) of w, value x_j, K's lane k_j)
+            own_j: Extract(7, 7, top byte of lane j) == 1                    i.e. x_j >= 2^(L-1)
+            sum_j: Extract(L*j + L - 1, L*j + L - 1, K' + w') == 1           (w', K': low bits of w and K)
+        For lanes 0..n-1 of one word with every k_j <= 2^(L-1), and t_j = 2^(L-1) - k_j:
+            Or_j (own_j or sum_j)  <=>  Or_j (x_j >= t_j).
+        Proof. sum_j is bit L-1 of y_j mod 2^L, y_j = x_j + k_j + c_j, with the carries c_0 = 0 and
+        c_(j+1) = [y_j >= 2^L]. While x_m < t_m for every m < j, y_m <= 2^(L-1) - 1 + c_m <= 2^(L-1) < 2^L,
+        so c_j = 0 by induction. (<=) Take the lowest j with x_j >= t_j: c_j = 0. If x_j >= 2^(L-1), own_j
+        holds; else y_j = x_j + k_j is in [2^(L-1), 2^(L-1) + k_j), inside [2^(L-1), 2^L), so sum_j holds.
+        (=>) If every x_j < t_j (<= 2^(L-1)), no own_j holds, every carry is 0 and y_j < t_j + k_j =
+        2^(L-1), so no sum_j holds. The equivalence is of the whole group, not lane by lane (a lane's sum
+        bit can come from a carry), so a group is only rewritten when it is complete from lane 0 up: both
+        tests of every lane present, the same bytes and the same K in every sum. Anything else (a missing
+        own bit, k_j > 2^(L-1), lanes that do not start at bit 0, a third addend) is left as it is.
+        """
+        own, sums = {}, {}
+        for i, d in enumerate(ds):
+            hit = self._bit_is_one(d)
+            if hit is None:
+                continue
+            x, b = hit
+            if z3.is_app_of(x, z3.Z3_OP_BADD):
+                if x.num_args() != 2 or (b + 1) % 8:
+                    continue
+                c, y = x.children()
+                if z3.is_bv_value(y):
+                    c, y = y, c
+                parts = self.byte_parts(y) if z3.is_bv_value(c) and not z3.is_bv_value(y) else None
+                if parts is not None and len(parts) * 8 == x.size() and not isinstance(parts[-1], int):
+                    sums.setdefault(parts[-1].get_id(), {})[b] = (i, c.as_long(), parts)
+            elif x.size() == 8 and b == 7:
+                parts = self.byte_parts(x)
+                if parts is not None and len(parts) == 1 and not isinstance(parts[0], int):
+                    own[parts[0].get_id()] = i
+        used, conds = set(), []
+        for group in sums.values():
+            width = min(group) + 1                     # lane width L, a multiple of 8
+            nb, half = width // 8, 1 << (width - 1)
+            lanes = []                                 # (byte key, k_j, bytes) of lanes 0.. so far
+            for j in range(len(group)):
+                hit = group.get(width * (j + 1) - 1)
+                if hit is None:
+                    break
+                i, c, parts = hit
+                n = len(parts)
+                cur = []
+                for m in range(j + 1):
+                    lane = parts[n - (m + 1) * nb: n - m * nb]
+                    key = tuple(('c', p) if isinstance(p, int) else ('s', p.get_id()) for p in lane)
+                    cur.append((key, (c >> (width * m)) & (2 * half - 1), lane))
+                top = cur[j][2][0]
+                if (any(a[:2] != b[:2] for a, b in zip(cur, lanes)) or cur[j][1] > half
+                        or isinstance(top, int) or top.get_id() not in own):
+                    break
+                lanes.append(cur[j])
+                used.update((i, own[top.get_id()]))
+            for _, kj, lane in lanes:
+                value = self.bytes_value(list(lane), ds[0].ctx)[0]
+                conds.append(value >= half - kj)
+        if not conds:
+            return None
+        return [self.T(d) for i, d in enumerate(ds) if i not in used] + conds
+
     def _fallback(self, e):
         stack, seen = [e], set()
         while stack:
@@ -279,9 +360,21 @@ class Lifter:
         if k == z3.Z3_OP_FALSE:
             return z3.BoolVal(False, e.ctx)
         if k == z3.Z3_OP_AND:
+            # And(.., Not(Or(d..)), Not(d), ..): z3.simplify leaves a masked word test `w & H == 0` as one
+            # negated Or per bit of H, so the lanes of one SWAR range test are spread over the conjuncts.
+            rest, ds = [], []
+            for c in ch:
+                if z3.is_not(c):
+                    ds.extend(c.arg(0).children() if z3.is_or(c.arg(0)) else [c.arg(0)])
+                else:
+                    rest.append(c)
+            lanes = self._lane_range_tests(ds)
+            if lanes is not None:
+                return z3.And([self.T(c) for c in rest] + [z3.Not(z3.Or(lanes))])
             return z3.And([self.T(c) for c in ch])
         if k == z3.Z3_OP_OR:
-            return z3.Or([self.T(c) for c in ch])
+            lanes = self._lane_range_tests(ch)
+            return z3.Or(lanes if lanes is not None else [self.T(c) for c in ch])
         if k == z3.Z3_OP_NOT:
             return z3.Not(self.T(ch[0]))
         if k == z3.Z3_OP_XOR:
