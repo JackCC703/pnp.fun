@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { abi } from 'genlayer-js';
 import { recoverReceipt } from './receipt-recovery.mjs';
-import { clean, finalized, FinalizedExecutionError } from './runtime.mjs';
+import { acceptedOrFinalized, clean, finalized, FinalizedExecutionError } from './runtime.mjs';
 import { studioEnvelopeFailure } from '../src/studio-client.mjs';
 
 const ADDRESS = /^0x[0-9a-f]{40}$/i;
@@ -28,14 +28,19 @@ function sameIntent(saved, expected) {
 
 // The caller serializes independent processes and supplies a durable save callback.
 // An intent-only stage protects an uncertain broadcast even while Studio history lags.
+//
+// acceptAccepted lets the call return once Studio has ACCEPTED the exact transaction
+// (successful, by majority, not under appeal) instead of waiting for FINALIZED. The stage
+// then holds its hash and `acceptedAt` and no receipt: every later call for this stage,
+// with or without the option, waits for and verifies the FINALIZED receipt as before.
 export async function journaledTransaction({
   client, address, sender, method, args, independent = false, transactions, stage, save, recoverOnly = false,
-  staleIntentAt, now = Date.now, notBefore, timing,
+  staleIntentAt, now = Date.now, notBefore, timing, acceptAccepted = false,
 }) {
   if (typeof address !== 'string' || !ADDRESS.test(address) ||
       typeof sender !== 'string' || !ADDRESS.test(sender) ||
       typeof method !== 'string' || !method || !Array.isArray(args) ||
-      typeof independent !== 'boolean' || typeof recoverOnly !== 'boolean' ||
+      typeof independent !== 'boolean' || typeof recoverOnly !== 'boolean' || typeof acceptAccepted !== 'boolean' ||
       !transactions || typeof transactions !== 'object' || Array.isArray(transactions) ||
       typeof stage !== 'string' || !stage || typeof save !== 'function' || typeof now !== 'function' ||
       (notBefore !== undefined && !(Number.isSafeInteger(notBefore) && notBefore > 0))) {
@@ -209,16 +214,25 @@ export async function journaledTransaction({
     }
 
     // The journal stores copies of receipts, so resume verifies the native transaction again.
-    let receipt;
+    let receipt, final = true;
     try {
-      receipt = await finalized(client, entry.hash, expected);
+      if (acceptAccepted) ({ receipt, final } = await acceptedOrFinalized(client, entry.hash, expected));
+      else receipt = await finalized(client, entry.hash, expected);
     } catch (error) {
       if (error instanceof FinalizedExecutionError) await rememberFailure(error);
       throw error;
     }
-    mark('finalizedAt');
+    mark(final ? 'finalizedAt' : 'acceptedAt');
     if (!expectedSender(receipt.from_address, intent)) {
       throw Error(`Journal stage ${stage} receipt has an unexpected sender`);
+    }
+    if (!final) {
+      // No receipt is stored: an accepted outcome can still be appealed and executed again.
+      if (!entry.intent || typeof entry.acceptedAt !== 'string') {
+        remember({ intent, acceptedAt: new Date(now()).toISOString() });
+        await save();
+      }
+      return entry;
     }
     if (!entry.intent || entry.failedReceipt != null || !isDeepStrictEqual(entry.receipt, receipt)) {
       remember({ intent, receipt });
