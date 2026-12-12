@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {abi} from 'genlayer-js';
 import {acceptedOutcome} from '../src/studio.mjs';
+import {settleOpenAcceptedRecord} from '../github/open-worker.mjs';
 import {acceptedOrFinalized,FinalizedExecutionError} from '../github/runtime.mjs';
 import {journaledTransaction} from '../github/journaled-transaction.mjs';
 import {journaledReview} from '../github/review-transaction.mjs';
@@ -33,6 +34,7 @@ test('the switch is off unless the variable says 1, true or on',()=>{
 test('accepted means ACCEPTED by majority with a successful leader and no appeal, nothing less',()=>{
  assert.equal(acceptedOutcome(receipt('ACCEPTED')),true);
  assert.equal(acceptedOutcome(receipt(5)),true,'the SDK may give the status as a number');
+ {const missing=receipt('ACCEPTED');delete missing.appealed;assert.equal(acceptedOutcome(missing),false,'a receipt that does not say it is not under appeal is not acted on');}
  assert.equal(acceptedOutcome(receipt('ACCEPTED'),{independent:true}),true);
  const refused={
   finalized:{status:'FINALIZED'},committing:{status:'COMMITTING'},undetermined:{status:'UNDETERMINED'},
@@ -171,14 +173,19 @@ test('accepted stages: early returns for register and the review only, settled o
  assert.equal(off.early('register'),false);
  assert.equal(await off.settle(),false);
 
- // A stage that does not finalize as accepted stops the settle and stays pending until abandoned.
- const failing=openAcceptedStages({enabled:true,finalize:async()=>{throw Error('Finalized execution failed');}});
+ // A stage that does not finalize as accepted stops the settle. Nothing stays pending, so the
+ // failed pass reads finalized state and never waits for the same stage a second time.
+ let waits=0;
+ const failing=openAcceptedStages({enabled:true,finalize:async()=>{waits++;throw Error('Finalized execution failed');}});
  failing.note('register',{method:'register'},{hash});
+ failing.note('adjudicate-r0',{method:'adjudicate'},{hash});
  await assert.rejects(failing.settle(),/Finalized execution failed/);
- assert.equal(failing.pending(),true);
+ assert.equal(failing.pending(),false);
+ assert.equal(await failing.settle(),false);
+ assert.equal(waits,1);
+ assert.equal(failing.early('adjudicate'),false);
  failing.abandon();
  assert.equal(failing.pending(),false);
- assert.equal(failing.early('adjudicate'),false);
 });
 
 // The decision driver with a pass that holds accepted results: `settle` must come before
@@ -231,7 +238,33 @@ test('any record that is not an open review is settled and read again before it 
  // An approved record is merged only after settling.
  const approved=decision({status:'approved'});
  await approved.run();
- assert.deepEqual(approved.events,['read','settle','read','merge','read']);
+ assert.deepEqual(approved.events.filter(event=>event!=='settle'),['read','read','merge','read']);
+ assert.deepEqual(approved.events.slice(0,3),['read','settle','read']);
+});
+
+test('only the first review of a freshly registered claim follows from an accepted result',async()=>{
+ // A challenged record read from accepted state: settle, read finalized state, and only then begin the next round.
+ const challenged=decision({status:'challenged'});
+ challenged.state.record.round=1;
+ await challenged.run();
+ assert.deepEqual(challenged.events.slice(0,5),['read','settle','read','begin_adjudication','adjudicate']);
+ // The accepted read said challenged; finalized state says the review is still open: no new round is begun.
+ const mistaken=decision({status:'challenged',settledStatus:'provisional'});
+ mistaken.state.record.round=1;
+ mistaken.state.record.deadline=Math.floor((1_000_000_000+300_000)/1000);
+ const outcome=await mistaken.run();
+ assert.equal(outcome.windowDeferred,true);
+ assert.equal(mistaken.events.includes('begin_adjudication'),false);
+ // A resumed pass that finds the review already open settles before it does anything.
+ const resumed=decision({status:'provisional'});
+ resumed.state.record.deadline=Math.floor((1_000_000_000+300_000)/1000);
+ await resumed.run();
+ assert.deepEqual(resumed.events.slice(0,3),['read','settle','read']);
+ // A later round of a submitted record is not the first review either.
+ const later=decision();
+ later.state.record.round=2;
+ await later.run();
+ assert.deepEqual(later.events.slice(0,4),['read','settle','read','begin_adjudication']);
 });
 
 test('without settle the driver behaves exactly as before',async()=>{
@@ -244,4 +277,25 @@ test('the stage timing records how long acceptance took when the pass did not wa
  const report={};
  recordStageTiming(report,'register',{scanStartedAt:1000,scanEndedAt:1400,sentAt:2000,acceptedAt:11_000},1000,11_500);
  assert.deepEqual(report.timings.register,{at:new Date(1000).toISOString(),totalMs:10_500,scanMs:400,sendMs:600,acceptedMs:9000});
+});
+
+test('at the end of a failed pass an accepted-only record is confirmed, dropped or left marked',async()=>{
+ const base=()=>({status:'provisional',record:{status:'provisional'},recordAcceptedOnly:true,transactions:{register:{hash}}});
+ const never=async()=>assert.fail('not expected');
+ // No marker: nothing to do, whatever the stages say.
+ assert.equal(await settleOpenAcceptedRecord({report:{record:{status:'submitted'},transactions:{register:{hash,failedReceipt:{hash}}}},readFinal:never,save:never}),null);
+ // The registration is not final yet: the marked record stays for the next pass.
+ const pending=base();
+ assert.equal(await settleOpenAcceptedRecord({report:pending,readFinal:never,save:never}),'pending');
+ assert.equal(pending.recordAcceptedOnly,true);
+ // The registration finalized as accepted: read finalized state.
+ const confirmed=base();confirmed.transactions.register.receipt={hash};
+ let reads=0;
+ assert.equal(await settleOpenAcceptedRecord({report:confirmed,readFinal:async()=>{reads++;},save:never}),'confirmed');
+ assert.equal(reads,1);
+ // The registration finalized as failed: the record described a state that no longer exists.
+ const dropped=base();dropped.transactions.register={hash,failedReceipt:{hash}};
+ let saves=0;
+ assert.equal(await settleOpenAcceptedRecord({report:dropped,readFinal:never,save:async()=>{saves++;}}),'dropped');
+ assert.deepEqual([dropped.record,dropped.recordAcceptedOnly,dropped.status,saves],[undefined,undefined,'registration-pending',1]);
 });

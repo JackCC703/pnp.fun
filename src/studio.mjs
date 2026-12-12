@@ -34,7 +34,7 @@ export function acceptedOutcome(r,{independent=false}={}){
   const names=['result_name','resultName'].filter(k=>Object.hasOwn(r,k));
   const leaders=r.consensus_data?.leader_receipt,leader=Array.isArray(leaders)?leaders[0]:leaders;
   if(!statuses.length||statuses.some(k=>r[k]!=='ACCEPTED'&&!(k==='status'&&r[k]===5))||!names.length||names.some(k=>r[k]!=='MAJORITY_AGREE')||
-    r.leader_only!==false||leader?.execution_result!=='SUCCESS'||r.appealed===true)return false;
+    r.leader_only!==false||leader?.execution_result!=='SUCCESS'||r.appealed!==false)return false;
   if(r.result!==1||r.txExecutionResult!==1||r.txExecutionResultName!=='FINISHED_WITH_RETURN')return false;
   if(Object.hasOwn(r,'lifecycle')&&(r.lifecycle?.state==='finalized'||r.lifecycle?.outcome!=='accepted'))return false;
   if(independent&&!r.consensus_data?.validators?.some(v=>v.mode==='validator'&&v.vote==='agree'&&v.execution_result==='SUCCESS'))return false;
