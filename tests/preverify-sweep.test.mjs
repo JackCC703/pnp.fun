@@ -200,6 +200,11 @@ test('a scheduled run sweeps, and every other trigger keeps its own path',async(
  assert.equal(swept.sweep,true);
  const second=await resolvePreverifyCandidate({...base,env:{PREVERIFY_SWEEP_SLOT:'1',PREVERIFY_SWEEP_SLOTS:'2'},eventName:'schedule',sweep:options});
  assert.equal(second.candidate.commentId,9001,'9001 is odd, so slot 1 of 2 takes it');
+ // The end of a worker run is a sweep tick like the schedule: GitHub starts few scheduled runs.
+ const afterWorker=await resolvePreverifyCandidate({...base,env:{PREVERIFY_SWEEP_SLOT:'0',PREVERIFY_SWEEP_SLOTS:'1'},eventName:'workflow_run',
+  event:{action:'completed',workflow_run:{id:5,conclusion:'success'}},sweep:options});
+ assert.equal(afterWorker.candidate.commentId,9001);
+ assert.equal(afterWorker.sweep,true);
  // A dispatch without inputs still selects nothing, and an offset dispatch is not a sweep.
  assert.equal(await resolvePreverifyCandidate({...base,env:{},eventName:'workflow_dispatch'}),null);
  const offset=await resolvePreverifyCandidate({...base,env:{PREVERIFY_OFFSET:'0'},eventName:'workflow_dispatch'});
@@ -264,10 +269,11 @@ const run=(id,event,status,agoMs,title='Open research pre-verification')=>({id,e
 test('running sweep runs are listed by id whatever their age, because a tick can wait long for its slot',async()=>{
  const runs=[run(11,'schedule','in_progress',10*60_000),run(12,'schedule','pending',60_000),run(13,'schedule','queued',6*60_000),
   run(14,'schedule','completed',60_000),run(15,'schedule','in_progress',41*60_000),
-  run(16,'issue_comment','in_progress',60_000,'Open research pre-verification PR 7'),run(17,'workflow_dispatch','in_progress',60_000)];
+  run(16,'issue_comment','in_progress',60_000,'Open research pre-verification PR 7'),run(17,'workflow_dispatch','in_progress',60_000),
+  run(18,'workflow_run','in_progress',2*60_000),run(19,'workflow_run','pending',60_000)];
  const listed=await listPreverifyInFlight({github:{request:async()=>({workflow_runs:runs})},now:()=>NOW});
  assert.equal(listed.ok,true);
- assert.deepEqual([...listed.sweeps],[11,15],'a sweep that waits for its slot or for a runner has uploaded no marker yet');
+ assert.deepEqual([...listed.sweeps],[11,15,18],'a sweep that waits for its slot or for a runner has uploaded no marker yet');
  assert.deepEqual([...listed.prs.keys()],[7]);
 });
 

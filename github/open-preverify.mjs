@@ -14,7 +14,7 @@ import {verifyOpenCheckout} from '../src/open-research.mjs';
 import {readEvidenceFile} from './evidence-file.mjs';
 import {openBuildPlan} from './open-build-plan.mjs';
 import {MAX_COMMENT_PAGES,MAX_OPEN_PR_PAGES,listOpenPullRequests,loadWorkflowOpenProblem,openIndexScope,positiveId,pullRequestComments,readOpenClaimComment,requestPages,requireClaimAuthor,withChainPolicyGrace} from './open-select.mjs';
-import {fetchVerifiedPreverifyArtifact,listPreverifyArtifactState,listPreverifyArtifacts,preverifyPendingReader,signPreverifyRejection,PREVERIFY_FILE} from './preverify-cache.mjs';
+import {PREVERIFY_SWEEP_EVENTS,fetchVerifiedPreverifyArtifact,listPreverifyArtifactState,listPreverifyArtifacts,preverifyPendingReader,signPreverifyRejection,PREVERIFY_FILE} from './preverify-cache.mjs';
 import {redactStudioSecrets,verifierRun} from './open-worker.mjs';
 import {clientFor} from './runtime.mjs';
 import {openClaimStillMergeable} from '../src/canonical-ancestor.mjs';
@@ -152,12 +152,12 @@ export async function resolvePreverifyCandidate({github,problem,env=process.env,
   else if(body.startsWith('Open-Mathematics-Claim: '))commentId=event.comment?.id;
   else return null;
   poll=true;
- }else if(eventName!=='schedule'&&(env.PREVERIFY_OFFSET===undefined||env.PREVERIFY_OFFSET===''||!/^(0|[1-9][0-9]?)$/.test(env.PREVERIFY_OFFSET))){
+ }else if(!PREVERIFY_SWEEP_EVENTS.includes(eventName)&&(env.PREVERIFY_OFFSET===undefined||env.PREVERIFY_OFFSET===''||!/^(0|[1-9][0-9]?)$/.test(env.PREVERIFY_OFFSET))){
   return null;
  }
  const index=await readEvidence('index.json');
  const entries=(Array.isArray(index?.entries)?index.entries:[]).filter(e=>e&&openIndexScope(e,d));
- if(commentId===undefined&&eventName==='schedule')
+ if(commentId===undefined&&PREVERIFY_SWEEP_EVENTS.includes(eventName))
   return sweepPreverifyCandidate({github,problem,entries,readEvidence,intake,...sweepSlot(env),...sweep});
  if(commentId!==undefined){
   if(!positiveId(commentId))return null;

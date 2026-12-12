@@ -300,6 +300,12 @@ on:
   # Sweep: pre-verifies the oldest funded claim that has no result and no run.
   schedule:
     - cron: '4-59/15 * * * *'
+  # GitHub starts scheduled runs on these repositories only a few times a day, so the sweep
+  # also runs whenever a worker run ends. Only that run's conclusion is read: a run that
+  # was skipped whole (a comment that is no claim) starts no sweep.
+  workflow_run:
+    workflows: ['Open research adjudication']
+    types: [completed]
 permissions:
   actions: read
   contents: read${v7?'\n  packages: read':''}
@@ -309,16 +315,17 @@ jobs:
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'schedule' && !contains(fromJSON('["0","off","false"]'), vars.OPEN_PREVERIFY_SWEEP)) ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'skipped' && !contains(fromJSON('["0","off","false","schedule"]'), vars.OPEN_PREVERIFY_SWEEP)) ||
       (github.event.action == 'created' && github.event.issue.pull_request && (startsWith(github.event.comment.body, 'Open-Mathematics-Claim: ') || startsWith(github.event.comment.body, 'Open-Mathematics-Process: '))))
     environment: protocol
     # One job for every trigger except the sweep, which runs one job per slot.
     strategy:
       fail-fast: false
       matrix:
-        slot: \${{ fromJSON(github.event_name == 'schedule' && vars.OPEN_PREVERIFY_SWEEP_SLOTS || '[0]') }}
+        slot: \${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_run') && vars.OPEN_PREVERIFY_SWEEP_SLOTS || '[0]') }}
     concurrency:
-      # A sweep slot runs one claim at a time; a later tick waits for it.
-      group: open-preverify-\${{ github.event.issue.number || inputs.comment_id || github.event_name == 'schedule' && format('sweep-{0}', matrix.slot) || format('batch-{0}-{1}', inputs.preverify_offset, github.run_id) }}
+      # A sweep slot runs one claim at a time; a later tick waits for it, and a newer waiting tick replaces it.
+      group: open-preverify-\${{ github.event.issue.number || inputs.comment_id || (github.event_name == 'schedule' || github.event_name == 'workflow_run') && format('sweep-{0}', matrix.slot) || format('batch-{0}-{1}', inputs.preverify_offset, github.run_id) }}
       cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: ${v7?55:40}
