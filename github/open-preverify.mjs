@@ -14,7 +14,7 @@ import {verifyOpenCheckout} from '../src/open-research.mjs';
 import {readEvidenceFile} from './evidence-file.mjs';
 import {openBuildPlan} from './open-build-plan.mjs';
 import {MAX_COMMENT_PAGES,MAX_OPEN_PR_PAGES,listOpenPullRequests,loadWorkflowOpenProblem,openIndexScope,positiveId,pullRequestComments,readOpenClaimComment,requestPages,requireClaimAuthor,withChainPolicyGrace} from './open-select.mjs';
-import {fetchVerifiedPreverifyArtifact,listPreverifyArtifacts,signPreverifyRejection,PREVERIFY_FILE} from './preverify-cache.mjs';
+import {fetchVerifiedPreverifyArtifact,listPreverifiedIds,listPreverifyArtifacts,preverifyPendingReader,signPreverifyRejection,PREVERIFY_FILE} from './preverify-cache.mjs';
 import {redactStudioSecrets,verifierRun} from './open-worker.mjs';
 import {clientFor} from './runtime.mjs';
 import {withStudioBatchPacing} from './batch-studio-client.mjs';
@@ -22,6 +22,19 @@ import {withStudioBatchPacing} from './batch-studio-client.mjs';
 const PROTOCOL_ROOT=process.env.OPEN_MATH_VERIFIER_DIR||fileURLToPath(new URL('../',import.meta.url));
 const DEFAULT_PLAN='/tmp/open-preverify-plan.json';
 const MAX_SCAN=200;
+const DEFAULT_STARTED='/tmp/open-preverify-started/started.json';
+// A sweep asks Studio about at most this many unverified claims, so signed claims that
+// were never funded cannot make one tick expensive.
+export const MAX_SWEEP_FUNDING_CHECKS=20;
+export const MAX_SWEEP_SLOTS=8;
+
+/** The slot of a scheduled sweep job and how many slots run: {slot,slots}. Anything unreadable is one slot. */
+export function sweepSlot(env={}){
+ const whole=value=>/^(0|[1-9][0-9]?)$/.test(String(value??''))?Number(value):NaN;
+ const slots=whole(env.PREVERIFY_SWEEP_SLOTS),slot=whole(env.PREVERIFY_SWEEP_SLOT);
+ if(!(slots>=1&&slots<=MAX_SWEEP_SLOTS)||!(slot>=0&&slot<slots))return {slot:0,slots:1};
+ return {slot,slots};
+}
 const oldest=(a,b)=>Date.parse(a.created_at)-Date.parse(b.created_at)||a.id-b.id;
 // Any recorded outcome means the worker already owns this claim.
 const blocked=entry=>['invalid','expired','rejected','credited','dependency-audit-pending'].includes(entry.status);
@@ -42,6 +55,51 @@ async function readCandidate({github,problem,comment,commentId}){
  return openOnClaim(pr,item.claim,d.branch)?{candidate:item,pr}:null;
 }
 
+/**
+ * The scheduled sweep: the oldest funded claim that has no pre-verification result and
+ * no run, so a claim whose own run never produced one (wallet funded late, a failed or
+ * cancelled run, an artifact past its retention) does not have to be built under the
+ * executor lock. Slots split claims by comment id, so two slots never take the same one.
+ * The cost is bounded: the queue listing, one artifact page per 100 artifacts, one run
+ * list, then at most MAX_SWEEP_FUNDING_CHECKS Studio reads, a pull request read for each
+ * funded claim and the confirmation of the one taken.
+ */
+export async function sweepPreverifyCandidate({github,problem,entries,readEvidence,intake,slot=0,slots=1,
+ verified=listPreverifiedIds,pending=preverifyPendingReader({github,took:async()=>false}),log=console}){
+ const d=problem.deployment;
+ const done=await verified({github});
+ if(!done){log.log('Sweep: the artifact list could not be read; nothing selected this time.');return null;}
+ const prs=await listOpenPullRequests(github,d.branch,MAX_OPEN_PR_PAGES);
+ if(!prs)throw Error('Malformed PR queue');
+ let asked=0;
+ for(const item of prs.sort(oldest)){
+  // The listing already carries what a full read would refuse: closed, draft, conflicting or another base.
+  if(item.state!=='open'||item.draft===true||item.mergeable===false||item.base?.ref!==d.branch)continue;
+  const comments=await pullRequestComments(github,item,MAX_COMMENT_PAGES);
+  if(!comments)throw Error('Malformed comment queue');
+  for(const comment of comments.sort(oldest)){
+   if(typeof comment?.body!=='string'||!comment.body.startsWith('Open-Mathematics-Claim: '))continue;
+   let parsed;
+   try{parsed=await readOpenClaimComment({comment,problem,commentId:comment.id});}catch{continue;}
+   if(parsed.commentId%slots!==slot)continue;
+   // An index entry means the worker has this claim already; a moved head means it can never run.
+   if(done.has(parsed.id)||entries.some(e=>e.id===parsed.id))continue;
+   if(typeof item.head?.sha==='string'&&item.head.sha!==parsed.claim.head)continue;
+   if(++asked>MAX_SWEEP_FUNDING_CHECKS){log.log(`Sweep: ${MAX_SWEEP_FUNDING_CHECKS} unverified claims checked without a funded one; stopping here.`);return null;}
+   // A run named for this claim or its pull request is already verifying it. Other sweep
+   // slots take other comment ids, so their markers are not read here.
+   if(await pending(parsed)===true)continue;
+   if(!await intake.has(parsed))continue;
+   const pr=await github.pr(item.number);
+   if(!openOnClaim(pr,parsed.claim,d.branch))break;
+   try{requireClaimAuthor(parsed,comment,pr,d);}catch{continue;}
+   if(!await needsPreverify({github,problem,candidate:parsed,authorId:pr.user.id,entries,readEvidence}))continue;
+   return {candidate:parsed,authorId:pr.user.id,sweep:true};
+  }
+ }
+ return null;
+}
+
 /** Fresh work only: a saved attestation, terminal entry or valid cached result needs nothing. */
 async function needsPreverify({github,problem,candidate,authorId,entries,readEvidence,checkCache=true}){
  if(entries.some(e=>e.id===candidate.id&&blocked(e)))return false;
@@ -52,7 +110,7 @@ async function needsPreverify({github,problem,candidate,authorId,entries,readEvi
 }
 
 export async function resolvePreverifyCandidate({github,problem,env=process.env,event={},eventName=env.GITHUB_EVENT_NAME,
- readEvidence,intake,wait=delay}){
+ readEvidence,intake,wait=delay,sweep={}}){
  const d=problem.deployment;
  let commentId,poll=false;
  if(env.COMMENT_ID){
@@ -65,11 +123,13 @@ export async function resolvePreverifyCandidate({github,problem,env=process.env,
   else if(body.startsWith('Open-Mathematics-Claim: '))commentId=event.comment?.id;
   else return null;
   poll=true;
- }else if(env.PREVERIFY_OFFSET===undefined||env.PREVERIFY_OFFSET===''||!/^(0|[1-9][0-9]?)$/.test(env.PREVERIFY_OFFSET)){
+ }else if(eventName!=='schedule'&&(env.PREVERIFY_OFFSET===undefined||env.PREVERIFY_OFFSET===''||!/^(0|[1-9][0-9]?)$/.test(env.PREVERIFY_OFFSET))){
   return null;
  }
  const index=await readEvidence('index.json');
  const entries=(Array.isArray(index?.entries)?index.entries:[]).filter(e=>e&&openIndexScope(e,d));
+ if(commentId===undefined&&eventName==='schedule')
+  return sweepPreverifyCandidate({github,problem,entries,readEvidence,intake,...sweepSlot(env),...sweep});
  if(commentId!==undefined){
   if(!positiveId(commentId))return null;
   let comment;
@@ -121,14 +181,20 @@ function output(env,text){
  fs.appendFileSync(env.GITHUB_OUTPUT,text);
 }
 
-export async function prepare({env=process.env,github,problem,event,readEvidence,intake,buildPlan=openBuildPlan,wait}={}){
- const selected=await resolvePreverifyCandidate({github,problem,env,event,readEvidence,intake,wait});
+export async function prepare({env=process.env,github,problem,event,readEvidence,intake,buildPlan=openBuildPlan,wait,sweep}={}){
+ const selected=await resolvePreverifyCandidate({github,problem,env,event,readEvidence,intake,wait,sweep});
  if(!selected){output(env,'ready=false\n');return null;}
  const {candidate,authorId}=selected;
  const plan=await buildPlan({github,problem,candidate});
  const needsLean=plan.needs_lean!==false,needsRatchet=plan.needs_ratchet===true;
  fs.writeFileSync(env.PREVERIFY_PLAN_FILE||DEFAULT_PLAN,JSON.stringify({candidate,authorId}),{mode:0o600});
- output(env,`ready=true\nid=${candidate.id}\ncomment_id=${candidate.commentId}\nneeds_lean=${needsLean}\nneeds_ratchet=${needsRatchet}\n`);
+ if(selected.sweep===true){
+  // Uploaded as `open-preverify-started-<id>`: the worker reads it to see which claim this run took.
+  const started=env.PREVERIFY_STARTED_FILE||DEFAULT_STARTED;
+  fs.mkdirSync(path.dirname(started),{recursive:true});
+  fs.writeFileSync(started,JSON.stringify({version:1,id:candidate.id,comment_id:candidate.commentId}));
+ }
+ output(env,`ready=true\nid=${candidate.id}\ncomment_id=${candidate.commentId}\nneeds_lean=${needsLean}\nneeds_ratchet=${needsRatchet}\nsweep=${selected.sweep===true}\n`);
  return selected;
 }
 
