@@ -29,8 +29,11 @@ const freeDisk=condition=>leanV7?`      - name: Free runner disk space${conditio
           df -h /
 `:'';
 const studioKey=`\n          STUDIO_API_KEY: \${{ secrets.STUDIO_API_KEY }}`;
+// The worker job's timeout can be hours (a long job), so each step that ran under the
+// old job timeout keeps that timeout as its own: a hang there frees the lock as before.
 const ratchetBuild=v8?`      - name: Build pinned isolated ratchet checker
         if: steps.claim.outputs.comment_id != '' && steps.claim.outputs.needs_ratchet != 'false'
+        timeout-minutes: 90
         run: bash github/build-ratchet-v1.sh${ratchetEnv}
 `:'';
 // actions: read lets the worker fetch signed preverify artifacts on every policy.
@@ -59,6 +62,11 @@ const executorConcurrency=`    concurrency:
       group: research-executor
       cancel-in-progress: false
       queue: max`;
+// A long worker job: the repository variable OPEN_WORKER_BUDGET_MINUTES names one of these
+// budgets and the job timeout follows from it, budget plus 30 minutes, so the timeout is
+// never shorter than the budget. GitHub ends a hosted job after 360 minutes.
+const WORKER_BUDGETS=['120','180','240','300'];
+const WORKER_TIMEOUTS=JSON.stringify(Object.fromEntries(WORKER_BUDGETS.map(minutes=>[minutes,Number(minutes)+30])));
 const research=`name: Open research adjudication
 run-name: \${{ inputs.recover_run && 'Automatic research recovery' || github.event.issue.title || 'Open research adjudication' }}
 on:
@@ -111,18 +119,23 @@ ${checkouts}      - name: Check for work before queueing for the executor
     environment: protocol
 ${executorConcurrency}
     runs-on: ubuntu-24.04
-    timeout-minutes: ${v7?90:75}
+    # ${v7?90:75} minutes, or the long job's budget plus 30 (OPEN_WORKER_BUDGET_MINUTES: ${WORKER_BUDGETS.join(', ')}).
+    timeout-minutes: \${{ fromJSON('${WORKER_TIMEOUTS}')[format('{0}', vars.OPEN_WORKER_BUDGET_MINUTES)] || ${v7?90:75} }}
     defaults:
       run:
         working-directory: protocol
     env:
       OPEN_MATH_PROBLEM_DIR: \${{ github.workspace }}/problem
+      # Passed only when it is one of the budgets the timeout above knows.
+      OPEN_WORKER_BUDGET_MINUTES: \${{ contains(fromJSON('${JSON.stringify(WORKER_BUDGETS)}'), vars.OPEN_WORKER_BUDGET_MINUTES) && vars.OPEN_WORKER_BUDGET_MINUTES || '' }}
+      OPEN_PREVERIFY_SWEEP: \${{ vars.OPEN_PREVERIFY_SWEEP || '' }}
       OPEN_WORKER_PIPELINE: \${{ vars.OPEN_WORKER_PIPELINE || '' }}
       OPEN_WORKER_ACT_ON_ACCEPTED: \${{ vars.OPEN_WORKER_ACT_ON_ACCEPTED || '' }}
       OPEN_WORKER_PREVERIFY_WAIT: \${{ vars.OPEN_WORKER_PREVERIFY_WAIT || '' }}
     steps:
 ${checkouts}      - name: Select a valid signed claim
         id: claim
+        timeout-minutes: ${v7?90:75}
         run: node github/open-select.mjs
         env:
           GITHUB_TOKEN: \${{ github.token }}${studioKey}
@@ -130,9 +143,11 @@ ${checkouts}      - name: Select a valid signed claim
           OPEN_SELECT_INTAKE_POLL: \${{ needs.gate.result == 'success' && '0' || '1' }}
 ${freeDisk("steps.claim.outputs.comment_id != '' && steps.claim.outputs.needs_lean != 'false'")}      - name: Build pinned isolated Lean
         if: steps.claim.outputs.comment_id != '' && steps.claim.outputs.needs_lean != 'false'
+        timeout-minutes: ${v7?90:75}
         run: bash ${buildScript}${buildEnv}
 ${ratchetBuild}      - name: Verify and implement GenLayer's final decision
         if: steps.claim.outputs.comment_id != ''
+        timeout-minutes: ${v7?90:75}
         run: node github/open-worker.mjs
         env:
           REVIEW_RETRY_HASH: \${{ steps.claim.outputs.retry_hash }}

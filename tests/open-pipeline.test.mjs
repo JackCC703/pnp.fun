@@ -3,7 +3,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+ PIPELINE_IDLE_POLL_MS,PIPELINE_LONG_IDLE_MS,PIPELINE_LONG_RUN_MIN_BUDGET_MS,PIPELINE_MAX_CLAIMS,PIPELINE_END_CHECK_MS,pipelineLongRun,pipelineMaxClaims,
  PIPELINE_MAX_DEPTH,PIPELINE_MERGE_ALLOWANCE_MS,PIPELINE_PREVERIFY_IDLE_MS,PIPELINE_START_ALLOWANCE_MS,
+ PIPELINE_MERGE_PASSES,PIPELINE_MERGE_RETRY_MS,PIPELINE_RECONCILE_MS,PIPELINE_SKIP_REFRESH_MS,
  drainOpenClaimPipeline,pipelineCandidateKeys,pipelineClaimKeys,pipelineConflict,
 } from '../github/open-batch-drain.mjs';
 import {HISTORY_BOUND_MARGIN_MS,WINDOW_DEFER_MIN_MS,claimHistoryBound,deferOpenChallengeWindow,formatOpenTrackingComment,inFlightAcceptedIds,noteOpenInFlightAtAdjudication,
@@ -815,4 +817,630 @@ test('idle: nothing idles when no claim waits on pre-verification',async()=>{
  const empty=preverifyWorld([]);
  assert.equal((await drainOpenClaimPipeline(empty.options)).stopReason,'queue-empty');
  assert.equal(empty.now(),0);
+});
+
+
+// ---------------------------------------------------------------- long worker job
+
+const LONG=120*MIN;
+// A preverifyWorld with a long budget; waits are recorded.
+function longWorld(specs,config,overrides={}){
+ const w=preverifyWorld(specs,config);
+ const waited=[],wait=w.options.wait;
+ Object.assign(w.options,{budgetMs:LONG,wait:async ms=>{waited.push(ms);return wait(ms);}},overrides);
+ return {...w,waited};
+}
+const logsOf=lines=>({log:line=>lines.push(line),warn(){}});
+const sum=list=>list.reduce((a,b)=>a+b,0);
+
+test('long job constants and claim limits follow the budget',()=>{
+ assert.equal(PIPELINE_LONG_RUN_MIN_BUDGET_MS,120*MIN);
+ assert.equal(PIPELINE_LONG_IDLE_MS,15*MIN);
+ assert.equal(PIPELINE_IDLE_POLL_MS,2*MIN);
+ assert.equal(PIPELINE_END_CHECK_MS,5*MIN);
+ assert.deepEqual([45,60,119,120,180,240,300].map(m=>pipelineMaxClaims(m*MIN)),[12,12,12,24,36,48,60]);
+ assert.deepEqual([45,60,119,120,180,240,300].map(m=>pipelineLongRun(m*MIN)),[false,false,false,true,true,true,true]);
+ assert.equal(pipelineLongRun(undefined),false);
+ assert.equal(pipelineLongRun(NaN),false);
+});
+
+test('default job: an empty queue ends at once and neither sweepCanTake nor endEarly is called',async()=>{
+ const w=preverifyWorld([]);
+ const calls=[];
+ const result=await drainOpenClaimPipeline({...w.options,sweepCanTake:async()=>{calls.push('sweep');return true;},endEarly:async()=>{calls.push('pin');return true;}});
+ assert.equal(result.stopReason,'queue-empty');
+ assert.equal(w.now(),0);
+ assert.deepEqual(calls,[]);
+});
+
+test('default job: a needs-Docker head ends starts with needs-docker even when sweepCanTake would say true',async()=>{
+ const w=preverifyWorld([{},{}],{docker:['c1'],signed:{c1:0,c2:5}});
+ const calls=[];
+ const result=await drainOpenClaimPipeline({...w.options,sweepCanTake:async()=>{calls.push('sweep');return true;},endEarly:async()=>{calls.push('pin');return true;}});
+ assert.equal(result.stopReason,'needs-docker');
+ assert.deepEqual(w.order(),[]);
+ assert.equal(w.now(),0);
+ assert.deepEqual(calls,[]);
+});
+
+test('default job with a running pre-verification keeps the old 10-minute wait, not the long idle',async()=>{
+ const w=longWorld([{}],{docker:['c1'],pending:['c1']},{budgetMs:60*MIN});
+ const result=await drainOpenClaimPipeline(w.options);
+ assert.equal(result.stopReason,'preverify-pending');
+ assert.equal(w.now(),PIPELINE_PREVERIFY_IDLE_MS);
+});
+
+test('long job, empty queue: waits idleMs in total, rescans every idlePollMs, then ends queue-empty',async()=>{
+ const w=longWorld([]);
+ const scanAt=[];
+ const select=w.options.selectClaim;
+ w.options.selectClaim=async args=>{scanAt.push(w.now());return select(args);};
+ const lines=[];
+ const result=await drainOpenClaimPipeline({...w.options,log:logsOf(lines)});
+ assert.equal(result.stopReason,'queue-empty');
+ assert.equal(sum(w.waited),PIPELINE_LONG_IDLE_MS);
+ assert.equal(w.now(),PIPELINE_LONG_IDLE_MS);
+ assert.ok(w.waited.every(ms=>ms>=250&&ms<=60_000));
+ // A scan at once, then never sooner than idlePollMs after the last, up to the end of the idle time.
+ assert.equal(scanAt[0],0);
+ for(let i=1;i<scanAt.length;i++)assert.ok(scanAt[i]-scanAt[i-1]>=PIPELINE_IDLE_POLL_MS,`scans at ${scanAt}`);
+ assert.ok(scanAt.at(-1)>=PIPELINE_LONG_IDLE_MS-PIPELINE_IDLE_POLL_MS,`scans at ${scanAt}`);
+ assert.ok(lines.some(line=>/long job, 120m budget, up to 24 claims/.test(line)));
+});
+
+test('longRun option turns the long mode on for a short budget, and idleMs/idlePollMs are honoured',async()=>{
+ const w=longWorld([],undefined,{budgetMs:60*MIN});
+ const scanAt=[];
+ const select=w.options.selectClaim;
+ w.options.selectClaim=async args=>{scanAt.push(w.now());return select(args);};
+ const result=await drainOpenClaimPipeline({...w.options,longRun:true,idleMs:6*MIN,idlePollMs:3*MIN});
+ assert.equal(result.stopReason,'queue-empty');
+ assert.equal(sum(w.waited),6*MIN);
+ assert.deepEqual(scanAt.slice(0,2),[0,3*MIN]);
+ assert.ok(scanAt.length<=3,`scans at ${scanAt}`);
+ // And longRun false switches off a long budget.
+ const off=longWorld([]);
+ assert.equal((await drainOpenClaimPipeline({...off.options,longRun:false})).stopReason,'queue-empty');
+ assert.equal(off.now(),0);
+});
+
+test('long job: a claim that appears during the idle wait is started, and a full idle period follows its step',async()=>{
+ // c1 ends at its start with no window, so no merge step could reset the idle counter.
+ const w=longWorld([{endsAtStart:'rejected'}]);
+ const select=w.options.selectClaim;
+ w.options.selectClaim=async args=>w.now()<6*MIN?null:select(args);
+ const result=await drainOpenClaimPipeline(w.options);
+ assert.deepEqual(w.order(),['start c1']);
+ assert.equal(result.stopReason,'queue-empty');
+ const startedAt=w.events[0][2];
+ assert.ok(startedAt>=6*MIN&&startedAt<8*MIN,`started at ${startedAt/MIN}`);
+ const stepEnd=startedAt+2*MIN;
+ // After the step the pass waits a whole idle period again (more than idleMs since the claim appeared).
+ assert.ok(w.now()-stepEnd>=PIPELINE_LONG_IDLE_MS,`ended ${(w.now()-stepEnd)/MIN} min after the step`);
+ assert.ok(w.now()-stepEnd<=PIPELINE_LONG_IDLE_MS+PIPELINE_IDLE_POLL_MS);
+});
+
+test('long job: a claim that appears during the idle wait and opens a window is merged, and a full idle period follows',async()=>{
+ const w=longWorld([{}]);
+ const select=w.options.selectClaim;
+ w.options.selectClaim=async args=>w.now()<5*MIN?null:select(args);
+ const result=await drainOpenClaimPipeline(w.options);
+ assert.deepEqual(w.order(),['start c1','merge c1']);
+ assert.equal(result.stopReason,'queue-empty');
+ const mergeEnd=w.events[1][2]+MIN;
+ assert.ok(w.now()-mergeEnd>=PIPELINE_LONG_IDLE_MS);
+ assert.ok(w.now()-mergeEnd<=PIPELINE_LONG_IDLE_MS+PIPELINE_IDLE_POLL_MS);
+});
+
+test('long job, needs-Docker head with the sweep able to take it: held, nothing passes it, started in queue order once it needs no Docker',async()=>{
+ const w=longWorld([{},{}],{docker:['c1'],signed:{c1:0,c2:5}});
+ const lines=[];
+ const swept=[];
+ // The sweep can take c1 until its result is there, which is also when c1 needs no Docker.
+ w.options.sweepCanTake=async selected=>{swept.push(selected.id);return w.state.docker.has(selected.id);};
+ const wait=w.options.wait;
+ w.options.wait=async ms=>{await wait(ms);if(w.now()>=8*MIN)w.state.docker.delete('c1');};
+ const result=await drainOpenClaimPipeline({...w.options,log:logsOf(lines)});
+ // c2 did not start while c1 waited; once c1 needs no Docker both start in queue order.
+ assert.deepEqual(w.order(),['start c1','start c2','merge c1','merge c2']);
+ assert.ok(w.events[0][2]>=8*MIN,'c1 started after the wait, not at once');
+ assert.equal(result.stopReason,'queue-empty');
+ assert.ok(swept.length>=2&&swept.every(id=>id==='c1'),'the head is asked about again on every look');
+ assert.equal(lines.filter(line=>/Pipeline waits at claim 100 \(c1\)/.test(line)).length,1);
+});
+
+test('long job, needs-Docker head the sweep never delivers: ends after idleMs with needs-docker and logs the wait once',async()=>{
+ const w=longWorld([{},{}],{docker:['c1'],signed:{c1:0,c2:5}});
+ const lines=[];
+ w.options.sweepCanTake=async()=>true;
+ const result=await drainOpenClaimPipeline({...w.options,log:logsOf(lines)});
+ assert.equal(result.stopReason,'needs-docker');
+ assert.deepEqual(w.order(),[]);
+ assert.equal(sum(w.waited),PIPELINE_LONG_IDLE_MS);
+ assert.equal(w.now(),PIPELINE_LONG_IDLE_MS);
+ const waitsLogged=lines.filter(line=>/Pipeline waits at claim/.test(line));
+ assert.equal(waitsLogged.length,1,'one line, not one per scan');
+ assert.match(waitsLogged[0],/claim 100 \(c1\)/);
+});
+
+test('long job, needs-Docker head with sweepCanTake false or throwing: old behaviour, needs-docker at once, no idle',async()=>{
+ for(const sweepCanTake of [async()=>false,async()=>{throw Error('boom');},()=>Promise.reject(Error('rejected'))]){
+  const w=longWorld([{},{}],{docker:['c1'],signed:{c1:0,c2:5}});
+  const result=await drainOpenClaimPipeline({...w.options,sweepCanTake});
+  assert.equal(result.stopReason,'needs-docker');
+  assert.deepEqual(w.order(),[]);
+  assert.equal(w.now(),0);
+  assert.deepEqual(w.waited,[]);
+ }
+});
+
+test('long job, needs-Docker head after a started claim: the open window is still merged, then the job ends needs-docker without idling',async()=>{
+ const w=longWorld([{},{}],{docker:['c2'],signed:{c1:0,c2:5}});
+ w.options.sweepCanTake=async()=>false;
+ const result=await drainOpenClaimPipeline(w.options);
+ assert.deepEqual(w.order(),['start c1','merge c1']);
+ assert.equal(result.stopReason,'needs-docker');
+ assert.ok(w.now()-w.events.at(-1)[2]<=2*MIN,`ended ${(w.now()-w.events.at(-1)[2])/MIN} min after the merge began`);
+});
+
+test('long job: the sweep no longer able to take the waited-for head (it tried and left no result) ends the wait at the next look',async()=>{
+ const w=longWorld([{}],{docker:['c1']});
+ const result=await drainOpenClaimPipeline({...w.options,sweepCanTake:async()=>w.now()<5*MIN});
+ assert.equal(result.stopReason,'needs-docker');
+ assert.deepEqual(w.order(),[]);
+ assert.ok(w.now()>=5*MIN&&w.now()<=5*MIN+PIPELINE_IDLE_POLL_MS,`ended at ${w.now()/MIN} minutes`);
+});
+
+test('long job: when the sweep takes the waited-for head its run is waited for past idleMs, and the claim is then started',async()=>{
+ const w=longWorld([{}],{docker:['c1']});
+ const wait=w.options.wait;
+ // The sweep takes c1 at 10 minutes; its run ends at 32 with a result.
+ w.options.wait=async ms=>{
+  await wait(ms);
+  if(w.now()>=10*MIN&&w.now()<32*MIN)w.state.pending.add('c1');
+  if(w.now()>=32*MIN){w.state.pending.delete('c1');w.state.docker.delete('c1');}
+ };
+ const result=await drainOpenClaimPipeline({...w.options,sweepCanTake:async()=>!w.state.pending.has('c1')&&w.now()<10*MIN});
+ assert.deepEqual(w.order(),['start c1','merge c1']);
+ assert.ok(w.events[0][2]>=32*MIN&&w.events[0][2]<=32*MIN+PIPELINE_IDLE_POLL_MS,`started at ${w.events[0][2]/MIN}`);
+ assert.equal(result.stopReason,'queue-empty');
+});
+
+test('long mode comes from the environment when no budget is passed',async()=>{
+ const w=longWorld([]);
+ delete w.options.budgetMs;
+ const result=await drainOpenClaimPipeline({...w.options,env:{...w.options.env,OPEN_WORKER_BUDGET_MINUTES:'120'}});
+ assert.equal(result.stopReason,'queue-empty');
+ assert.equal(w.now(),PIPELINE_LONG_IDLE_MS);
+ const short=longWorld([]);
+ delete short.options.budgetMs;
+ await drainOpenClaimPipeline({...short.options,env:{...short.options.env,OPEN_WORKER_BUDGET_MINUTES:''}});
+ assert.equal(short.now(),0);
+});
+
+test('long job: a pre-verification run that is going is waited for past idleMs, and its claim is then started',async()=>{
+ const w=longWorld([{}],{docker:['c1'],pending:['c1']});
+ // The run ends after 31 minutes, twice the idle limit.
+ const wait=w.options.wait;
+ w.options.wait=async ms=>{await wait(ms);if(w.now()>=31*MIN){w.state.pending.delete('c1');w.state.docker.delete('c1');}};
+ const result=await drainOpenClaimPipeline(w.options);
+ assert.deepEqual(w.order(),['start c1','merge c1']);
+ assert.equal(result.stopReason,'queue-empty');
+ assert.ok(w.now()>=31*MIN+PIPELINE_LONG_IDLE_MS,'a full idle period follows the claim');
+});
+
+test('long job: the time a run was going does not count as idle time',async()=>{
+ const w=longWorld([{}],{docker:['c1'],pending:['c1']});
+ const wait=w.options.wait;
+ // The run ends at 20 minutes and leaves nothing; the sweep can still take the claim but never does.
+ w.options.wait=async ms=>{await wait(ms);if(w.now()>=20*MIN)w.state.pending.delete('c1');};
+ const result=await drainOpenClaimPipeline({...w.options,sweepCanTake:async()=>true});
+ assert.equal(result.stopReason,'needs-docker');
+ assert.deepEqual(w.order(),[]);
+ assert.ok(w.now()>=20*MIN+PIPELINE_LONG_IDLE_MS&&w.now()<=22*MIN+PIPELINE_LONG_IDLE_MS,`ended at ${w.now()/MIN} minutes`);
+});
+
+test('long job: a run that is gone without a result, at a claim the sweep cannot take, ends the job needs-docker at the next look',async()=>{
+ const w=longWorld([{}],{docker:['c1'],pending:['c1']});
+ const wait=w.options.wait;
+ // The run ends at 20 minutes and leaves nothing; the sweep cannot take the claim.
+ w.options.wait=async ms=>{await wait(ms);if(w.now()>=20*MIN)w.state.pending.delete('c1');};
+ const result=await drainOpenClaimPipeline(w.options);
+ assert.equal(result.stopReason,'needs-docker');
+ assert.deepEqual(w.order(),[]);
+ assert.ok(w.now()>=20*MIN&&w.now()<=22*MIN,`ended at ${w.now()/MIN} minutes`);
+});
+
+test('long job: a run that never ends is waited for until the budget allows no further start',async()=>{
+ const w=longWorld([{}],{docker:['c1'],pending:['c1']});
+ const result=await drainOpenClaimPipeline(w.options);
+ assert.equal(result.stopReason,'time-budget');
+ assert.deepEqual(w.order(),[]);
+ const reserve=WINDOW+PIPELINE_START_ALLOWANCE_MS+PIPELINE_MAX_DEPTH*PIPELINE_MERGE_ALLOWANCE_MS;
+ assert.ok(w.now()>=LONG-reserve-MIN&&w.now()<=LONG-reserve+MIN,`ended at ${w.now()/MIN} minutes`);
+});
+
+test('long job: the sweep is asked about the head claim only; a Docker claim behind it waits unasked',async()=>{
+ const w=longWorld([{},{},{}],{signed:{c1:0,c2:5,c3:9},docker:['c1','c2']});
+ const asked=[];
+ const wait=w.options.wait;
+ w.options.wait=async ms=>{await wait(ms);if(w.now()>=4*MIN)w.state.docker.delete('c1');};
+ const result=await drainOpenClaimPipeline({...w.options,idleMs:6*MIN,sweepCanTake:async selected=>{asked.push(selected.id);return selected.id==='c1'&&w.state.docker.has('c1');}});
+ // c1 is started once its result is there; c2 is then the head, the sweep cannot take it, starts stop.
+ assert.deepEqual(w.order().filter(line=>line.startsWith('start')),['start c1']);
+ assert.equal(result.stopReason,'needs-docker');
+ assert.ok(asked.includes('c1'));
+ assert.equal(asked.filter(id=>id==='c2').length,1,'c2 is asked about once, when it is the head');
+ assert.ok(asked.indexOf('c2')>asked.lastIndexOf('c1'));
+});
+
+test('long job: a probe that throws synchronously counts as no',async()=>{
+ const w=longWorld([{}],{docker:['c1']});
+ const result=await drainOpenClaimPipeline({...w.options,sweepCanTake:()=>{throw Error('sync');},endEarly:()=>{throw Error('sync');}});
+ assert.equal(result.stopReason,'needs-docker');
+ assert.equal(w.now(),0);
+});
+
+test('long job: a reason to end early from the start starts no claim and is the stop reason',async()=>{
+ const w=longWorld([{},{}]);
+ let calls=0;
+ const result=await drainOpenClaimPipeline({...w.options,endEarly:async()=>{calls++;return 'config-changed';}});
+ assert.equal(result.stopReason,'config-changed');
+ assert.deepEqual(w.order(),[]);
+ assert.equal(w.now(),0,'no idle wait after the pin changed');
+ assert.equal(calls,1);
+});
+
+test('long job: a reason to end early while a window is open starts nothing more, still merges, then ends',async()=>{
+ const w=longWorld([{},{},{}]);
+ let calls=0;
+ const result=await drainOpenClaimPipeline({...w.options,endCheckMs:MIN,
+  endEarly:async()=>{calls++;return w.events.some(e=>e[0]==='start')?'federation-waiting':null;}});
+ assert.deepEqual(w.order(),['start c1','merge c1']);
+ assert.equal(result.stopReason,'federation-waiting');
+ assert.deepEqual(w.statuses(),{c1:'credited'});
+ assert.ok(w.now()-w.events.at(-1)[2]<=2*MIN,'no idle wait after the last merge');
+});
+
+test('long job: an endEarly that throws, or answers anything but a reason, counts as no',async()=>{
+ for(const endEarly of [async()=>{throw Error('api down');},()=>Promise.reject(Error('rejected')),async()=>true,async()=>'',async()=>({})]){
+  const w=longWorld([{}]);
+  const result=await drainOpenClaimPipeline({...w.options,endEarly});
+  assert.deepEqual(w.order(),['start c1','merge c1']);
+  assert.equal(result.stopReason,'queue-empty');
+ }
+});
+
+test('long job: the pin is not checked more often than endCheckMs, and not at all once starting has stopped',async()=>{
+ const w=longWorld([{},{},{}]);
+ const at=[];
+ const result=await drainOpenClaimPipeline({...w.options,endEarly:async()=>{at.push(w.now());return false;}});
+ assert.equal(result.stopReason,'queue-empty');
+ assert.ok(at.length>=3);
+ for(let i=1;i<at.length;i++)assert.ok(at[i]-at[i-1]>=PIPELINE_END_CHECK_MS,`checks at ${at}`);
+ // A job that stopped starting (c2 needs Docker) still has c1's window to wait for and
+ // merge, minutes later, and asks no more.
+ const d=longWorld([{},{}],{docker:['c2'],signed:{c1:0,c2:5}});
+ const calls=[];
+ const stopped=await drainOpenClaimPipeline({...d.options,endCheckMs:MIN,endEarly:async()=>{calls.push(d.now());return false;}});
+ assert.equal(stopped.stopReason,'needs-docker');
+ assert.deepEqual(d.order(),['start c1','merge c1']);
+ const mergeAt=d.events.at(-1)[2];
+ assert.ok(calls.length>=1&&calls.length<=2,`checks at ${calls}`);
+ assert.ok(mergeAt-calls.at(-1)>=3*MIN,`last check at ${calls.at(-1)/MIN}, merge at ${mergeAt/MIN}`);
+});
+
+test('claim limit: a long job does not stop at 12 claims, a default job stops at 12 with batch-limit',async()=>{
+ const specs=()=>Array.from({length:15},()=>({reviewMs:30_000}));
+ const long=longWorld(specs());
+ const longResult=await drainOpenClaimPipeline(long.options);
+ assert.equal(long.events.filter(e=>e[0]==='start').length,15);
+ assert.equal(longResult.stopReason,'queue-empty');
+ const short=world(specs());
+ const shortResult=await drainOpenClaimPipeline(short.options);
+ assert.equal(short.events.filter(e=>e[0]==='start').length,PIPELINE_MAX_CLAIMS);
+ assert.equal(shortResult.stopReason,'batch-limit');
+ // A long job stops at its own limit.
+ const capped=longWorld(Array.from({length:30},()=>({reviewMs:30_000})));
+ const cappedResult=await drainOpenClaimPipeline(capped.options);
+ assert.equal(capped.events.filter(e=>e[0]==='start').length,24);
+ assert.equal(cappedResult.stopReason,'batch-limit');
+ assert.ok(capped.now()-capped.events.at(-1)[2]<=2*MIN,'no idle wait once the limit is reached');
+ // An explicit maxClaims wins.
+ const explicit=longWorld(specs());
+ await drainOpenClaimPipeline({...explicit.options,maxClaims:3});
+ assert.equal(explicit.events.filter(e=>e[0]==='start').length,3);
+});
+
+test('long job keeps the budget reserves: no start with less than the start reserve left, time-budget',async()=>{
+ const reserve=WINDOW+PIPELINE_START_ALLOWANCE_MS+PIPELINE_MAX_DEPTH*PIPELINE_MERGE_ALLOWANCE_MS;
+ // Remaining just under the reserve.
+ const late=longWorld([{}],{clock:LONG-reserve+1,});
+ const result=await drainOpenClaimPipeline({...late.options,jobStartMs:0});
+ assert.equal(result.stopReason,'time-budget');
+ assert.deepEqual(late.order(),[]);
+ assert.equal(late.now(),LONG-reserve+1,'no idle wait either');
+ // With a queue that is empty, the idle wait ends early once the reserve is reached.
+ const idle=longWorld([],{clock:LONG-reserve-5*MIN});
+ const idleResult=await drainOpenClaimPipeline({...idle.options,jobStartMs:0});
+ assert.equal(idleResult.stopReason,'time-budget');
+ assert.ok(idle.now()>=LONG-reserve-5*MIN+5*MIN-60_000&&idle.now()<LONG-reserve-5*MIN+PIPELINE_LONG_IDLE_MS);
+});
+
+// ---------------------------------------------------------------- long worker job: skips, sweep states, merge retry, reconciliation
+
+// Like open-select: a claim seen the first time is added to the skip set (its wallet submission
+// is not there yet) and is passed over while the set holds it.
+function skipOnFirstSight(w,id=100){
+ const select=w.options.selectClaim,seen=[];
+ w.options.selectClaim=async args=>{
+  if(!seen.length)args.skipCommentIds.add(id);
+  seen.push([w.now(),args.skipCommentIds.has(id)]);
+  return select({...args,excludeCommentIds:new Set([...args.excludeCommentIds,...args.skipCommentIds])});
+ };
+ return seen;
+}
+
+test('long job: a skip that stays is asked about every skipRefreshMs while it is young, then once in skipFullMs',async()=>{
+ // The claim stays skipped (its wallet submission never arrives): every look puts it back.
+ const w=longWorld([{}]);
+ const looks=[];
+ w.options.selectClaim=async args=>{
+  if(!args.skipCommentIds.has(100)){looks.push(w.now());args.skipCommentIds.add(100);}
+  return null;
+ };
+ await drainOpenClaimPipeline({...w.options,idleMs:100*MIN,skipRefreshMs:5*MIN,skipYoungMs:15*MIN,skipFullMs:60*MIN});
+ const within=(from,to)=>looks.filter(at=>at>=from&&at<to).length;
+ assert.equal(looks[0],0);
+ assert.ok(within(1,22*MIN)>=3&&within(1,22*MIN)<=4,`young looks at ${looks.map(at=>at/MIN)}`);
+ assert.equal(within(22*MIN,60*MIN),0,`an old skip is left alone: ${looks.map(at=>at/MIN)}`);
+ assert.equal(within(60*MIN,66*MIN),1,`every skip is asked about once in skipFullMs: ${looks.map(at=>at/MIN)}`);
+ assert.equal(within(66*MIN,100*MIN),0);
+});
+
+test('long job skip constants',()=>{
+ assert.equal(PIPELINE_SKIP_REFRESH_MS,5*MIN);
+ assert.equal(PIPELINE_MERGE_RETRY_MS,10*MIN);
+ assert.equal(PIPELINE_MERGE_PASSES,3);
+ assert.equal(PIPELINE_RECONCILE_MS,60*MIN);
+});
+
+test('long job: a skipped claim is looked at again once skipRefreshMs has passed, and is started',async()=>{
+ const w=longWorld([{endsAtStart:'rejected'}]);
+ const seen=skipOnFirstSight(w);
+ const result=await drainOpenClaimPipeline(w.options);
+ assert.deepEqual(w.order(),['start c1']);
+ assert.equal(result.stopReason,'queue-empty');
+ const startedAt=w.events[0][2];
+ assert.ok(startedAt>=PIPELINE_SKIP_REFRESH_MS&&startedAt<=PIPELINE_SKIP_REFRESH_MS+PIPELINE_IDLE_POLL_MS,`started at ${startedAt/MIN}`);
+ // Scans before the refresh still saw the skip.
+ assert.ok(seen.filter(([at])=>at>0&&at<PIPELINE_SKIP_REFRESH_MS).every(([,skipped])=>skipped));
+ // skipRefreshMs is honoured.
+ const slow=longWorld([{endsAtStart:'rejected'}]);
+ skipOnFirstSight(slow);
+ await drainOpenClaimPipeline({...slow.options,skipRefreshMs:9*MIN});
+ assert.ok(slow.events[0][2]>=9*MIN&&slow.events[0][2]<=9*MIN+PIPELINE_IDLE_POLL_MS,`started at ${slow.events[0][2]/MIN}`);
+});
+
+test('default job: the skip sets are never cleared, so a skipped claim is not started however long windows stay open',async()=>{
+ const w=world([{},{},{},{},{},{},{}]);
+ const seen=skipOnFirstSight(w);
+ const result=await drainOpenClaimPipeline(w.options);
+ assert.equal(result.stopReason,'queue-empty');
+ assert.ok(!w.order().includes('start c1'));
+ assert.deepEqual(w.order().filter(line=>line.startsWith('start')),['start c2','start c3','start c4','start c5','start c6','start c7']);
+ const late=seen.filter(([at])=>at>=PIPELINE_SKIP_REFRESH_MS);
+ assert.ok(late.length>=2,`scans at ${seen.map(([at])=>at/MIN)}`);
+ assert.ok(seen.every(([,skipped])=>skipped),'every scan still sees the skip');
+});
+
+test('the intake answers cached by the drain: a long job asks again for a missing submission after skipRefreshMs, a default job never',async()=>{
+ const candidate={commentId:100,claim:{pr:100,wallet:'0xAbC',submission_path:'research/submissions/c1.json'}};
+ const run=async(w,options={})=>{
+  const asked=[];
+  const select=w.options.selectClaim;
+  w.options.selectClaim=async args=>{
+   const there=await args.intake.has(candidate);
+   return select(there?args:{...args,excludeCommentIds:new Set([...args.excludeCommentIds,100])});
+  };
+  // The wallet submission arrives one minute into the job.
+  const intake={has:async()=>{asked.push(w.now());return w.now()>=MIN;}};
+  const result=await drainOpenClaimPipeline({...w.options,intake,...options});
+  return {asked,result};
+ };
+ const long=longWorld([{endsAtStart:'rejected'}]);
+ const {asked}=await run(long);
+ assert.equal(asked.length,2,`asked at ${asked.map(at=>at/MIN)}`);
+ assert.equal(asked[0],0);
+ assert.ok(asked[1]>=PIPELINE_SKIP_REFRESH_MS&&asked[1]<=PIPELINE_SKIP_REFRESH_MS+PIPELINE_IDLE_POLL_MS);
+ assert.deepEqual(long.order(),['start c1']);
+ assert.equal(long.events[0][2],asked[1]);
+ const short=world([{},{},{},{},{},{},{}]);
+ const shortRun=await run(short);
+ assert.deepEqual(shortRun.asked,[0],'the cached no is never asked again');
+ assert.ok(short.now()>PIPELINE_SKIP_REFRESH_MS);
+ assert.ok(!short.order().includes('start c1'));
+});
+
+test('long job: a head claim the sweep is pre-verifying is waited for past idleMs without idle time, logged once, then started',async()=>{
+ const w=longWorld([{}],{docker:['c1']});
+ const lines=[];
+ const wait=w.options.wait;
+ w.options.wait=async ms=>{await wait(ms);if(w.now()>=30*MIN)w.state.docker.delete('c1');};
+ const result=await drainOpenClaimPipeline({...w.options,log:logsOf(lines),sweepCanTake:async()=>w.now()<30*MIN?'running':false});
+ assert.deepEqual(w.order(),['start c1','merge c1']);
+ assert.equal(result.stopReason,'queue-empty');
+ assert.ok(w.events[0][2]>=30*MIN&&w.events[0][2]<=30*MIN+PIPELINE_IDLE_POLL_MS,`started at ${w.events[0][2]/MIN}`);
+ assert.equal(lines.filter(line=>/Pipeline waits at claim 100 \(c1\): the sweep is pre-verifying it now/.test(line)).length,1);
+ assert.equal(lines.filter(line=>/Pipeline waits at claim/.test(line)).length,1);
+});
+
+test('long job: a sweep run that ends without a result, at a claim that still needs Docker, ends starts with needs-docker at the next look',async()=>{
+ const w=longWorld([{}],{docker:['c1']});
+ const result=await drainOpenClaimPipeline({...w.options,sweepCanTake:async()=>w.now()<30*MIN?'running':false});
+ assert.equal(result.stopReason,'needs-docker');
+ assert.deepEqual(w.order(),[]);
+ assert.ok(w.now()>=30*MIN&&w.now()<=30*MIN+PIPELINE_IDLE_POLL_MS,`ended at ${w.now()/MIN}`);
+});
+
+test('long job: the sweep taking the waited-for head moves the hold from waiting to running; idle time counts only while the sweep can take it',async()=>{
+ // The sweep can take c1 for 10 minutes, runs it until 40, and the run leaves a result.
+ const w=longWorld([{}],{docker:['c1']});
+ const lines=[];
+ const wait=w.options.wait;
+ w.options.wait=async ms=>{await wait(ms);if(w.now()>=40*MIN)w.state.docker.delete('c1');};
+ const result=await drainOpenClaimPipeline({...w.options,log:logsOf(lines),sweepCanTake:async()=>w.now()<10*MIN?true:w.now()<40*MIN?'running':false});
+ assert.deepEqual(w.order(),['start c1','merge c1']);
+ assert.equal(result.stopReason,'queue-empty');
+ assert.ok(w.events[0][2]>=40*MIN&&w.events[0][2]<=40*MIN+PIPELINE_IDLE_POLL_MS,`started at ${w.events[0][2]/MIN}`);
+ const waits=lines.filter(line=>/Pipeline waits at claim 100/.test(line));
+ assert.equal(waits.length,2);
+ assert.match(waits[0],/sweep can still pre-verify it/);
+ assert.match(waits[1],/sweep is pre-verifying it now/);
+ // 10 idle minutes while the sweep could take it, 10 uncounted while it ran, then 5 more counted.
+ const back=longWorld([{}],{docker:['c1']});
+ const ended=await drainOpenClaimPipeline({...back.options,sweepCanTake:async()=>back.now()<10*MIN||back.now()>=20*MIN?true:'running'});
+ assert.equal(ended.stopReason,'needs-docker');
+ assert.ok(back.now()>=25*MIN&&back.now()<=25*MIN+PIPELINE_IDLE_POLL_MS,`ended at ${back.now()/MIN}`);
+});
+
+test('long job: a claim held for the sweep is probed with sweepCanTake on each scan, never selected or planned again; a Docker claim behind it is not asked about',async()=>{
+ const w=longWorld([{},{}],{docker:['c1','c2'],signed:{c1:0,c2:5}});
+ const asked=[],selected=[],scans=new Set();
+ const select=w.options.selectClaim;
+ w.options.selectClaim=async args=>{scans.add(w.now());const next=await select(args);if(next)selected.push(next.id);return next;};
+ const result=await drainOpenClaimPipeline({...w.options,sweepCanTake:async candidate=>{asked.push([w.now(),candidate.id]);return true;}});
+ assert.equal(result.stopReason,'needs-docker');
+ assert.equal(w.now(),PIPELINE_LONG_IDLE_MS);
+ assert.deepEqual(selected,['c1','c2']);
+ assert.equal(countLog(w.log,'plan:c1'),1);
+ assert.equal(countLog(w.log,'plan:c2'),1);
+ assert.ok(asked.every(([,id])=>id==='c1'),'c2 is never asked about');
+ // One probe per scan.
+ assert.ok(scans.size>=7,`scans at ${[...scans].map(at=>at/MIN)}`);
+ assert.deepEqual(asked.map(([at])=>at),[...scans]);
+});
+
+test('long job: a comment-triggered run started at a claim held for the sweep turns the hold into a running one, waited for past idleMs',async()=>{
+ const w=longWorld([{}],{docker:['c1']});
+ const lines=[];
+ const wait=w.options.wait;
+ w.options.wait=async ms=>{
+  await wait(ms);
+  if(w.now()>=6*MIN&&w.now()<30*MIN)w.state.pending.add('c1');
+  if(w.now()>=30*MIN){w.state.pending.delete('c1');w.state.docker.delete('c1');}
+ };
+ const result=await drainOpenClaimPipeline({...w.options,log:logsOf(lines),sweepCanTake:async()=>true});
+ assert.deepEqual(w.order(),['start c1','merge c1']);
+ assert.equal(result.stopReason,'queue-empty');
+ assert.ok(w.events[0][2]>=30*MIN&&w.events[0][2]<=30*MIN+PIPELINE_IDLE_POLL_MS,`started at ${w.events[0][2]/MIN}`);
+ assert.ok(lines.some(line=>/skips claim 100 \(c1\): its pre-verification is still running/.test(line)));
+});
+
+// A merge pass that fails leaves its claim provisional, as the world's failMerge does.
+const mergesOf=(w,id)=>w.events.filter(([kind,claim])=>kind==='merge'&&claim===id).map(event=>event[2]);
+
+test('long job: a merge pass that leaves its claim provisional is tried again after mergeRetryMs, at most three passes',async()=>{
+ const w=longWorld([{failMerge:Error('GitHub refused the merge')}]);
+ const result=await drainOpenClaimPipeline(w.options);
+ assert.equal(result.stopReason,'queue-empty');
+ const merges=mergesOf(w,'c1');
+ assert.equal(merges.length,PIPELINE_MERGE_PASSES);
+ for(let i=1;i<merges.length;i++){
+  assert.ok(merges[i]-merges[i-1]>=PIPELINE_MERGE_RETRY_MS&&merges[i]-merges[i-1]<=PIPELINE_MERGE_RETRY_MS+MIN,`merges at ${merges.map(at=>at/MIN)}`);
+ }
+ assert.ok(w.now()-merges.at(-1)>=PIPELINE_LONG_IDLE_MS,'the job outlived another retry interval and made no fourth pass');
+ assert.equal(w.statuses().c1,'provisional');
+ // mergeRetryMs is honoured.
+ const quick=longWorld([{failMerge:Error('GitHub refused the merge')}]);
+ await drainOpenClaimPipeline({...quick.options,mergeRetryMs:3*MIN});
+ const quickMerges=mergesOf(quick,'c1');
+ assert.equal(quickMerges.length,3);
+ assert.ok(quickMerges[1]-quickMerges[0]>=3*MIN&&quickMerges[1]-quickMerges[0]<=4*MIN,`merges at ${quickMerges.map(at=>at/MIN)}`);
+});
+
+test('a claim whose first merge pass fails ends credited on the second pass of a long job, and stays provisional after the one pass of a default job',async()=>{
+ const failOnce=w=>{
+  w.claims[0].failMerge=Error('GitHub refused the merge');
+  const execute=w.options.executeClaim;
+  w.options.executeClaim=async args=>{try{return await execute(args);}finally{if(!args.candidate)delete w.claims[0].failMerge;}};
+ };
+ const long=longWorld([{}]);
+ failOnce(long);
+ assert.equal((await drainOpenClaimPipeline(long.options)).stopReason,'queue-empty');
+ const merges=mergesOf(long,'c1');
+ assert.equal(merges.length,2);
+ assert.ok(merges[1]-merges[0]>=PIPELINE_MERGE_RETRY_MS&&merges[1]-merges[0]<=PIPELINE_MERGE_RETRY_MS+MIN);
+ assert.deepEqual(long.statuses(),{c1:'credited'});
+ const short=world([{}]);
+ failOnce(short);
+ await drainOpenClaimPipeline(short.options);
+ assert.equal(mergesOf(short,'c1').length,1);
+ assert.deepEqual(short.statuses(),{c1:'provisional'});
+});
+
+test('default job: one merge pass per window even while the job runs on well past mergeRetryMs',async()=>{
+ const w=world([{failMerge:Error('GitHub refused the merge')},...Array.from({length:10},()=>({}))]);
+ const result=await drainOpenClaimPipeline(w.options);
+ assert.equal(result.stopReason,'queue-empty');
+ const merges=mergesOf(w,'c1');
+ assert.equal(merges.length,1);
+ assert.ok(w.events.at(-1)[2]-merges[0]>PIPELINE_MERGE_RETRY_MS+MIN,`last step at ${w.events.at(-1)[2]/MIN}, merge at ${merges[0]/MIN}`);
+});
+
+// Steps and reconciliations as [kind, start, end] on the world's clock.
+function reconcileWorld(specs,overrides,{fail=()=>false}={}){
+ const w=longWorld(specs,undefined,overrides);
+ const spans=[],warnings=[];
+ const execute=w.options.executeClaim,tick=w.options.wait;
+ w.options.executeClaim=async args=>{const at=w.now();try{return await execute(args);}finally{spans.push(['step',at,w.now()]);}};
+ let calls=0;
+ w.options.reconcile=async()=>{
+  const at=w.now(),call=calls++;
+  try{await tick(30_000);if(fail(call))throw Error('sync-accounts exited with 1');}
+  finally{spans.push(['reconcile',at,w.now()]);}
+ };
+ w.options.log={log(){},warn:line=>warnings.push(line)};
+ return {...w,spans,warnings,reconciles:()=>spans.filter(([kind])=>kind==='reconcile')};
+}
+
+test('long job: reconcile runs every reconcileEveryMs while claims start, never at the start and never during a claim step; a failure does not stop the job',async()=>{
+ const every=10*MIN;
+ const w=reconcileWorld(Array.from({length:20},()=>({})),{reconcileEveryMs:every},{fail:call=>call===0});
+ const result=await drainOpenClaimPipeline(w.options);
+ assert.equal(result.stopReason,'queue-empty');
+ assert.equal(w.events.filter(e=>e[0]==='start').length,20);
+ const runs=w.reconciles();
+ assert.ok(runs.length>=3,`reconciled at ${runs.map(([,at])=>at/MIN)}`);
+ assert.ok(runs[0][1]>=every&&runs[0][1]<=every+3*MIN,`first at ${runs[0][1]/MIN}`);
+ for(let i=1;i<runs.length;i++)assert.ok(runs[i][1]-runs[i-1][1]>=every&&runs[i][1]-runs[i-1][1]<=every+3*MIN,`reconciled at ${runs.map(([,at])=>at/MIN)}`);
+ for(const [,from,to] of runs)for(const [kind,start,end] of w.spans)if(kind==='step')assert.ok(end<=from||start>=to,`step ${start/MIN}-${end/MIN} overlaps reconcile ${from/MIN}-${to/MIN}`);
+ // The first reconciliation failed: it was logged and the next claim still started.
+ assert.equal(w.warnings.filter(line=>/Account reconciliation failed/.test(line)).length,1);
+ assert.ok(w.events.some(([kind,,at])=>kind==='start'&&at>=runs[0][2]));
+ assert.equal(PIPELINE_RECONCILE_MS,60*MIN);
+});
+
+test('long job: reconcile is not called once starting has stopped, and a default job never calls it',async()=>{
+ const every=4*MIN;
+ const w=reconcileWorld(Array.from({length:12},()=>({})),{reconcileEveryMs:every,maxClaims:8});
+ const result=await drainOpenClaimPipeline(w.options);
+ assert.equal(result.stopReason,'batch-limit');
+ const lastStartEnd=w.spans.filter(([kind])=>kind==='step')[w.events.findLastIndex(e=>e[0]==='start')][2];
+ assert.ok(w.reconciles().length>=2);
+ assert.ok(w.reconciles().every(([,at])=>at<=lastStartEnd),`reconciled at ${w.reconciles().map(([,at])=>at/MIN)}, last start ended ${lastStartEnd/MIN}`);
+ assert.ok(w.now()-lastStartEnd>every,'windows were still merged for longer than the interval');
+ const short=reconcileWorld(Array.from({length:12},()=>({})),{budgetMs:60*MIN,reconcileEveryMs:MIN});
+ await drainOpenClaimPipeline(short.options);
+ assert.ok(short.now()>10*MIN);
+ assert.deepEqual(short.reconciles(),[]);
+});
+
+test('long job: any reason from endEarly is the stop reason and is named in the log',async()=>{
+ const w=longWorld([{},{}]);
+ const lines=[];
+ const result=await drainOpenClaimPipeline({...w.options,log:logsOf(lines),endEarly:async()=>'federation-waiting'});
+ assert.equal(result.stopReason,'federation-waiting');
+ assert.deepEqual(w.order(),[]);
+ assert.ok(lines.some(line=>line.startsWith('Pipeline stops starting claims (federation-waiting)')));
 });

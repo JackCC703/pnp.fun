@@ -1,6 +1,7 @@
 // Batch-drain up to K = 4 pre-verified or no-Docker FIFO claims per research-executor
 // lock acquisition without re-running checkout/npm ci or breaking strict FIFO order.
 import fs from 'node:fs';
+import {execFileSync,spawn} from 'node:child_process';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {GitHub} from '../src/github.mjs';
 import {digest} from '../src/security.mjs';
@@ -11,7 +12,7 @@ import {recoverResearchOperation,temporaryResearchFailure} from './research-reco
 import {loadWorkflowOpenProblem,needsDockerPlan,openIndexScope,positiveId,preverifyWaitEnabled,releaseOnlyClaim,selectOpenClaim,selectedBuildPlan,signedBefore,withChainPolicyGrace} from './open-select.mjs';
 import {createOpenOperatorClients,executeOpenClaim,openPipelineEnabled,safeError} from './open-worker.mjs';
 import {pathsCollide,requiresUpToDateBranch,submissionSlugCandidatePaths} from '../src/canonical-ancestor.mjs';
-import {fetchVerifiedPreverifyArtifact,preverifyHoldProbe,preverifyPendingReader} from './preverify-cache.mjs';
+import {PREVERIFY_RUN_MAX_AGE_MS,fetchVerifiedPreverifyArtifact,preverifyArtifactName,preverifyHoldProbe,preverifyPendingReader,preverifyStartedName} from './preverify-cache.mjs';
 import {sleep} from './runtime.mjs';
 
 const PROTOCOL_ROOT=process.env.OPEN_MATH_VERIFIER_DIR||fileURLToPath(new URL('../',import.meta.url));
@@ -57,6 +58,8 @@ function intakeRunCache(intake){
    if(key!==null&&typeof result==='boolean')hasCache.set(key,result);
    return result;
   },
+  // A wallet submission that was not there may arrive later; a long job asks again.
+  forgetMissing(){for(const [key,result] of hasCache)if(result===false)hasCache.delete(key);},
  };
 }
 
@@ -224,6 +227,38 @@ export const PIPELINE_MERGE_ALLOWANCE_MS=150_000;
 export const PIPELINE_RESCAN_MS=60_000;
 // With no window open, how long one pass idles for claims whose pre-verification is still running.
 export const PIPELINE_PREVERIFY_IDLE_MS=10*60_000;
+// A long job: OPEN_WORKER_BUDGET_MINUTES of 120 or more. It holds the lock for hours, so the
+// runner wait that follows every handover becomes rare. Only such a job waits for work,
+// raises the claim limit, watches the track's pin and limits a single claim step.
+export const PIPELINE_LONG_RUN_MIN_BUDGET_MS=120*60_000;
+// With no window open and nothing to start, how long a long job waits before it ends.
+// Counted again from zero after every claim step.
+export const PIPELINE_LONG_IDLE_MS=15*60_000;
+// How often an idle long job looks again. Slower than a rescan beside open windows: the
+// job token's request limit is per repository and hour.
+export const PIPELINE_IDLE_POLL_MS=120_000;
+// How often a long job asks whether it should end early (`endEarly`).
+export const PIPELINE_END_CHECK_MS=5*60_000;
+// A claim that was skipped (no wallet submission yet, a draft pull request) is looked at
+// again this often while the skip is young, and every skip once in PIPELINE_SKIP_FULL_MS,
+// which is how often a short job's successor looked. Looking costs requests per claim, so
+// old skips are not asked about every few minutes.
+export const PIPELINE_SKIP_REFRESH_MS=5*60_000;
+export const PIPELINE_SKIP_YOUNG_MS=15*60_000;
+export const PIPELINE_SKIP_FULL_MS=60*60_000;
+// A merge pass that left its claim provisional is tried again after this long, at most
+// PIPELINE_MERGE_PASSES times in one job. A short job leaves the retry to the next job.
+export const PIPELINE_MERGE_RETRY_MS=10*60_000;
+export const PIPELINE_MERGE_PASSES=3;
+// The account reconciliation that ends every job also runs this often inside a long one.
+export const PIPELINE_RECONCILE_MS=60*60_000;
+// A single call of a long job (a claim step, a scan, a read) may run this long; then the
+// process ends as a failure, so a hang frees the lock as soon as the short job's timeout did.
+export const PIPELINE_STEP_LIMIT_MS=60*60_000;
+const LONG_RUN_MS_PER_CLAIM=5*60_000;
+export const pipelineLongRun=budgetMs=>Number.isFinite(budgetMs)&&budgetMs>=PIPELINE_LONG_RUN_MIN_BUDGET_MS;
+/** Claims one job may start: 12, or one per five minutes of a long job's budget. */
+export const pipelineMaxClaims=budgetMs=>pipelineLongRun(budgetMs)?Math.max(PIPELINE_MAX_CLAIMS,Math.ceil(budgetMs/LONG_RUN_MS_PER_CLAIM)):PIPELINE_MAX_CLAIMS;
 const WINDOW_MARGIN_MS=1500;
 const MAX_HOLDS_PER_SCAN=6;
 // How many claims one pass leaves waiting on pre-verification before it stops scanning.
@@ -303,7 +338,7 @@ export async function drainOpenClaimPipeline({
  intake,
  primaryCommentId,
  initialExcludeCommentIds=[],
- maxClaims=PIPELINE_MAX_CLAIMS,
+ maxClaims,
  maxDepth=PIPELINE_MAX_DEPTH,
  jobStartMs,
  budgetMs,
@@ -318,6 +353,23 @@ export async function drainOpenClaimPipeline({
  // Cheap poll of a held claim: true while it should stay held. Default: judge it again on every scan.
  awaitingPreverify=async()=>false,
  preverifyIdleMs=PIPELINE_PREVERIFY_IDLE_MS,
+ // Long jobs only.
+ // `sweepCanTake(selected)`, for a claim that needs Docker: true when the pre-verification
+ // sweep can still take it, 'running' when a sweep has taken it and that run is going.
+ // `endEarly()`: a reason (a string) once the job should start nothing more and end, such
+ // as 'config-changed'. `reconcile()`: the account reconciliation that ends every job.
+ longRun,
+ idleMs=PIPELINE_LONG_IDLE_MS,
+ idlePollMs=PIPELINE_IDLE_POLL_MS,
+ endCheckMs=PIPELINE_END_CHECK_MS,
+ skipRefreshMs=PIPELINE_SKIP_REFRESH_MS,
+ skipYoungMs=PIPELINE_SKIP_YOUNG_MS,
+ skipFullMs=PIPELINE_SKIP_FULL_MS,
+ mergeRetryMs=PIPELINE_MERGE_RETRY_MS,
+ reconcileEveryMs=PIPELINE_RECONCILE_MS,
+ sweepCanTake=async()=>false,
+ endEarly=async()=>null,
+ reconcile,
  strictBranch,
  executeClaim,
  log=console,
@@ -337,6 +389,9 @@ export async function drainOpenClaimPipeline({
  const envStart=Number(env.OPEN_WORKER_JOB_START_MS);
  const startMs=Number.isFinite(jobStartMs)?jobStartMs:(Number.isFinite(envStart)&&envStart>0?envStart:now());
  const remaining=()=>effectiveBudgetMs-Math.max(0,now()-startMs);
+ const long=longRun??pipelineLongRun(effectiveBudgetMs);
+ maxClaims??=pipelineMaxClaims(effectiveBudgetMs);
+ if(long)log.log(`Pipeline: long job, ${Math.round(effectiveBudgetMs/60_000)}m budget, up to ${maxClaims} claims; it waits up to ${Math.round(idleMs/60_000)}m for work before it ends.`);
 
  // Comment ids this pass will never start again as a new claim.
  const started=new Set();
@@ -349,13 +404,42 @@ export async function drainOpenClaimPipeline({
  const outcomes=[],batchIntake=intakeRunCache(intake);
  // held: comment id -> conflict keys of a claim this scan is holding back.
  const skipCommentIds=new Set(),skipResumableIds=new Set(),held=new Map();
- const mergePasses=new Set(),reports=new Map();
+ // Merge passes by window: how many this job made and when the last one began.
+ const mergePasses=new Map(),reports=new Map();
  // Claims started beside open windows only because their signed result is a rejection.
  const rejectedStarts=new Set();
  let busy=false,starting=true,halted=false,stopReason,lastScanAt=-Infinity,scannedFlight='';
  const preverifyHolds=()=>[...held.values()].filter(keys=>keys.preverifyPending||keys.behindPreverify);
  const waitingOnPreverify=()=>[...held.values()].filter(keys=>keys.preverifyPending).length;
- let preverifyIdledMs=0;
+ let preverifyIdledMs=0,idledMs=0,lastEndCheckAt=-Infinity,skipsSince=now(),allSkipsSince=now(),lastReconcileAt=now();
+ // When each skip was first met at a refresh; a skip stays young for skipYoungMs after that.
+ const skipMetAt=new Map();
+ function refreshSkips(){
+  const all=now()-allSkipsSince>=skipFullMs;
+  for(const [kind,ids] of [['comment',skipCommentIds],['resumable',skipResumableIds]])for(const id of [...ids]){
+   const key=`${kind}:${id}`;
+   if(!skipMetAt.has(key))skipMetAt.set(key,now());
+   if(all||now()-skipMetAt.get(key)<skipYoungMs)ids.delete(id);
+  }
+  skipsSince=now();
+  if(all)allSkipsSince=now();
+  // A claim that is asked about again must not get the cached answer that skipped it.
+  batchIntake?.forgetMissing?.();
+ }
+ const awaitingSweep=()=>[...held.values()].some(keys=>keys.awaitingSweep);
+ // A claim whose pre-verification run is going right now, as the last scan saw it.
+ const runGoing=()=>[...held.values()].some(keys=>keys.preverifyPending&&!keys.awaitingSweep&&!keys.behindHead);
+ const sweepWaitLogged=new Set();
+ // The long job's probes are advisory: one that fails, in any way, answers no.
+ // 'open': the sweep can still take the claim. 'running': it has, and that run is going.
+ const sweepState=async selected=>{
+  try{const answer=await sweepCanTake(selected);return answer===true?'open':answer==='running'?'running':null;}catch{return null;}
+ };
+ const endReason=async()=>{try{const reason=await endEarly();return typeof reason==='string'&&reason?reason:null;}catch{return null;}};
+ // What still holds a waited-for claim, asked at each scan. A claim behind the head is not
+ // asked about; a claim the sweep can take costs its own short probe, not a new selection.
+ const stillHeld=async keys=>keys.awaitingSweep?await sweepState(keys.candidate)==='open'&&await preverifyPending(keys.candidate)!==true:
+  keys.sweepRun?await sweepState(keys.candidate)==='running':awaitingPreverify(keys.candidate);
 
  // The journal's dropped-broadcast check and the evidence branch both assume a single
  // writer, so two claim steps must never overlap.
@@ -406,7 +490,7 @@ export async function drainOpenClaimPipeline({
   // Holds that depend on a pre-verification run stay while every such run is still going.
   // Once one resolves they are all judged again; new comments are later-signed and wait anyway.
   let resolved=false;
-  for(const keys of held.values())if(keys.preverifyPending&&!await awaitingPreverify(keys.candidate)){resolved=true;break;}
+  for(const keys of held.values())if(keys.preverifyPending&&!keys.behindHead&&!await stillHeld(keys)){resolved=true;break;}
   if(resolved)for(const [commentId,keys] of held)if(keys.preverifyPending||keys.behindPreverify)held.delete(commentId);
   // Conflict holds and pre-verification holds are bounded separately.
   for(let conflictHolds=0;conflictHolds<MAX_HOLDS_PER_SCAN&&preverifyHolds().length<MAX_PREVERIFY_WAITING;){
@@ -426,6 +510,24 @@ export async function drainOpenClaimPipeline({
     if(running===true){
      held.set(selected.commentId,{id:selected.id,commentId:selected.commentId,createdAt:selected.createdAt,candidate:selected,preverifyPending:true});
      log.log(`Pipeline skips claim ${selected.commentId} (${selected.id}): its pre-verification is still running.`);
+     continue;
+    }
+    // A long job waits at such a claim while the sweep can still pre-verify it outside the
+    // lock. It is held like a claim whose run is going, so no later-signed claim passes it.
+    // Behind an earlier-signed claim that is waited for it could not start anyway, so it
+    // waits too and is judged when that claim is done; the sweep is asked about the head only.
+    // A sweep that has just taken it is a run that is going, whatever the run list said.
+    const behind=long&&[...held.values()].some(item=>item.preverifyPending&&!signedBefore(selected,item));
+    const sweep=behind?null:long?await sweepState(selected):null;
+    if(behind||sweep){
+     if(sweep&&!sweepWaitLogged.has(`${sweep}:${selected.commentId}`)){
+      sweepWaitLogged.add(`${sweep}:${selected.commentId}`);
+      log.log(sweep==='open'
+       ?`Pipeline waits at claim ${selected.commentId} (${selected.id}): it needs Docker verification and the sweep can still pre-verify it outside the lock.`
+       :`Pipeline waits at claim ${selected.commentId} (${selected.id}): the sweep is pre-verifying it now.`);
+     }
+     held.set(selected.commentId,{id:selected.id,commentId:selected.commentId,createdAt:selected.createdAt,candidate:selected,preverifyPending:true,
+      ...(behind?{behindHead:true}:sweep==='open'?{awaitingSweep:true}:{sweepRun:true})});
      continue;
     }
     starting=false;stopReason='needs-docker';
@@ -467,9 +569,36 @@ export async function drainOpenClaimPipeline({
    log.log('Stopping pipeline: the job budget is spent; open windows resume in the next worker job.');
    break;
   }
+  // A long job would otherwise keep an old pin or configuration for hours, and keep
+  // whatever else waits for the executor lock waiting: given a reason it starts nothing
+  // new, settles its open windows and ends.
+  if(long&&starting&&now()-lastEndCheckAt>=endCheckMs){
+   lastEndCheckAt=now();
+   const reason=await endReason();
+   if(reason){
+    starting=false;stopReason=reason;
+    log.log(`Pipeline stops starting claims (${reason}); open windows are settled, then the job ends.`);
+   }
+  }
+  // Accounts and points are reconciled at the end of every job; a long job also does it on the way.
+  if(long&&starting&&reconcile&&now()-lastReconcileAt>=reconcileEveryMs){
+   lastReconcileAt=now();
+   if(busy)throw Object.assign(Error('Pipeline claim steps must not overlap'),{fatal:true});
+   busy=true;
+   log.log('Pipeline: reconciling accounts and points, as the end of every job does.');
+   try{await reconcile();}
+   catch(error){log.warn(`Account reconciliation failed; the end of the job runs it again: ${safeError(error)}`);}
+   finally{busy=false;}
+  }
   const flight=await readFlight();
   const passKey=item=>`${item.id}:${item.dueAt}`;
-  const pending=flight.filter(item=>!mergePasses.has(passKey(item)));
+  // One merge pass per window in a short job. A long job tries a window that stayed
+  // provisional again after a while, as the next job would have.
+  const passed=item=>{
+   const pass=mergePasses.get(passKey(item));
+   return Boolean(pass)&&!(long&&pass.count<PIPELINE_MERGE_PASSES&&now()-pass.at>=mergeRetryMs);
+  };
+  const pending=flight.filter(item=>!passed(item));
 
   // 1. A closed window goes first: merge or finalize the oldest one.
   const due=pending.filter(item=>item.dueAt<=now()).sort((a,b)=>a.dueAt-b.dueAt||a.commentId-b.commentId)[0];
@@ -481,10 +610,12 @@ export async function drainOpenClaimPipeline({
     log.log(`Stopping pipeline with ${pending.length} window(s) to settle: not enough job budget for a merge pass; the next worker job resumes them.`);
     break;
    }
-   // One merge pass per window in this job. A claim that stays provisional keeps its conflict keys.
-   mergePasses.add(passKey(due));
+   // A claim that stays provisional keeps its conflict keys.
+   mergePasses.set(passKey(due),{count:(mergePasses.get(passKey(due))?.count||0)+1,at:now()});
    log.log(`Pipeline: window closed for claim ${due.commentId} (${due.id}); merging or finalizing.`);
    await step('merge',due,{commentId:due.commentId,...(batchIntake?{intake:batchIntake}:{})});
+   // Defensive: no idle time is counted while a window is open, so this is already zero.
+   idledMs=0;
    continue;
   }
 
@@ -497,7 +628,10 @@ export async function drainOpenClaimPipeline({
   const signature=flight.map(item=>item.id).sort().join(',');
   if(signature!==scannedFlight)held.clear();
   const canStart=starting&&pending.length<maxDepth;
-  if(canStart&&(signature!==scannedFlight||now()-lastScanAt>=rescanMs)){
+  // An idle long job looks again less often than a job that waits beside open windows.
+  const scanEveryMs=long&&!pending.length?Math.max(rescanMs,idlePollMs):rescanMs;
+  if(canStart&&(signature!==scannedFlight||now()-lastScanAt>=scanEveryMs)){
+   if(long&&now()-skipsSince>=skipRefreshMs)refreshSkips();
    const selected=await nextStartable(flight);
    lastScanAt=now();scannedFlight=signature;
    if(selected){
@@ -508,16 +642,29 @@ export async function drainOpenClaimPipeline({
     // A start that opens no window (a rejection, a release) leaves the flight as it was,
     // so the scan throttle would end the pass with claims still waiting. Look again at once.
     lastScanAt=-Infinity;
+    idledMs=0;
     continue;
    }
   }
 
   // 3. Nothing to do now: wait for the earliest window, or finish.
   if(!pending.length){
+   // A long job waits for the next claim, for a running pre-verification and for the sweep
+   // instead of handing the lock over: the next job could wait many minutes for a runner.
+   // A pre-verification run that is going is waited for without a limit of its own: its
+   // result is on its way, and the run list stops counting a run after 40 minutes.
+   if(long&&starting&&(runGoing()||idledMs<idleMs)){
+    const going=runGoing();
+    const pause=Math.max(250,Math.min(lastScanAt+scanEveryMs-now(),60_000,going?Infinity:idleMs-idledMs));
+    if(!going)idledMs+=pause;
+    await wait(pause);
+    continue;
+   }
+   if(long&&starting&&awaitingSweep())stopReason??='needs-docker';
    const waitingClaims=waitingOnPreverify();
    // A claim whose Lean check is still running outside the lock is waited for while the
    // budget allows a new claim, so the run that would have verified it does not leave it behind.
-   if(waitingClaims&&starting&&preverifyIdledMs<preverifyIdleMs){
+   if(!long&&waitingClaims&&starting&&preverifyIdledMs<preverifyIdleMs){
     const pause=Math.max(250,Math.min(lastScanAt+rescanMs-now(),60_000,preverifyIdleMs-preverifyIdledMs));
     preverifyIdledMs+=pause;
     await wait(pause);
@@ -525,7 +672,7 @@ export async function drainOpenClaimPipeline({
    }
    stopReason??=waitingClaims?'preverify-pending':'queue-empty';
    log.log(waitingClaims
-    ?`Pipeline complete: no open window; ${waitingClaims} claim(s) wait for a pre-verification run that is still going.`
+    ?`Pipeline complete: no open window; ${waitingClaims} claim(s) wait for a pre-verification${awaitingSweep()?' (a run that is still going, or the sweep)':' run that is still going'}.`
     :'Pipeline complete: no open window and no startable claim.');
    break;
   }
@@ -541,9 +688,119 @@ export async function drainOpenClaimPipeline({
  return {outcomes,processedIds:[...started],stopReason:stopReason??'queue-empty'};
 }
 
+/**
+ * What the artifact list says about one claim: `verified` holds its id when a result is
+ * live, `attempted` when a sweep already took it. Two requests by name; the whole list can
+ * be thirty pages, too many for a job that asks every two minutes. Null when unreadable.
+ */
+export async function claimPreverifyState({github,id,now=Date.now}){
+ try{
+  const verified=new Set(),attempted=new Set(),running=new Set();
+  let marker;
+  for(const [name,found] of [[preverifyArtifactName(id),verified],[preverifyStartedName(id),attempted]]){
+   const listed=await github.request(`/actions/artifacts?name=${encodeURIComponent(name)}&per_page=5`);
+   if(!Array.isArray(listed?.artifacts))return null;
+   const live=listed.artifacts.filter(a=>a&&a.name===name&&a.expired!==true);
+   if(live.length)found.add(id);
+   if(found===attempted)marker=live.sort((a,b)=>Date.parse(b.created_at||0)-Date.parse(a.created_at||0))[0];
+  }
+  // `running`: the sweep that took the claim has not finished and left no result yet.
+  const run=marker?.workflow_run?.id;
+  if(!verified.size&&Number.isSafeInteger(run)&&run>0&&now()-Date.parse(marker.created_at)<=PREVERIFY_RUN_MAX_AGE_MS){
+   const status=(await github.request(`/actions/runs/${run}`))?.status;
+   if(typeof status==='string'&&status!=='completed')running.add(id);
+  }
+  return {verified,attempted,running};
+ }catch{return null;}
+}
+
+/**
+ * Whether the pre-verification sweep can still take `selected` (true): the sweep runs on
+ * this track, the claim has no index entry (the sweep leaves a claim the worker already
+ * owns), and no result and no earlier sweep exist for it. 'running' when a sweep has taken
+ * it and that run is still going. Anything else, and unreadable state, is false.
+ */
+export async function sweepCanTakeClaim({github,selected,readEvidence,env=process.env,state=claimPreverifyState}){
+ // `schedule` keeps only the scheduled sweep, which GitHub starts a few times a day.
+ if(['0','off','false','schedule'].includes(String(env.OPEN_PREVERIFY_SWEEP??'').toLowerCase()))return false;
+ try{
+  const index=await readEvidence('index.json');
+  if(index&&!Array.isArray(index.entries))return false;
+  if((index?.entries||[]).some(entry=>entry?.id===selected.id))return false;
+  const known=await state({github,id:selected.id});
+  if(!known||known.verified.has(selected.id))return false;
+  if(known.attempted.has(selected.id))return known.running?.has(selected.id)?'running':false;
+  return true;
+ }catch{return false;}
+}
+
+/**
+ * True once the track's configuration folder (`.open-math`: the pin, the policy, the
+ * deployment, the wallet intake) on `branch` is no longer the tree `tree` this job read.
+ * One request for the branch's root tree. Anything unreadable is false.
+ */
+export async function trackConfigChanged({github,branch,tree}){
+ if(typeof tree!=='string'||!/^[0-9a-f]{40}$/.test(tree)||typeof branch!=='string'||!branch)return false;
+ try{
+  const listed=await github.request(`/git/trees/${encodeURIComponent(branch)}`);
+  if(!Array.isArray(listed?.tree))return false;
+  const current=listed.tree.find(entry=>entry?.path==='.open-math'&&entry.type==='tree')?.sha;
+  return typeof current==='string'&&/^[0-9a-f]{40}$/.test(current)&&current!==tree;
+ }catch{return false;}
+}
+
+/**
+ * True when a federation run created after `since` has not finished. Federation shares
+ * the executor lock, so such a run waits for this job. Anything unreadable is false.
+ */
+export async function federationWaiting({github,since}){
+ try{
+  const listed=await github.request('/actions/workflows/federation.yml/runs?per_page=20');
+  if(!Array.isArray(listed?.workflow_runs))return false;
+  return listed.workflow_runs.some(run=>run&&typeof run.status==='string'&&run.status!=='completed'&&Date.parse(run.created_at)>since);
+ }catch{return false;}
+}
+
+/**
+ * Run one call under a time limit. When the limit passes, `expire` is called and the call
+ * is left behind: in the worker job `expire` ends the process, because a call that hangs
+ * would otherwise hold the executor lock until the job timeout.
+ */
+export async function withStepLimit(run,{limitMs,expire,setTimer=setTimeout,clearTimer=clearTimeout}){
+ if(!(limitMs>0))return run();
+ const timer=setTimer(expire,limitMs);
+ try{return await run();}finally{clearTimer(timer);}
+}
+
+/**
+ * The environment the drain reads its budget from. A long budget belongs to the pipeline:
+ * the one-claim-at-a-time drain of a track with the pipeline off keeps its usual budget.
+ */
+export function drainEnvironment({env,pipeline,problem}){
+ return !pipeline&&pipelineLongRun(defaultJobBudgetMs(problem,env))?{...env,OPEN_WORKER_BUDGET_MINUTES:''}:env;
+}
+
+/** The job's last step, run on the way by a long job: the same script with the same two secrets. */
+export function reconcileAccounts({env=process.env,start=spawn}={}){
+ const {VERIFIER_SIGNING_KEY:_verifier,STUDIO_API_KEY:_studio,...rest}=env;
+ return new Promise((resolve,reject)=>{
+  const child=start(process.execPath,[fileURLToPath(new URL('./sync-accounts.mjs',import.meta.url)),env.OPEN_MATH_PROBLEM_DIR],{cwd:PROTOCOL_ROOT,stdio:'inherit',env:rest});
+  child.once('error',reject);
+  child.once('exit',code=>code===0?resolve():reject(Error(`Account reconciliation exited with ${code}`)));
+ });
+}
+
 async function main(){
  const loaded=loadWorkflowOpenProblem(process.env),d=loaded.deployment;
  verifyOpenCheckout(loaded,PROTOCOL_ROOT);
+ const pipeline=d.protocolVersion===6&&openPipelineEnabled(process.env);
+ const longJob=pipeline&&pipelineLongRun(defaultJobBudgetMs(loaded,process.env));
+ // Every call a long job waits on is limited, so no hang holds the executor lock for hours.
+ const stepLimit={limitMs:longJob?PIPELINE_STEP_LIMIT_MS:0,expire:()=>{
+  console.error(`A call of the long job ran for ${PIPELINE_STEP_LIMIT_MS/60_000} minutes; ending the job so the executor lock is freed. Claims resume from their journals.`);
+  process.exit(1);
+ }};
+ const limited=call=>(...args)=>withStepLimit(()=>call(...args),stepLimit);
  const primaryRaw=process.env.PRIMARY_COMMENT_ID??process.env.CLAIM_COMMENT_ID??'';
  const hasPrimary=shouldRunBatchDrain({primaryCommentId:primaryRaw});
  const eventName=process.env.GITHUB_EVENT_NAME||'';
@@ -562,9 +819,13 @@ async function main(){
  const clients=createOpenOperatorClients(d,process.env);
  const problem=await withChainPolicyGrace(loaded,clients.reader);
  const intake=walletIntake(problem,clients.reader);
- async function readEvidence(file){return (await readEvidenceFile(github,file))?.data??null;}
-
- const pipeline=d.protocolVersion===6&&openPipelineEnabled(process.env);
+ // A long job reads the evidence branch hundreds of times: one read that fails for a
+ // moment is tried again here instead of restarting the whole pass.
+ const readFile=file=>readEvidenceFile(github,file);
+ const readEvidence=limited(async file=>(await (longJob?recoverResearchOperation(()=>readFile(file)):readFile(file)))?.data??null);
+ const jobStart=Number(process.env.OPEN_WORKER_JOB_START_MS)||Date.now();
+ let configTree;
+ if(longJob){try{configTree=execFileSync('git',['rev-parse','HEAD:.open-math'],{cwd:loaded.root,encoding:'utf8'}).trim();}catch{}}
  // The build plan and the conflict keys both read a claim's signed pre-verification; fetch it once per pass.
  const preverified=new Map();
  const fetchPreverify=args=>{
@@ -585,13 +846,18 @@ async function main(){
   readEvidence,
   intake,
   primaryCommentId:hasPrimary?Number(primaryRaw):undefined,
-  env:process.env,
-  selectClaim:args=>recoverResearchOperation(()=>selectOpenClaim(args)),
-  planBuild:args=>recoverResearchOperation(()=>selectedBuildPlan({...args,fetchPreverify})),
-  claimKeys:args=>recoverResearchOperation(()=>pipelineCandidateKeys({...args,fetchPreverify})),
-  preverifyPending,
-  awaitingPreverify,
-  executeClaim:({commentId,retryHash,intake:runIntake,expectPreverifyRejection})=>recoverResearchOperation(()=>executeOpenClaim({
+  env:drainEnvironment({env:process.env,pipeline,problem:loaded}),
+  selectClaim:limited(args=>recoverResearchOperation(()=>selectOpenClaim(args))),
+  planBuild:limited(args=>recoverResearchOperation(()=>selectedBuildPlan({...args,fetchPreverify}))),
+  claimKeys:limited(args=>recoverResearchOperation(()=>pipelineCandidateKeys({...args,fetchPreverify}))),
+  preverifyPending:limited(preverifyPending),
+  awaitingPreverify:limited(awaitingPreverify),
+  // With the wait for pre-verification off, the job cannot see a sweep's run either.
+  sweepCanTake:limited(preverifyWaitEnabled(process.env)?selected=>sweepCanTakeClaim({github,selected,readEvidence,env:process.env}):async()=>false),
+  endEarly:limited(async()=>await trackConfigChanged({github,branch:loaded.descriptor?.configBranch,tree:configTree})?'config-changed':
+   await federationWaiting({github,since:jobStart})?'federation-waiting':null),
+  reconcile:longJob?limited(()=>reconcileAccounts()):undefined,
+  executeClaim:limited(({commentId,retryHash,intake:runIntake,expectPreverifyRejection})=>recoverResearchOperation(()=>executeOpenClaim({
    commentId,
    retryHash,
    expectPreverifyRejection,
@@ -602,7 +868,7 @@ async function main(){
    intake:runIntake,
    protocolRoot:PROTOCOL_ROOT,
    pipeline,
-  })),
+  }))),
  });
  if(result.outcomes.length){
   console.log(`${pipeline?'Pipeline':'Batch drain'} ran ${result.outcomes.length} claim step(s) (stopReason=${result.stopReason}).`);
