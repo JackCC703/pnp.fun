@@ -83,6 +83,7 @@ test('the gate job filters runs outside the executor queue and the process job d
   assert.doesNotMatch(gate,/OPEN_SELECT_INTAKE_POLL/);
   assert.match(process,/      OPEN_WORKER_PIPELINE: \$\{\{ vars\.OPEN_WORKER_PIPELINE \|\| '' \}\}\n/);
   assert.match(process,/      OPEN_WORKER_ACT_ON_ACCEPTED: \$\{\{ vars\.OPEN_WORKER_ACT_ON_ACCEPTED \|\| '' \}\}\n/);
+  assert.match(process,/      OPEN_WORKER_SHORT_RECEIPTS: \$\{\{ vars\.OPEN_WORKER_SHORT_RECEIPTS \|\| '' \}\}\n/);
   const steps=[...process.matchAll(/      - name: ([^\n]+)\n((?:        [^\n]+\n)+)/g)].map(([,name,body])=>({name,body}));
   const names=steps.map(step=>step.name);
   assert.deepEqual(names.slice(-3),["Verify and implement GenLayer's final decision",'Batch-drain pre-verified claims','Reconcile native GitHub identity and points']);

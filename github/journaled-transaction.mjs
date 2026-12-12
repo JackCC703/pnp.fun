@@ -35,7 +35,7 @@ function sameIntent(saved, expected) {
 // with or without the option, waits for and verifies the FINALIZED receipt as before.
 export async function journaledTransaction({
   client, address, sender, method, args, independent = false, transactions, stage, save, recoverOnly = false,
-  staleIntentAt, now = Date.now, notBefore, timing, acceptAccepted = false,
+  staleIntentAt, now = Date.now, notBefore, timing, acceptAccepted = false, receiptForm,
 }) {
   if (typeof address !== 'string' || !ADDRESS.test(address) ||
       typeof sender !== 'string' || !ADDRESS.test(sender) ||
@@ -89,6 +89,26 @@ export async function journaledTransaction({
       Object.assign(entry, fields);
     }
 
+    async function storeFinal(hash, receipt, recovered = false) {
+      const stored = entry?.receipt;
+      const form = receiptForm ? receiptForm(receipt) : receipt;
+      // Studio stamps a full receipt with the time of each read.
+      const same = stored != null && (receiptForm
+        ? isDeepStrictEqual(receiptForm(stored), form)
+        : isDeepStrictEqual({ ...stored, current_timestamp: undefined }, { ...receipt, current_timestamp: undefined }));
+      if (recovered) {
+        // A call found in operator history is recorded as before: its hash and receipt, always saved.
+        remember({ hash, receipt: form });
+        await save();
+      } else if (!same || !entry.intent || entry.failedReceipt != null) {
+        remember({ intent, hash, receipt: same ? stored : form });
+        delete entry.failedReceipt;
+        await save();
+      }
+      // A caller may check calldata or validator votes, even on an unchanged resume.
+      return entry.receipt === receipt ? entry : { ...entry, receipt };
+    }
+
     async function rememberFailure(error) {
       if (!entry?.intent || entry.hash !== error.hash || entry.receipt != null ||
           !isDeepStrictEqual(entry.failedReceipt, error.receipt)) {
@@ -124,11 +144,7 @@ export async function journaledTransaction({
       }
 
       mark('scanEndedAt');
-      if (recovered) {
-        remember({ hash: recovered.hash, receipt: clean(recovered.receipt) });
-        await save();
-        return entry;
-      }
+      if (recovered) return await storeFinal(recovered.hash, clean(recovered.receipt), true);
       if (entry) {
         const recordedNonce = Number.isSafeInteger(entry.nonce) && entry.nonce >= 0 ? entry.nonce : null;
         const recordedAt = Date.parse(entry.signedAt ?? staleIntentAt ?? '');
@@ -147,11 +163,7 @@ export async function journaledTransaction({
             (recordedNonce === null || latestCount >= recordedNonce);
           if (nonceSettled && (nonceConsumed || ageConfirmed)) {
             const rechecked = await lookup();
-            if (rechecked) {
-              remember({ hash: rechecked.hash, receipt: clean(rechecked.receipt) });
-              await save();
-              return entry;
-            }
+            if (rechecked) return await storeFinal(rechecked.hash, clean(rechecked.receipt), true);
             droppedConfirmed = true;
           }
         }
@@ -232,14 +244,10 @@ export async function journaledTransaction({
         remember({ intent, acceptedAt: new Date(now()).toISOString() });
         await save();
       }
-      return entry;
+      // receipt signals finality to existing callers. Only the return value carries the accepted read.
+      return { ...entry, receipt: undefined, acceptedReceipt: receipt };
     }
-    if (!entry.intent || entry.failedReceipt != null || !isDeepStrictEqual(entry.receipt, receipt)) {
-      remember({ intent, receipt });
-      delete entry.failedReceipt;
-      await save();
-    }
-    return entry;
+    return await storeFinal(entry.hash, receipt);
   } finally {
     active.delete(stage);
     if (!active.size) activeJournals.delete(transactions);

@@ -18,6 +18,7 @@ import {exactOpenReport,loadWorkflowOpenProblem,openIndexScope,openTrackScope,po
 import {isCanonicalAncestor,pathsCollide,requiresUpToDateBranch,submissionSlugCandidatePaths} from '../src/canonical-ancestor.mjs';
 import {requireOpenNative,verifyOpenAttestation} from './open-verify.mjs';
 import {claimFailureOutcome,expireStaleUnmergedClaim,retireUnexecutedRelease,releaseReason,UNEXECUTED} from './claim-recovery.mjs';
+import {shortReceipt} from './receipt-form.mjs';
 import {journaledTransaction} from './journaled-transaction.mjs';
 import {walletIntake} from '../src/wallet-intake.mjs';
 import {journaledReview} from './review-transaction.mjs';
@@ -345,6 +346,7 @@ export const openPipelineEnabled=(env=process.env)=>/^(1|true|on)$/i.test(String
  * published outcome still wait for FINALIZED receipts and finalized state. Default off.
  */
 export const openActOnAcceptedEnabled=(env=process.env)=>/^(1|true|on)$/i.test(String(env?.OPEN_WORKER_ACT_ON_ACCEPTED??'').trim());
+const reportReceiptForm=env=>/^(1|true|on)$/i.test(String(env.OPEN_WORKER_SHORT_RECEIPTS??'').trim())?shortReceipt:undefined;
 /**
  * Bookkeeping for one pass that may act on ACCEPTED results. `early(method)` says whether
  * a transaction may return at ACCEPTED; `note` remembers a stage that did; while one is
@@ -979,8 +981,8 @@ export function recordStageTiming(report,stage,timing,startedAt,endedAt=Date.now
  * is isolated; a failure leaves it needsResume for the normal resume path.
  */
 export async function drainElapsedCreditedImpacts({github,problem,native,executor,getFile,putFile,updateIndex,skipId,maxDrain=4,
- transact=journaledTransaction,now=Date.now,runUrl,syncComments=true,waitWindow}){
- const d=problem.deployment,settled=[];
+ transact=journaledTransaction,env=process.env,now=Date.now,runUrl,syncComments=true,waitWindow}){
+ const d=problem.deployment,settled=[],receiptForm=reportReceiptForm(env);
  const index=(await getFile('index.json'))?.data;
  if(!Array.isArray(index?.entries))return settled;
  const due=index.entries.filter(entry=>openIndexScope(entry,d)&&entry.id!==skipId&&entry.status==='credited'&&
@@ -1012,7 +1014,7 @@ export async function drainElapsedCreditedImpacts({github,problem,native,executo
     }
    }
    const tx=async(stage,method,args,recoverOnly=false)=>(await transact({client:executor,address:d.contract,sender:d.executor,
-    method,args,independent:method==='review_impact',recoverOnly,transactions:otherReport.transactions,stage,save,
+    method,args,independent:method==='review_impact',recoverOnly,transactions:otherReport.transactions,stage,save,receiptForm,
     staleIntentAt:priorUpdatedAt,notBefore:claimHistoryBound(otherReport.commentCreatedAt)})).hash;
    async function recordState({settledImpact}={}){
     const record=requireOpenRecord(await native('get',[entry.id]),otherReport.evidenceJSON,{settledImpact,protocolVersion:d.protocolVersion});
@@ -1060,6 +1062,7 @@ async function main(){
  const options=nextClaimOptions||{};
  nextClaimOptions=undefined;
  const env=options.env||process.env;
+ const receiptForm=reportReceiptForm(env);
  const protocolRoot=options.protocolRoot||env.OPEN_MATH_VERIFIER_DIR||PROTOCOL_ROOT;
  const loaded=options.problem||loadWorkflowOpenProblem(env),d=loaded.deployment;
  const rawCommentId=options.commentId??env.CLAIM_COMMENT_ID;
@@ -1233,7 +1236,7 @@ async function main(){
   try{
    const result=await transact({
     client,address:d.contract,sender:client===verifier?d.verifier:d.executor,method,args,
-    independent:['adjudicate','review_impact'].includes(method),recoverOnly,transactions:report.transactions,stage,save:saveTransaction,
+    independent:['adjudicate','review_impact'].includes(method),recoverOnly,transactions:report.transactions,stage,save:saveTransaction,receiptForm,
     retryHash:method==='adjudicate'&&!recoverOnly?requestedRetry:undefined,staleIntentAt:priorUpdatedAt,
     notBefore:claimHistoryBound(createdAt),timing,...(early?{acceptAccepted:true}:{}),
    });
@@ -1490,7 +1493,7 @@ async function main(){
  // Settle other merged contributions whose impact window already elapsed.
  // Best effort only: a drain hiccup must never fail the primary claim.
  try{
-  const drained=await drainElapsedCreditedImpacts({github,problem,native,executor,getFile,putFile,updateIndex,skipId:id,
+  const drained=await drainElapsedCreditedImpacts({github,problem,native,executor,getFile,putFile,updateIndex,skipId:id,env,
    runUrl:`https://github.com/${d.repository}/actions/runs/${env.GITHUB_RUN_ID}`});
   if(drained.length)console.log('Settled deferred impact reserves:',drained.join(', '));
  }catch(error){console.warn('Could not drain elapsed impact windows:',safeError(error));}

@@ -13,6 +13,7 @@ import {execFileSync} from 'node:child_process';
 import {privateKeyToAccount} from 'viem/accounts';
 import {abi} from 'genlayer-js';
 import {canonical,digest,message} from '../src/security.mjs';
+import {FULL_LEAN} from '../src/full-lean.mjs';
 import {sha256,openNativeConfiguration} from '../src/open-research.mjs';
 import {readOpenClaimComment} from '../github/open-select.mjs';
 import {adaptivePollDelay,FINALIZED_POLL_BUDGET_MS} from '../github/runtime.mjs';
@@ -30,11 +31,13 @@ const attestationDomain='Open Mathematics open research attestation v5\n';
 const formalBundle=()=>({version:1,definitions:[],statement:'∀ n : Nat, n = n',proof:'by\n  intro n\n  rfl',dependencies:[]});
 
 // The signed claim and verifier attestation of a formal fixture (as in open-worker.test.mjs).
-async function fixture(){
+async function fixture(large){
  const policy={version:5,problem:'p-vs-np',repository:'Owner/problem',branch:'research',
   objective:'Explore useful work on either side of the P versus NP research problem.',
   toolchain:'lean4:4.19.0',allowed_axioms:['propext','Quot.sound'],admission:'open',
   notes:'Research notes are reviewed arguments and have no kernel proof status.'};
+ if(large)Object.assign(policy,{version:6,toolchain:FULL_LEAN.toolchain,allowed_axioms:FULL_LEAN.axioms,
+  mathlib:{repository:'leanprover-community/mathlib4',commit:FULL_LEAN.mathlibCommit},checker:FULL_LEAN.checker});
  const policyHash=digest(json(policy));
  const deployment={protocolVersion:5,problem:policy.problem,repository:policy.repository,branch:policy.branch,chainId:61999,
   contract:address('9'),origin:'https://example.test',verifier:verifier.address,executor:address('2'),
@@ -50,7 +53,10 @@ async function fixture(){
   dependencies:[],attribution:{wallet:contributor.address,contributions:'The test fixture contributor supplied the exact artifact and record.'},
   limitations:'This fixture exercises a narrow component and offers no full problem resolution.'};
  const recordBytes=Buffer.from(json(submission));
- const artifactText=json(formalBundle()),artifactBytes=Buffer.from(artifactText);
+ // A long binder exercises a large source and its printed statement with compact canonical semantics.
+ const binder=large?'n'.repeat(14_550):'n',statement=`∀ (${binder} : Nat), ${binder} = 0 → True`;
+ const bundle=large?{version:2,imports:[],source:`theorem result : ${statement} := by intros; trivial`,theorem:'result',dependencies:[]}:formalBundle();
+ const artifactText=json(bundle),artifactBytes=Buffer.from(artifactText);
  const claim={version:4,domain:deployment.origin,chainId:61999,problem:policy.problem,repository:policy.repository,
   pr:PR,head:commit('8'),base:commit('9'),branch:policy.branch,contract:deployment.contract,policy:policyHash,
   submission_path:'research/submissions/fixture.json',submission_hash:digest(recordBytes),wallet:contributor.address,
@@ -70,6 +76,13 @@ async function fixture(){
   bundle_hash:digest(artifactBytes),artifact_hash:digest(artifactBytes),assembly_hash:hash('2'),
   toolchain:policy.toolchain,image:'sha256:'+hash('3'),proof_hash:sha256(formalBundle().proof),theorem:`B_${digest(artifactBytes)}.result`,
   dependency_bundle_hashes:{},dependency_artifact_hashes:{},axioms:[],sorry:false,proof_body_uses:[],verified_dependencies:[]};
+ if(large){
+  const semantics={type:['forall','Nat',['implies',['Eq','Nat',0,'zero'],'True']],definitions:[]};
+  Object.assign(result,{formal_statement:statement,proposition_hash:sha256(statement),canonical_semantics:semantics,
+   statement_hash:sha256(semantics),proof_hash:sha256(bundle.source),legacy_adapters:{},
+   full_kernel:{version:1,lean_commit:FULL_LEAN.leanCommit,mathlib_commit:FULL_LEAN.mathlibCommit,export_hash:hash('a'),
+    baseline_hash:hash('b'),checker_set:['leanchecker','leanchecker-paranoid','lean4lean','nanoda','con-leche','con-ron']}});
+ }
  const evidence={...result,chainId:61999,contract:claim.contract,branch:claim.branch,worker_commit:protocol_commit,
   wallet:claim.wallet,pr:PR,claim_digest:digest(claim),github_author_id:AUTHOR,comment_id:COMMENT,comment_created_at:CREATED,
   github_account_created_at:ACCOUNT_CREATED,github_account_type:'User',
@@ -86,14 +99,14 @@ function blob(bytes){
 }
 
 const REGISTER='0x'+hash('4'),REVIEW='0x'+hash('a'),RELEASE='0x'+hash('e');
-const HASHES={register:REGISTER,adjudicate:REVIEW};
+const HASHES={register:REGISTER,adjudicate:REVIEW,confirm_merge:'0x'+hash('c')};
 // The reason a register can fail with in a finalized receipt (a known registration error).
 const REJECTION='statement already reserved or credited';
 
 // A ResearchV6 world: a claim whose saved report already holds the verifier attestation and
 // its evidence bytes, and no `register` stage, so the pass goes straight to registration.
-async function acceptedWorld(){
- const f=await fixture(),{problem:base,claim,candidate,attestation}=f;
+async function acceptedWorld({large=false}={}){
+ const f=await fixture(large),{problem:base,claim,candidate,attestation}=f;
  // The worker checks that it runs from the track's pinned commit of the contract source.
  const temp=fs.mkdtempSync(path.join(os.tmpdir(),'open-accepted-')),root=path.join(temp,'protocol');
  fs.mkdirSync(path.join(root,'contracts'),{recursive:true});
@@ -114,7 +127,7 @@ async function acceptedWorld(){
  // Studio. `script[method]` is the queue of statuses the next transaction of that method moves
  // through, one per read; the last one it reached stays. `fail[method]` makes a FINALIZED
  // receipt of that method a failed execution; `writeFails[method]` makes its broadcast throw.
- const state={pr:{...f.pr},events:[],txs:[],script:{},fail:{},writeFails:{}};
+ const state={pr:{...f.pr,mergeable:true,mergeable_state:'clean'},events:[],txs:[],script:{},fail:{},writeFails:{}};
  const tx=method=>state.txs.find(t=>t.method===method||(method==='release'&&t.method.startsWith('release_')));
  // Move the transaction of `method` along `statuses` on its next reads (or at once with now=true).
  const script=(method,statuses,{now=false}={})=>{
@@ -138,7 +151,8 @@ async function acceptedWorld(){
   if(t.queue.length)t.status=t.queue.shift();
   if(t.status==='FINALIZED'&&state.fail[t.method])t.failed=true;
   state.events.push(`read:${t.method}:${t.status}`);
-  return receipt(t);
+  const live=receipt(t);
+  return state.alterReceipt?.(live,t)??live;
  };
  const writeContract=from=>async call=>{
   state.events.push('write:'+call.functionName);
@@ -158,36 +172,60 @@ async function acceptedWorld(){
    status:'submitted',round:0,verdict:null,deadline:0,adjudication_started_round:0,adjudication_finished_round:-1};
   const review=tx('adjudicate');
   if(applied(review))Object.assign(r,{status:'provisional',verdict:{accept:true,award:'400',reason_excerpt:'Useful'},deadline:review.deadline,adjudication_finished_round:0});
+  if(applied(tx('confirm_merge')))Object.assign(r,{status:'credited',credited_points:'400',award_budget:'400',
+   reserve_settled:true,impact_reserve:'0',reserve_returned:'0'});
   if(applied(tx('release')))r.status='expired';
   return r;
  };
  const reader=(name,withAccepted)=>async(method,args)=>{
+  if(method==='get_points'){state.events.push(name+':get_points');return '400';}
+  if(method==='get_impact'){
+   state.events.push(name+':get_impact');
+   return {status:'settled',downstream:id,source_digest:digest(evidenceJSON),budget:'0',returned_points:'0'};
+  }
   assert.equal(method,'get');assert.deepEqual(args,[id]);
   const r=record(withAccepted);
   state.events.push(`${name}:get:${r?.status??'missing'}`);
   if(!r)throw Error('Unknown contribution '+id);
   return r;
  };
+ const history=async()=>{state.events.push('rpc:history');return [];};
+ const chain=async()=>{state.events.push('rpc:chain');return 61999;};
  const clients={
-  verifier:{account:{address:verifier.address},readOperatorHistory:async()=>[],getTransaction:getTransaction(verifier.address),writeContract:writeContract(verifier.address)},
-  executor:{account:{address:d.executor},readOperatorHistory:async()=>[],getTransactionCount:async()=>5,getChainId:async()=>61999,
-   // The merge reads its own finalized decision through this client. The fixture ends the pass there.
-   readContract:async()=>{state.events.push('merge:decision');throw Error('The fixture stops at the merge decision');},getTransaction:getTransaction(d.executor),writeContract:writeContract(d.executor)},
-  reader:{getChainId:async()=>61999,readContract:async({functionName})=>{
+  verifier:{account:{address:verifier.address},readOperatorHistory:history,getTransaction:getTransaction(verifier.address),writeContract:writeContract(verifier.address)},
+  executor:{account:{address:d.executor},readOperatorHistory:history,getTransactionCount:async()=>{state.events.push('rpc:nonce');return 5;},getChainId:chain,
+   readContract:async({functionName,args,transactionHashVariant})=>{
+    assert.equal(transactionHashVariant,'latest-final');
+    state.events.push('merge:decision');return reader('decision',false)(functionName,args);
+   },getTransaction:getTransaction(d.executor),writeContract:writeContract(d.executor)},
+  reader:{getChainId:chain,readContract:async({functionName})=>{
+   state.events.push('rpc:'+functionName);
    if(functionName==='get_config')return openNativeConfiguration(problem);
    if(functionName==='get_upgrade_state')return {upgrader:d.upgrader,current_code_hash:'',upgrades_frozen:false,code_revision:'1'};
    assert.fail(functionName);
   }},
   native:reader('native',false),nativeAccepted:reader('accepted',true)};
  const blobOf=data=>({...blob(Buffer.from(JSON.stringify(data)+'\n')),type:'file'});
- const github={repository:d.repository,pr:async()=>structuredClone(state.pr),branchHead:async()=>claim.base,
+ const checks=new Map(),mergeSha=commit('5');
+ const github={checks:async(head,name)=>[checks.get(name)],
+  protection:async()=>({enforce_admins:{enabled:true},required_status_checks:{strict:true,checks:[
+   {context:'open-mathematics/finalized',app_id:1},{context:'open-mathematics/evidence',app_id:2}]}}),
+  commit:async sha=>({sha,parents:(sha===mergeSha?[claim.base,claim.head]:[claim.base]).map(sha=>({sha})),tree:{sha:commit('6')}}),
+  canonicalMerge:async(branch,sha)=>branch===claim.branch&&sha===mergeSha,
+  merge:async(pr,head)=>{
+   assert.equal(pr,PR);assert.equal(head,claim.head);
+   Object.assign(state.pr,{merged:true,state:'closed',merge_commit_sha:mergeSha});return {merged:true,sha:mergeSha};
+  },repository:d.repository,pr:async()=>structuredClone(state.pr),branchHead:async()=>claim.base,
   bindAuthor:async()=>structuredClone(state.pr),
   request:async(endpoint,options={})=>{
    if(endpoint===`/issues/comments/${COMMENT}`)return f.comment;
    const read=endpoint.match(/^\/contents\/(.+?)\?ref=evidence$/),write=options.method==='PUT'&&endpoint.match(/^\/contents\/(.+)$/);
    if(read){if(!files.has(read[1]))throw Error('GitHub 404');return {...blobOf(files.get(read[1])),path:read[1]};}
    if(write){files.set(write[1],JSON.parse(Buffer.from(options.body.content,'base64').toString()));return {};}
-   if(endpoint==='/check-runs')return {app:{id:options.body.name==='open-mathematics/evidence'?2:1}};
+   if(endpoint==='/check-runs'){
+    const check={...options.body,id:checks.size+1,app:{id:options.body.name==='open-mathematics/evidence'?2:1}};
+    checks.set(check.name,check);return check;
+   }
    if(endpoint===`/issues/${PR}/comments?per_page=100`||endpoint.startsWith('/pulls?'))return [];
    if(endpoint===`/issues/${PR}/comments`&&options.method==='POST')return {id:999};
    if(endpoint==='/issues/comments/999'&&options.method==='PATCH')return {};
@@ -212,7 +250,7 @@ async function acceptedWorld(){
   run:(options={})=>{
    since();
    return fast(()=>executeOpenClaim({commentId:String(COMMENT),problem,github,clients,protocolRoot:root,pipeline:true,actOnAccepted:true,
-    intake:{contract:address('7'),has:async()=>true},...options,env:{GITHUB_RUN_ID:'1',GITHUB_EVENT_NAME:'schedule'}}))
+    intake:{contract:address('7'),has:async()=>{state.events.push('rpc:wallet_request');return true;}},...options,env:{GITHUB_RUN_ID:'1',GITHUB_EVENT_NAME:'schedule',...options.env}}))
     .then(result=>result,error=>({error:String(error.message).split('\n')[0],failure:String(error.message)}));
   },
  };
@@ -514,8 +552,7 @@ test('13. the merge pass after the deadline finalizes both stages and reads fina
  w.script('adjudicate',['ACCEPTED','FINALIZED']);
  const outcome=await w.run();
  const events=w.since();
- // The fixture has no merge: the pass ends where the merge reads its own finalized decision.
- assert.match(outcome.error??'',/The fixture stops at the merge decision/);
+ assert.equal(outcome.status,'credited',outcome.failure);
  const merge=events.indexOf('merge:decision');
  assert.notEqual(merge,-1,'the pass reached the merge');
  const before=events.slice(0,merge);
@@ -528,5 +565,131 @@ test('13. the merge pass after the deadline finalizes both stages and reads fina
  const report=w.saved();
  for(const stage of ['register','adjudicate-r0'])assert.equal(report.transactions[stage].receipt.status,'FINALIZED',stage);
  assert.equal(Object.hasOwn(report,'recordAcceptedOnly'),false);
- assert.equal(report.transactions.merge,undefined);
+ assert.equal(report.transactions.merge.hash,HASHES.confirm_merge);
+});
+
+const studioReads=events=>events.filter(event=>/^(read|rpc|native|accepted|decision):/.test(event));
+const receiptOptions=value=>({env:{OPEN_WORKER_SHORT_RECEIPTS:value}});
+
+function assertStage(entry,hash,short){
+ assert.equal(entry.hash,hash);
+ assert.equal(entry.receipt.hash,hash);
+ if(short){
+  assert.equal(entry.receipt.form,'short-v1');
+  assert.equal(entry.receipt.data,undefined);
+  assert.equal(entry.receipt.consensus_data,undefined);
+ }else{
+  assert.equal(entry.receipt.form,undefined);
+  assert.ok(entry.receipt.data.calldata.raw.length);
+  assert.ok(entry.receipt.consensus_data.leader_receipt.length);
+ }
+}
+
+for(const scenario of ['credit','accepted credit','registration rejection','failed consensus','release']){
+ test('short and full reports produce identical Studio reads and outcomes for '+scenario,async t=>{
+  const traces=[];
+  for(const short of [false,true]){
+   const w=await acceptedWorld();t.after(w.cleanup);
+   const options=receiptOptions(short?' ON ':'off'),accepted=scenario!=='credit';
+   const status=accepted?'ACCEPTED':'FINALIZED';
+   w.script('register',[status]);w.script('adjudicate',[status]);
+   const start=await w.run({...options,actOnAccepted:accepted});
+   assert.equal(start.windowDeferred,true,start.failure);
+   const startReads=studioReads(w.since());
+   for(const [stage,hash] of [['register',REGISTER],['adjudicate-r0',REVIEW]]){
+    const entry=w.saved().transactions[stage];
+    if(accepted){
+     assert.equal(entry.hash,hash);assert.ok(entry.acceptedAt);assert.equal(entry.receipt,undefined);
+    }else assertStage(entry,hash,short);
+   }
+   w.tx('adjudicate').deadline=Math.floor(Date.now()/1000)-5;
+   w.script('register',['FINALIZED'],{now:true});
+   w.script('adjudicate',[scenario==='failed consensus'?'CANCELED':'FINALIZED'],{now:true});
+   if(scenario==='registration rejection')w.state.fail.register=true;
+   if(scenario==='release')w.state.pr.head={sha:commit('b')};
+   const end=await w.run({...options,actOnAccepted:accepted}),report=w.saved();
+   const endReads=studioReads(w.since());
+   if(scenario==='credit'||scenario==='accepted credit'){
+    assert.equal(end.status,'credited',end.failure);
+    assert.equal(report.prCreditedPoints,'400');
+    assertStage(report.transactions.merge,HASHES.confirm_merge,short);
+    assertStage(report.transactions['adjudicate-r0'],REVIEW,short);
+   }else if(scenario==='registration rejection'){
+    assert.equal(report.status,'rejected',end.failure);
+    assert.deepEqual(report.registrationRejection,{hash:REGISTER,reason:REJECTION});
+    assert.equal(report.transactions.register.failedReceipt.method,'register');
+    assert.equal(report.transactions.register.receipt,undefined);
+   }else if(scenario==='failed consensus'){
+    assert.match(end.error,/CANCELED/);
+    assert.equal(report.blockedConsensus,true);
+    assert.equal(report.transactions.merge,undefined);
+    assert.equal(report.transactions['adjudicate-r0'].hash,REVIEW);
+   }else{
+    assert.match(end.error,/PR changed/);
+    assert.equal(report.record.status,'expired');
+    assertStage(report.transactions.expire,RELEASE,short);
+   }
+   if(scenario!=='registration rejection')assertStage(report.transactions.register,REGISTER,short);
+   traces.push({startReads,endReads,outcome:[report.status,report.record?.status,report.prCreditedPoints,report.registrationRejection]});
+  }
+  assert.deepEqual(traces[1],traces[0]);
+  t.diagnostic(`Studio reads in both modes: ${traces[0].startReads.length} on start, ${traces[0].endReads.length} on resume`);
+ });
+}
+
+test('the merge pass preserves old full stages and stores only a short confirmation after enabling the switch',async t=>{
+ const w=await acceptedWorld();t.after(w.cleanup);
+ assert.equal((await w.run(receiptOptions('no'))).windowDeferred,true);
+ const old=JSON.stringify(w.saved().transactions);
+ w.tx('adjudicate').deadline=Math.floor(Date.now()/1000)-5;
+ const result=await w.run(receiptOptions('1'));
+ assert.equal(result.status,'credited',result.failure);
+ const {merge,...prior}=w.saved().transactions;
+ assert.equal(JSON.stringify(prior),old);
+ assertStage(merge,HASHES.confirm_merge,true);
+});
+
+test('tampering with a stored outcome cannot decide a merge or excuse a bad live receipt',async t=>{
+ for(const change of ['cache only','method','args','execution','sender']){
+  const w=await acceptedWorld();t.after(w.cleanup);
+  const options=receiptOptions('true');
+  assert.equal((await w.run(options)).windowDeferred,true);
+  const entry=w.saved().transactions['adjudicate-r0'];
+  assertStage(entry,REVIEW,true);
+  if(change==='cache only')Object.assign(entry.receipt,{hash:REGISTER,status:'CANCELED',execution_result:'ERROR'});
+  else if(change==='execution')w.state.fail.adjudicate=true;
+  else w.state.alterReceipt=(live,tx)=>{
+   if(tx.method!=='adjudicate')return live;
+   if(change==='sender')live.from_address=address('b');
+   if(change==='method'||change==='args')live.data.calldata.raw=[...abi.calldata.encode({
+    method:change==='method'?'finalize':tx.method,args:change==='args'?['other']:tx.args})];
+   return live;
+  };
+  w.tx('adjudicate').deadline=Math.floor(Date.now()/1000)-5;
+  const outcome=await w.run(options),report=w.saved();
+  assert.ok(w.since().includes('read:adjudicate:FINALIZED'));
+  if(change==='cache only'){
+   assert.equal(outcome.status,'credited',outcome.failure);
+   assert.equal(report.transactions['adjudicate-r0'].receipt.execution_result,'SUCCESS');
+  }else{
+   assert.match(outcome.error,/Wrong contract method|unexpected sender|Finalized execution failed/);
+   if(change==='execution')assert.equal(report.transactions['adjudicate-r0'].failedReceipt.hash,REVIEW);
+   assert.equal(report.transactions.merge,undefined,change);
+   assert.equal(report.prCreditedPoints,undefined,change);
+  }
+ }
+});
+
+test('a credited report containing 60 KB of registered evidence stays below 150 KB',async t=>{
+ t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-12-12T12:00:00Z')});
+ const w=await acceptedWorld({large:true});t.after(w.cleanup);
+ const options=receiptOptions('on');
+ assert.equal((await w.run(options)).windowDeferred,true);
+ w.tx('adjudicate').deadline=Math.floor(Date.now()/1000)-5;
+ const result=await w.run(options);
+ assert.equal(result.status,'credited',result.failure);
+ const report=w.saved(),evidence=Buffer.byteLength(report.evidenceJSON),bytes=Buffer.byteLength(JSON.stringify(report)+'\n');
+ t.diagnostic(JSON.stringify({evidence,bytes}));
+ assert.ok(evidence>=60_000&&evidence<=65_536,String(evidence));
+ assert.ok(bytes<150_000,String(bytes));
 });

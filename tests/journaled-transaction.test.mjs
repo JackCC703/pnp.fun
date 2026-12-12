@@ -4,6 +4,7 @@ import test from 'node:test';
 import { abi } from 'genlayer-js';
 import { journaledTransaction } from '../github/journaled-transaction.mjs';
 
+import {shortReceipt} from '../github/receipt-form.mjs';
 import {journaledReview} from '../github/review-transaction.mjs';
 
 const address = '0x' + '1'.repeat(40);
@@ -451,4 +452,100 @@ test('recoverResearchOperation fails fast on daily quota errors without sleeping
   }, { wait: async ms => waits.push(ms), warn: () => {} });
   assert.equal(recovered, 'ok');
   assert.deepEqual(waits, [15000, 45000]);
+});
+
+test('fresh writes, history recovery and nonce rechecks store short receipts and return the full verified receipt',async()=>{
+ for(const source of ['broadcast','history','nonce recheck']){
+  const h=harness();
+  if(source==='history')h.state.history=[historyRow()];
+  if(source==='nonce recheck'){
+   h.state.onWrite=()=>{throw Error('lost acknowledgement');};
+   await assert.rejects(h.run(),/lost acknowledgement/);
+   h.input.client.getTransactionCount=async()=>{h.state.history=[historyRow()];return 1;};
+  }
+  const options={receiptForm:shortReceipt,staleIntentAt:'2020-01-01T00:00:00Z'};
+  for(let pass=0;pass<2;pass++){
+   const result=await h.run(options),stored=h.transactions[stage];
+   assert.equal(stored.hash,hash);
+   assert.deepEqual(stored.receipt,shortReceipt(finalized()));
+   assert.deepEqual(result.receipt,finalized(),source);
+  }
+ }
+});
+
+test('resuming a full or short stage always returns the fresh read, and only saves a material change',async()=>{
+ for(const receiptForm of [undefined,shortReceipt]){
+  const h=harness();
+  h.state.receipt=finalized({current_timestamp:1});
+  await h.run({receiptForm});
+  const bytes=JSON.stringify(h.transactions);
+  h.state.calls=[];
+  h.state.receipt=finalized({current_timestamp:2});
+  assert.deepEqual((await h.run({receiptForm})).receipt,h.state.receipt);
+  assert.deepEqual(h.state.calls,['receipt']);
+  assert.equal(JSON.stringify(h.transactions),bytes);
+  h.state.calls=[];
+  h.state.receipt=finalized({current_timestamp:3,nonce:11});
+  await h.run({receiptForm});
+  assert.deepEqual(h.state.calls,['receipt','save']);
+  assert.equal(h.transactions[stage].receipt.nonce,11);
+  h.state.calls=[];
+  h.state.receipt.consensus_history=['fresh history'];
+  await h.run({receiptForm});
+  assert.deepEqual(h.state.calls,receiptForm?['receipt']:['receipt','save']);
+ }
+});
+
+test('an old full stage stays byte-identical with short receipts enabled, and disabling them expands a short stage on touch',async()=>{
+ const h=harness();
+ await h.run();
+ const old=JSON.stringify(h.transactions);
+ h.state.calls=[];
+ await h.run({receiptForm:shortReceipt});
+ assert.deepEqual(h.state.calls,['receipt']);
+ assert.equal(JSON.stringify(h.transactions),old);
+ h.state.history=[historyRow()];
+ await h.run({stage:'other',receiptForm:shortReceipt});
+ assert.equal(h.transactions.other.receipt.form,'short-v1');
+ h.state.calls=[];
+ const result=await h.run({stage:'other'});
+ assert.deepEqual(h.state.calls,['receipt','save']);
+ assert.deepEqual(h.transactions.other.receipt,finalized());
+ assert.deepEqual(result.receipt,finalized());
+});
+
+test('a saved short success cannot authorize a different or failed Studio call',async()=>{
+ const h=harness(),options={receiptForm:shortReceipt};
+ await h.run(options);
+ for(const changes of [{from_address:other},{data:{calldata:{raw:[...encode('finalize')]}}},
+  {data:{calldata:{raw:[...encode(method,['other',1])]}}},{consensus_data:{leader_receipt:[{execution_result:'ERROR'}]}}]){
+  const restarted=harness(structuredClone(h.transactions));
+  restarted.state.receipt=finalized(changes);
+  await assert.rejects(restarted.run(options));
+  assert.equal(restarted.state.calls[0],'receipt');
+ }
+ const cached=h.transactions[stage].receipt;
+ Object.assign(cached,{execution_result:'ERROR',hash:secondHash,from_address:other,statusName:'CANCELED'});
+ h.state.calls=[];
+ assert.deepEqual((await h.run(options)).receipt,finalized());
+ assert.deepEqual(h.state.calls,['receipt','save']);
+ assert.deepEqual(h.transactions[stage].receipt,shortReceipt(finalized()));
+});
+
+test('the accepted read is returned separately until the journal can store its finalized form',async()=>{
+ const h=harness(),options={acceptAccepted:true,receiptForm:shortReceipt};
+ h.state.receipt=finalized({statusName:'ACCEPTED',result:1,txExecutionResult:1,txExecutionResultName:'FINISHED_WITH_RETURN',appealed:false});
+ const first=await h.run(options),stored=h.transactions[stage];
+ assert.equal(first.receipt,undefined);
+ assert.deepEqual(first.acceptedReceipt,h.state.receipt);
+ assert.deepEqual(Object.keys(stored),['intent','hash','acceptedAt']);
+ // A false assertion of finality in the archive cannot change which read this pass returns.
+ stored.receipt=shortReceipt(finalized());
+ const next=await h.run(options);
+ assert.equal(next.receipt,undefined);
+ assert.deepEqual(next.acceptedReceipt,h.state.receipt);
+ h.state.receipt=finalized();
+ assert.deepEqual((await h.run(options)).receipt,h.state.receipt);
+ assert.equal(stored.receipt.form,'short-v1');
+ assert.equal(stored.acceptedReceipt,undefined);
 });

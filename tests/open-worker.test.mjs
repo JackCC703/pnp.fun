@@ -19,7 +19,7 @@ import {
 import {FinalizedExecutionError,clean} from "../github/runtime.mjs";
 import {prepareOpenPriorContext,settleOpenImpact,verifierRun,prepareWalletWork,blockedOpenConsensus,openEvidenceJSON,requireOpenRecord,expireUnregisteredOpenReport,openClaimFailureOutcome,adjudicateOpenRecord,recoverStaleOpenRegistration,bindOpenRegistration,
  savedRegisteredEvidence,releaseOnlyForFencedClaim,dispatchedCommentId,recordOpenFailure,openIndexEntry,executeOpenClaim,
- writeOpenReport,evidenceWriteConflict,forgetOpenIndexWrites} from '../github/open-worker.mjs';
+ writeOpenReport,evidenceWriteConflict,forgetOpenIndexWrites,drainElapsedCreditedImpacts} from '../github/open-worker.mjs';
 import {serializeEvidenceFile} from '../github/evidence-file.mjs';
 
 const commit=x=>x.repeat(40);
@@ -1175,7 +1175,7 @@ async function releaseWorld({retired=false,fenced=true,pr:prChange={},commentGon
   // One worker run for this comment. Resolves to the error message of a failed run.
   run:(options={})=>quiet(()=>executeOpenClaim({commentId:String(COMMENT),problem,github,clients,protocolRoot:root,
    intake:{contract:address('7'),has:async()=>assert.fail('a release never consults the wallet intake')},...options,
-   env:{GITHUB_RUN_ID:'1',GITHUB_EVENT_NAME:eventName,GITHUB_EVENT_PATH:eventPath}})).then(()=>null,error=>String(error.message).split('\n')[0]),
+   env:{GITHUB_RUN_ID:'1',GITHUB_EVENT_NAME:eventName,GITHUB_EVENT_PATH:eventPath,...options.env}})).then(()=>null,error=>String(error.message).split('\n')[0]),
   select:(eventName='schedule',event={})=>quiet(()=>selectOpenClaim({problem,eventName,event,github,
    readEvidence:async name=>structuredClone(files.get(name)??null)})),
   // Move the last failed release attempt, and the report's last save, into the past.
@@ -1575,4 +1575,45 @@ test('only a refusal for the sha counts as a write conflict',()=>{
  for(const message of ['GitHub 404','GitHub 403','GitHub 500','GitHub 4090','fetch failed','409'])
   assert.equal(evidenceWriteConflict(Error(message)),false,message);
  assert.equal(evidenceWriteConflict(undefined),false);
+});
+
+test('a switch-off release uploads the same report bytes as the worker before short receipts',async t=>{
+ t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-12-12T12:00:00Z')});
+ const w=await releaseWorld({pr:CLOSED,strict:true});t.after(w.cleanup);
+ const seen=uploads(w);
+ assert.equal(await w.run({env:{OPEN_WORKER_SHORT_RECEIPTS:'off'}}),null);
+ // Digest of the actual evidence PUT body from the previous worker on this fixed clock.
+ const bytes=putsOf(seen,w.file).at(-1).bytes;
+ assert.equal(digest(bytes),'4e506f73fd0f26afb5a3b47c36503e7519eeeaa654f70eeda5ed8d6bf56b4dff');
+});
+
+test('the elapsed impact drain verifies its own report stage and honors the track receipt switch',async()=>{
+ for(const value of ['off','true']){
+  const {problem,candidate,report,entry,evidenceJSON}=await registeredClaim(),{id}=candidate,d=problem.deployment;
+  const file='reports/'+id+'.json',impactHash='0x'+hash('3');
+  report.status=entry.status='credited';
+  entry.needsResume=true;
+  report.transactions['impact-r0']={hash:impactHash};
+  const files=new Map([['index.json',{entries:[entry]}],[file,report]]);
+  const record={evidence:JSON.parse(evidenceJSON),digest:digest(evidenceJSON),status:'credited',
+   credited_points:'100',impact_reserve:'0',reserve_settled:true,reserve_returned:'0'};
+  const impact={status:'settled',round:0,eligible:[],downstream:id,source_digest:record.digest,budget:'0',returned_points:'0'};
+  const reads=[];
+  const settled=await drainElapsedCreditedImpacts({problem,env:{OPEN_WORKER_SHORT_RECEIPTS:value},syncComments:false,
+   getFile:async name=>({data:structuredClone(files.get(name))}),putFile:async(name,data)=>files.set(name,structuredClone(data)),
+   native:async method=>({get:record,get_impact:impact,get_points:'100'})[method],
+   executor:{getTransaction:async({hash})=>{
+    reads.push(hash);
+    return {hash,from_address:d.executor,to_address:d.contract,statusName:'FINALIZED',result:6,result_name:'MAJORITY_AGREE',
+     leader_only:false,data:{calldata:{raw:[...abi.calldata.encode({method:'review_impact',args:[id,0]})]}},
+     consensus_data:{leader_receipt:[{execution_result:'SUCCESS'}],validators:[{mode:'validator',vote:'agree',execution_result:'SUCCESS'}]}};
+   }}});
+  assert.deepEqual(settled,[id]);
+  assert.deepEqual(reads,[impactHash]);
+  const stage=files.get(file).transactions['impact-r0'];
+  assert.equal(stage.hash,impactHash);
+  assert.equal(stage.receipt.hash,impactHash);
+  assert.equal(stage.receipt.form,value==='true'?'short-v1':undefined);
+  assert.equal(Boolean(stage.receipt.data),value==='off');
+ }
 });
