@@ -15,7 +15,10 @@ export const PREVERIFY_REJECTION_DOMAIN='Open Mathematics open research preverif
 export const PREVERIFY_FILE='preverify.json';
 export const MAX_PREVERIFY_BYTES=524288;
 export const preverifyArtifactName=id=>`open-preverify-${id}`;
-// A scheduled sweep names no claim in its run title, so it leaves this marker for the claim it took.
+// The triggers that run the sweep: the schedule, and the end of a worker run (GitHub
+// starts scheduled runs on these repositories only a few times a day).
+export const PREVERIFY_SWEEP_EVENTS=Object.freeze(['schedule','workflow_run']);
+// A sweep names no claim in its run title, so it leaves this marker for the claim it took.
 export const preverifyStartedName=id=>`open-preverify-started-${id}`;
 
 const REJECTION_FIELDS=['version','id','claim_digest','worker_commit','repository','contract','pr','head',
@@ -206,7 +209,7 @@ export async function listPreverifyInFlight({github,now=Date.now,maxAgeMs=PREVER
    if(!run||typeof run.status!=='string'||run.status==='completed'||typeof run.display_title!=='string')continue;
    // Only a sweep that is running can have uploaded its marker. A sweep tick may wait a
    // long time behind the previous one, so its age counts from the marker, not from here.
-   if(run.event==='schedule'){if(run.status==='in_progress'&&Number.isSafeInteger(run.id)&&run.id>0)sweeps.add(run.id);continue;}
+   if(PREVERIFY_SWEEP_EVENTS.includes(run.event)){if(run.status==='in_progress'&&Number.isSafeInteger(run.id)&&run.id>0)sweeps.add(run.id);continue;}
    const created=Date.parse(run.created_at);
    if(!Number.isFinite(created))continue;
    if(now()-created>maxAgeMs)continue;
