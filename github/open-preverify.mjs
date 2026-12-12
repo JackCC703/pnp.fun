@@ -14,14 +14,33 @@ import {verifyOpenCheckout} from '../src/open-research.mjs';
 import {readEvidenceFile} from './evidence-file.mjs';
 import {openBuildPlan} from './open-build-plan.mjs';
 import {MAX_COMMENT_PAGES,MAX_OPEN_PR_PAGES,listOpenPullRequests,loadWorkflowOpenProblem,openIndexScope,positiveId,pullRequestComments,readOpenClaimComment,requestPages,requireClaimAuthor,withChainPolicyGrace} from './open-select.mjs';
-import {fetchVerifiedPreverifyArtifact,listPreverifyArtifacts,signPreverifyRejection,PREVERIFY_FILE} from './preverify-cache.mjs';
+import {fetchVerifiedPreverifyArtifact,listPreverifyArtifactState,listPreverifyArtifacts,preverifyPendingReader,signPreverifyRejection,PREVERIFY_FILE} from './preverify-cache.mjs';
 import {redactStudioSecrets,verifierRun} from './open-worker.mjs';
 import {clientFor} from './runtime.mjs';
+import {openClaimStillMergeable} from '../src/canonical-ancestor.mjs';
 import {withStudioBatchPacing} from './batch-studio-client.mjs';
 
 const PROTOCOL_ROOT=process.env.OPEN_MATH_VERIFIER_DIR||fileURLToPath(new URL('../',import.meta.url));
 const DEFAULT_PLAN='/tmp/open-preverify-plan.json';
 const MAX_SCAN=200;
+const DEFAULT_STARTED='/tmp/open-preverify-started/started.json';
+// A sweep asks Studio about at most this many unverified claims, so signed claims that
+// were never funded cannot make one tick expensive.
+export const MAX_SWEEP_FUNDING_CHECKS=20;
+export const MAX_SWEEP_SLOTS=8;
+// Pull requests whose comments the queue listing did not carry cost one request each.
+export const MAX_SWEEP_COMMENT_READS=20;
+// The sweep's schedule: the start of its window over the unverified claims moves once per tick.
+export const SWEEP_TICK_MS=15*60_000;
+
+/** The slot of a scheduled sweep job and how many slots run: {slot,slots}. Anything unreadable is one slot. */
+export function sweepSlot(env={}){
+ const whole=value=>/^(0|[1-9][0-9]?)$/.test(String(value??''))?Number(value):NaN;
+ const slots=whole(env.PREVERIFY_SWEEP_SLOTS),slot=whole(env.PREVERIFY_SWEEP_SLOT);
+ if(!(slots>=1)||!(slot>=0&&slot<slots))return {slot:0,slots:1};
+ // Jobs past the limit keep their index and match no claim, instead of all taking slot 0.
+ return {slot,slots:Math.min(slots,MAX_SWEEP_SLOTS)};
+}
 const oldest=(a,b)=>Date.parse(a.created_at)-Date.parse(b.created_at)||a.id-b.id;
 // Any recorded outcome means the worker already owns this claim.
 const blocked=entry=>['invalid','expired','rejected','credited','dependency-audit-pending'].includes(entry.status);
@@ -42,6 +61,74 @@ async function readCandidate({github,problem,comment,commentId}){
  return openOnClaim(pr,item.claim,d.branch)?{candidate:item,pr}:null;
 }
 
+/**
+ * The scheduled sweep: a funded claim that has no pre-verification result and no run,
+ * so a claim whose own run never produced one (wallet funded late, a failed or cancelled
+ * run, an artifact past its retention) does not have to be built under the executor
+ * lock. Slots split claims by comment id, so two slots never take the same one.
+ *
+ * A claim is taken once per marker lifetime (one day): a sweep that left no result is
+ * not repeated, and the worker reports that claim on its own turn. A claim the worker
+ * would not select (base too far behind, slug taken) is not taken either.
+ *
+ * The cost is bounded: the queue listing, one artifact page per 100 artifacts, one run
+ * list, at most MAX_SWEEP_COMMENT_READS comment reads, then at most
+ * MAX_SWEEP_FUNDING_CHECKS Studio reads, three or four reads for each funded claim and
+ * the confirmation of the one taken. When more unverified claims wait than one tick may
+ * ask about, the window over them starts one step further each tick, so claims that
+ * were signed and never funded cannot hold the head of the line.
+ */
+export async function sweepPreverifyCandidate({github,problem,entries,readEvidence,intake,slot=0,slots=1,
+ state=listPreverifyArtifactState,pending=preverifyPendingReader({github,markers:async()=>new Set()}),
+ mergeable=openClaimStillMergeable,now=Date.now,log=console}){
+ const d=problem.deployment;
+ if(!(slot<slots)){log.log(`Sweep: slot ${slot} is past the limit of ${slots}; nothing to do.`);return null;}
+ const known=await state({github});
+ if(!known){log.log('Sweep: the artifact list could not be read; nothing selected this time.');return null;}
+ const prs=await listOpenPullRequests(github,d.branch,MAX_OPEN_PR_PAGES);
+ if(!prs)throw Error('Malformed PR queue');
+ const waiting=[];
+ let commentReads=0,skippedReads=0;
+ for(const item of prs.sort(oldest)){
+  // The listing already carries what a full read would refuse: closed, draft, conflicting or another base.
+  if(item.state!=='open'||item.draft===true||item.mergeable===false||item.base?.ref!==d.branch)continue;
+  if(!Array.isArray(item._inlineComments)&&++commentReads>MAX_SWEEP_COMMENT_READS){skippedReads++;continue;}
+  const comments=await pullRequestComments(github,item,MAX_COMMENT_PAGES);
+  if(!comments)throw Error('Malformed comment queue');
+  for(const comment of comments.sort(oldest)){
+   if(typeof comment?.body!=='string'||!comment.body.startsWith('Open-Mathematics-Claim: '))continue;
+   let parsed;
+   try{parsed=await readOpenClaimComment({comment,problem,commentId:comment.id});}catch{continue;}
+   if(parsed.commentId%slots!==slot)continue;
+   // A result, an earlier sweep or an index entry means this claim needs nothing here;
+   // a moved head means it can never run.
+   if(known.verified.has(parsed.id)||known.attempted.has(parsed.id)||entries.some(e=>e.id===parsed.id))continue;
+   if(typeof item.head?.sha==='string'&&item.head.sha!==parsed.claim.head)continue;
+   waiting.push({item,comment,parsed});
+  }
+ }
+ if(skippedReads)log.log(`Sweep: ${skippedReads} pull requests were left out because their comments need a request each.`);
+ const window=Math.min(waiting.length,MAX_SWEEP_FUNDING_CHECKS);
+ const start=waiting.length>window?(Math.floor(now()/SWEEP_TICK_MS)*window)%waiting.length:0;
+ let canonicalHead;
+ for(let step=0;step<window;step++){
+  const {item,comment,parsed}=waiting[(start+step)%waiting.length];
+  // A run named for this claim or its pull request is already verifying it. Other sweep
+  // slots take other comment ids, so their markers are not read here.
+  if(await pending(parsed)===true)continue;
+  if(!await intake.has(parsed))continue;
+  const pr=await github.pr(item.number);
+  if(!openOnClaim(pr,parsed.claim,d.branch))continue;
+  try{requireClaimAuthor(parsed,comment,pr,d);}catch{continue;}
+  canonicalHead??=await github.branchHead(d.branch);
+  if(!(await mergeable({github,claim:parsed.claim,pr,canonicalHead})).ok)continue;
+  if(!await needsPreverify({github,problem,candidate:parsed,authorId:pr.user.id,entries,readEvidence}))continue;
+  return {candidate:parsed,authorId:pr.user.id,sweep:true};
+ }
+ if(waiting.length)log.log(`Sweep: asked about ${window} of ${waiting.length} unverified claims; none can be taken now.`);
+ return null;
+}
+
 /** Fresh work only: a saved attestation, terminal entry or valid cached result needs nothing. */
 async function needsPreverify({github,problem,candidate,authorId,entries,readEvidence,checkCache=true}){
  if(entries.some(e=>e.id===candidate.id&&blocked(e)))return false;
@@ -52,7 +139,7 @@ async function needsPreverify({github,problem,candidate,authorId,entries,readEvi
 }
 
 export async function resolvePreverifyCandidate({github,problem,env=process.env,event={},eventName=env.GITHUB_EVENT_NAME,
- readEvidence,intake,wait=delay}){
+ readEvidence,intake,wait=delay,sweep={}}){
  const d=problem.deployment;
  let commentId,poll=false;
  if(env.COMMENT_ID){
@@ -65,11 +152,13 @@ export async function resolvePreverifyCandidate({github,problem,env=process.env,
   else if(body.startsWith('Open-Mathematics-Claim: '))commentId=event.comment?.id;
   else return null;
   poll=true;
- }else if(env.PREVERIFY_OFFSET===undefined||env.PREVERIFY_OFFSET===''||!/^(0|[1-9][0-9]?)$/.test(env.PREVERIFY_OFFSET)){
+ }else if(eventName!=='schedule'&&(env.PREVERIFY_OFFSET===undefined||env.PREVERIFY_OFFSET===''||!/^(0|[1-9][0-9]?)$/.test(env.PREVERIFY_OFFSET))){
   return null;
  }
  const index=await readEvidence('index.json');
  const entries=(Array.isArray(index?.entries)?index.entries:[]).filter(e=>e&&openIndexScope(e,d));
+ if(commentId===undefined&&eventName==='schedule')
+  return sweepPreverifyCandidate({github,problem,entries,readEvidence,intake,...sweepSlot(env),...sweep});
  if(commentId!==undefined){
   if(!positiveId(commentId))return null;
   let comment;
@@ -121,14 +210,20 @@ function output(env,text){
  fs.appendFileSync(env.GITHUB_OUTPUT,text);
 }
 
-export async function prepare({env=process.env,github,problem,event,readEvidence,intake,buildPlan=openBuildPlan,wait}={}){
- const selected=await resolvePreverifyCandidate({github,problem,env,event,readEvidence,intake,wait});
+export async function prepare({env=process.env,github,problem,event,readEvidence,intake,buildPlan=openBuildPlan,wait,sweep}={}){
+ const selected=await resolvePreverifyCandidate({github,problem,env,event,readEvidence,intake,wait,sweep});
  if(!selected){output(env,'ready=false\n');return null;}
  const {candidate,authorId}=selected;
  const plan=await buildPlan({github,problem,candidate});
  const needsLean=plan.needs_lean!==false,needsRatchet=plan.needs_ratchet===true;
  fs.writeFileSync(env.PREVERIFY_PLAN_FILE||DEFAULT_PLAN,JSON.stringify({candidate,authorId}),{mode:0o600});
- output(env,`ready=true\nid=${candidate.id}\ncomment_id=${candidate.commentId}\nneeds_lean=${needsLean}\nneeds_ratchet=${needsRatchet}\n`);
+ if(selected.sweep===true){
+  // Uploaded as `open-preverify-started-<id>`: the worker reads it to see which claim this run took.
+  const started=env.PREVERIFY_STARTED_FILE||DEFAULT_STARTED;
+  fs.mkdirSync(path.dirname(started),{recursive:true});
+  fs.writeFileSync(started,JSON.stringify({version:1,id:candidate.id,comment_id:candidate.commentId}));
+ }
+ output(env,`ready=true\nid=${candidate.id}\ncomment_id=${candidate.commentId}\nneeds_lean=${needsLean}\nneeds_ratchet=${needsRatchet}\nsweep=${selected.sweep===true}\n`);
  return selected;
 }
 

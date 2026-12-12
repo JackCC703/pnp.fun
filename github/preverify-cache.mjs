@@ -15,6 +15,8 @@ export const PREVERIFY_REJECTION_DOMAIN='Open Mathematics open research preverif
 export const PREVERIFY_FILE='preverify.json';
 export const MAX_PREVERIFY_BYTES=524288;
 export const preverifyArtifactName=id=>`open-preverify-${id}`;
+// A scheduled sweep names no claim in its run title, so it leaves this marker for the claim it took.
+export const preverifyStartedName=id=>`open-preverify-started-${id}`;
 
 const REJECTION_FIELDS=['version','id','claim_digest','worker_commit','repository','contract','pr','head',
  'comment_id','comment_created_at','github_author_id','code','error'];
@@ -134,6 +136,30 @@ export async function listPreverifyArtifacts({github,id}){
  }catch{return [];}
 }
 
+/**
+ * What the repository's artifact list says about pre-verification: `verified` holds the
+ * contribution ids with a live result, `attempted` the ids a sweep already took (its
+ * marker lives one day). One request per 100 artifacts instead of one per queued claim.
+ * Only a first filter for the sweep, which confirms its pick by name. Null when unreadable.
+ */
+export async function listPreverifyArtifactState({github,maxPages=30}){
+ const verified=new Set(),attempted=new Set(),prefix=preverifyArtifactName(''),started=preverifyStartedName('');
+ try{
+  for(let page=1;page<=maxPages;page++){
+   const listed=await github.request(`/actions/artifacts?per_page=100&page=${page}`);
+   if(!Array.isArray(listed?.artifacts))return null;
+   for(const a of listed.artifacts){
+    if(!a||typeof a.name!=='string'||a.expired===true||!a.name.startsWith(prefix))continue;
+    if(a.name.startsWith(started))attempted.add(a.name.slice(started.length));
+    else verified.add(a.name.slice(prefix.length));
+   }
+   if(listed.artifacts.length<100)break;
+  }
+  return {verified,attempted};
+ }catch{return null;}
+}
+export const listPreverifiedIds=async options=>(await listPreverifyArtifactState(options))?.verified??null;
+
 export async function fetchVerifiedPreverifyArtifact({github,problem,candidate,authorId,token=process.env.GITHUB_TOKEN,fetchImpl=globalThis.fetch}){
  try{
   if(!candidate?.id||!candidate.claim||typeof fetchImpl!=='function')return null;
@@ -172,12 +198,15 @@ const PREVERIFY_RUN_NAME=/^Open research pre-verification (PR|comment) ([1-9][0-
  * Never throws; `ok:false` means the list could not be read.
  */
 export async function listPreverifyInFlight({github,now=Date.now,maxAgeMs=PREVERIFY_RUN_MAX_AGE_MS,queuedMaxAgeMs=PREVERIFY_QUEUED_MAX_AGE_MS}){
- const prs=new Map(),comments=new Set();
+ const prs=new Map(),comments=new Set(),sweeps=new Set();
  try{
   const listed=await github.request(`/actions/workflows/${PREVERIFY_WORKFLOW_FILE}/runs?per_page=100`);
-  if(!Array.isArray(listed?.workflow_runs))return {prs,comments,ok:false};
+  if(!Array.isArray(listed?.workflow_runs))return {prs,comments,sweeps,ok:false};
   for(const run of listed.workflow_runs){
    if(!run||typeof run.status!=='string'||run.status==='completed'||typeof run.display_title!=='string')continue;
+   // Only a sweep that is running can have uploaded its marker. A sweep tick may wait a
+   // long time behind the previous one, so its age counts from the marker, not from here.
+   if(run.event==='schedule'){if(run.status==='in_progress'&&Number.isSafeInteger(run.id)&&run.id>0)sweeps.add(run.id);continue;}
    const created=Date.parse(run.created_at);
    if(!Number.isFinite(created))continue;
    if(now()-created>maxAgeMs)continue;
@@ -194,34 +223,62 @@ export async function listPreverifyInFlight({github,now=Date.now,maxAgeMs=PREVER
    if(!prs.has(number))prs.set(number,new Set());
    prs.get(number).add(run.actor.id);
   }
-  return {prs,comments,ok:true};
- }catch{return {prs:new Map(),comments:new Set(),ok:false};}
+  return {prs,comments,sweeps,ok:true};
+ }catch{return {prs:new Map(),comments:new Set(),sweeps:new Set(),ok:false};}
+}
+
+/**
+ * The contribution ids the running sweeps in `runs` took: one request per run, read
+ * from that run's own artifacts. A marker older than `maxAgeMs` holds nothing, so a
+ * stuck sweep stops holding its claim. Never throws; a run that cannot be read adds
+ * nothing, so the worker builds as before.
+ */
+export async function sweepMarkers({github,runs,now=Date.now,maxAgeMs=PREVERIFY_RUN_MAX_AGE_MS}){
+ const ids=new Set(),started=preverifyStartedName('');
+ for(const run of runs??[]){
+  try{
+   const listed=await github.request(`/actions/runs/${run}/artifacts?per_page=100`);
+   for(const a of Array.isArray(listed?.artifacts)?listed.artifacts:[]){
+    if(!a||typeof a.name!=='string'||a.expired===true||!a.name.startsWith(started))continue;
+    const created=Date.parse(a.created_at);
+    if(Number.isFinite(created)&&now()-created<=maxAgeMs)ids.add(a.name.slice(started.length));
+   }
+  }catch{}
+ }
+ return ids;
 }
 
 /**
  * candidate -> true while a pre-verification run for it is queued or running, false
  * when none is, null when that could not be read. Claim and wake comments must come
- * from the pull request's author, so only that author's runs count. The run list is
- * read at most once per `ttlMs`; a pull request's author is read once.
+ * from the pull request's author, so only that author's runs count. A scheduled sweep
+ * counts for the claim whose marker it uploaded. The run list is read at most once per
+ * `ttlMs`, and so are the markers of the sweeps that are running; a pull request's
+ * author is read once.
  */
-export function preverifyPendingReader({github,ttlMs=25_000,now=Date.now,list=listPreverifyInFlight}){
- let readAt=-Infinity,inFlight=null;
+export function preverifyPendingReader({github,ttlMs=25_000,now=Date.now,list=listPreverifyInFlight,markers=sweepMarkers}){
+ let readAt=-Infinity,inFlight=null,taken=null;
  const authors=new Map();
  return async function preverifyPending(candidate){
   try{
    const pr=candidate?.claim?.pr;
    if(!Number.isSafeInteger(pr)||pr<=0)return false;
-   if(now()-readAt>=ttlMs){inFlight=await list({github});readAt=now();}
+   if(now()-readAt>=ttlMs){inFlight=await list({github});readAt=now();taken=null;}
    if(inFlight?.ok!==true)return null;
    if(inFlight.comments.has(Number(candidate.commentId)))return true;
    const actors=inFlight.prs.get(pr);
-   if(!actors?.size)return false;
-   if(!authors.has(pr)){
-    const author=(await github.pr(pr))?.user?.id;
-    if(!Number.isSafeInteger(author))return null;
-    authors.set(pr,author);
+   if(actors?.size){
+    if(!authors.has(pr)){
+     const author=(await github.pr(pr))?.user?.id;
+     if(!Number.isSafeInteger(author))return null;
+     authors.set(pr,author);
+    }
+    if(actors.has(authors.get(pr)))return true;
    }
-   return actors.has(authors.get(pr));
+   // A scheduled sweep is read only while one is running, so a quiet track pays nothing.
+   if(!inFlight.sweeps?.size)return false;
+   taken??=await markers({github,runs:inFlight.sweeps,now});
+   return taken.has(candidate.id);
   }catch{return null;}
  };
 }

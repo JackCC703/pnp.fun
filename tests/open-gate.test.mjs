@@ -143,12 +143,19 @@ test('the limit comes from a repository variable: empty keeps the default, 0/off
  assert.equal(gateWaitingLimit(' 2 ',4),2);
 });
 
-test('the count is one request for runs that wait on the lock, and never throws',async()=>{
+test('the count is one request for the newest runs that wait on the lock, and never throws',async()=>{
+ const NOW=Date.parse('2026-12-12T12:00:00Z');
  const paths=[];
  const github=answer=>({request:async path=>{paths.push(path);if(answer instanceof Error)throw answer;return answer;}});
- assert.equal(await countWaitingWorkerRuns(github({total_count:37,workflow_runs:[{}]})),37);
- assert.deepEqual(paths,['/actions/workflows/research.yml/runs?status=pending&per_page=1']);
- assert.equal(await countWaitingWorkerRuns(github({total_count:0,workflow_runs:[]})),0);
- for(const bad of [Error('GitHub 502'),null,{},{total_count:'37'},{total_count:-1},[]])
-  assert.equal(await countWaitingWorkerRuns(github(bad)),null);
+ const waiting=(...hoursAgo)=>hoursAgo.map(h=>({created_at:new Date(NOW-h*3_600_000).toISOString()}));
+ const count=(answer,limit)=>countWaitingWorkerRuns(github(answer),{limit,now:()=>NOW});
+ assert.equal(await count({total_count:37,workflow_runs:waiting(0.1,0.5,1,2)},4),37);
+ assert.deepEqual(paths,['/actions/workflows/research.yml/runs?status=pending&per_page=4']);
+ assert.equal(await count({total_count:0,workflow_runs:[]},4),0);
+ assert.equal(await count({total_count:2,workflow_runs:waiting(1,2)},4),2);
+ // Runs that have waited more than a day are no sign that the queue moves: they do not count.
+ assert.equal(await count({total_count:100,workflow_runs:waiting(1,2,25,30)},4),2);
+ assert.equal(await count({total_count:100,workflow_runs:waiting(25,26,27,28)},4),0);
+ for(const bad of [Error('GitHub 502'),null,{},{total_count:'37'},{total_count:-1},[],{total_count:3}])
+  assert.equal(await count(bad,4),null);
 });

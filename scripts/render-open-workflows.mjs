@@ -288,6 +288,9 @@ on:
         description: 0-based index into unverified funded queue (0..99)
         required: false
         type: string
+  # Sweep: pre-verifies the oldest funded claim that has no result and no run.
+  schedule:
+    - cron: '4-59/15 * * * *'
 permissions:
   actions: read
   contents: read${v7?'\n  packages: read':''}
@@ -296,10 +299,17 @@ jobs:
     if: >-
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'schedule' && !contains(fromJSON('["0","off","false"]'), vars.OPEN_PREVERIFY_SWEEP)) ||
       (github.event.action == 'created' && github.event.issue.pull_request && (startsWith(github.event.comment.body, 'Open-Mathematics-Claim: ') || startsWith(github.event.comment.body, 'Open-Mathematics-Process: '))))
     environment: protocol
+    # One job for every trigger except the sweep, which runs one job per slot.
+    strategy:
+      fail-fast: false
+      matrix:
+        slot: \${{ fromJSON(github.event_name == 'schedule' && vars.OPEN_PREVERIFY_SWEEP_SLOTS || '[0]') }}
     concurrency:
-      group: open-preverify-\${{ github.event.issue.number || inputs.comment_id || format('batch-{0}-{1}', inputs.preverify_offset, github.run_id) }}
+      # A sweep slot runs one claim at a time; a later tick waits for it.
+      group: open-preverify-\${{ github.event.issue.number || inputs.comment_id || github.event_name == 'schedule' && format('sweep-{0}', matrix.slot) || format('batch-{0}-{1}', inputs.preverify_offset, github.run_id) }}
       cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: ${v7?55:40}
@@ -317,6 +327,15 @@ ${checkouts}      - name: Select a funded claim for pre-verification
           GITHUB_TOKEN: \${{ github.token }}${studioKey}
           COMMENT_ID: \${{ inputs.comment_id || '' }}
           PREVERIFY_OFFSET: \${{ inputs.preverify_offset || '' }}
+          PREVERIFY_SWEEP_SLOT: \${{ strategy.job-index }}
+          PREVERIFY_SWEEP_SLOTS: \${{ strategy.job-total }}
+      - name: Mark the claim this sweep took
+        if: steps.prepare.outputs.ready == 'true' && steps.prepare.outputs.sweep == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: open-preverify-started-\${{ steps.prepare.outputs.id }}
+          path: /tmp/open-preverify-started/started.json
+          retention-days: 1
 ${ratchetOnly?'':`${freeDisk("steps.prepare.outputs.ready == 'true' && steps.prepare.outputs.needs_lean == 'true'")}      - name: Build or pull pinned isolated Lean image
         if: steps.prepare.outputs.ready == 'true' && steps.prepare.outputs.needs_lean == 'true'
         run: bash ${buildScript}${buildEnv}
