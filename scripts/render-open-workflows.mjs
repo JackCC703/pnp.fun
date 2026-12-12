@@ -299,7 +299,7 @@ jobs:
     if: >-
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'schedule' && vars.OPEN_PREVERIFY_SWEEP != '0') ||
+      (github.event_name == 'schedule' && !contains(fromJSON('["0","off","false"]'), vars.OPEN_PREVERIFY_SWEEP)) ||
       (github.event.action == 'created' && github.event.issue.pull_request && (startsWith(github.event.comment.body, 'Open-Mathematics-Claim: ') || startsWith(github.event.comment.body, 'Open-Mathematics-Process: '))))
     environment: protocol
     # One job for every trigger except the sweep, which runs one job per slot.

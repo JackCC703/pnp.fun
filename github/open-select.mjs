@@ -878,13 +878,26 @@ export function gateWaitingLimit(raw,fallback){
  * Worker runs whose `process` job waits for the executor lock: GitHub reports exactly
  * those as `pending`. One request. Never throws; null means the count could not be read.
  */
-export async function countWaitingWorkerRuns(github){
+// A run that has waited longer than this is not counted: the cap exists because runs
+// ahead will take the claim, and a run stuck this long is no evidence that one will.
+export const GATE_WAITING_MAX_AGE_MS=24*60*60_000;
+/**
+ * How many worker runs wait for the executor lock, for a caller that asks whether at
+ * least `limit` do. One request: the newest `limit` waiting runs. When all of them are
+ * recent the answer is the total; otherwise only the recent ones count. Null when unreadable.
+ */
+export async function countWaitingWorkerRuns(github,{limit=1,now=Date.now,maxAgeMs=GATE_WAITING_MAX_AGE_MS}={}){
  try{
-  const listed=await github.request(`/actions/workflows/${RESEARCH_WORKFLOW_FILE}/runs?status=pending&per_page=1`);
-  return Number.isSafeInteger(listed?.total_count)&&listed.total_count>=0?listed.total_count:null;
+  const size=Math.min(100,Math.max(1,limit));
+  const listed=await github.request(`/actions/workflows/${RESEARCH_WORKFLOW_FILE}/runs?status=pending&per_page=${size}`);
+  if(!Number.isSafeInteger(listed?.total_count)||listed.total_count<0||!Array.isArray(listed.workflow_runs))return null;
+  const recent=listed.workflow_runs.filter(run=>{
+   const created=Date.parse(run?.created_at);
+   return Number.isFinite(created)&&now()-created<=maxAgeMs;
+  }).length;
+  return recent>=size?Math.max(listed.total_count,recent):recent;
  }catch{return null;}
 }
-
 const retryComment=event=>/^Open-Mathematics-Retry: /.test(String(event?.comment?.body??''));
 
 /**
@@ -898,7 +911,7 @@ const retryComment=event=>/^Open-Mathematics-Retry: /.test(String(event?.comment
 export async function openGateDecision({eventName,event={},selectQueued,waitingRuns=async()=>null,maxWaiting=0,scheduleMaxWaiting=0}){
  const covered=async limit=>{
   if(!(limit>0))return null;
-  const waiting=await waitingRuns();
+  const waiting=await waitingRuns(limit);
   return Number.isSafeInteger(waiting)&&waiting>=limit?waiting:null;
  };
  if(eventName==='schedule'){
@@ -922,7 +935,7 @@ async function main(){
   let decision={work:true};
   if(limit>0&&process.env.GITHUB_REPOSITORY&&process.env.GITHUB_TOKEN){
    const github=new GitHub({repository:process.env.GITHUB_REPOSITORY,token:process.env.GITHUB_TOKEN});
-   decision=await openGateDecision({eventName:'schedule',waitingRuns:()=>countWaitingWorkerRuns(github),scheduleMaxWaiting:limit});
+   decision=await openGateDecision({eventName:'schedule',waitingRuns:limit=>countWaitingWorkerRuns(github,{limit}),scheduleMaxWaiting:limit});
   }
   fs.appendFileSync(process.env.GITHUB_OUTPUT,`work=${decision.work?'true':'false'}\n`);
   console.log(decision.work?'Gate: this scheduled run queues for the executor.':
@@ -953,7 +966,7 @@ async function main(){
  if(gate){
   const maxWaiting=gateWaitingLimit(process.env.OPEN_GATE_MAX_WAITING,GATE_MAX_WAITING);
   const decision=await openGateDecision({eventName:trigger.eventName,event:trigger.event,selectQueued,
-   waitingRuns:()=>countWaitingWorkerRuns(github),maxWaiting});
+   waitingRuns:limit=>countWaitingWorkerRuns(github,{limit}),maxWaiting});
   fs.appendFileSync(process.env.GITHUB_OUTPUT,`work=${decision.work?'true':'false'}\n`);
   console.log(decision.work?`Gate: work found (${decision.reason}); queueing for the executor.`:
    decision.reason==='executor queue covered'?

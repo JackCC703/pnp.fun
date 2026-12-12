@@ -7,8 +7,8 @@ import os from 'node:os';
 import path from 'node:path';
 import {privateKeyToAccount} from 'viem/accounts';
 import {digest,message} from '../src/security.mjs';
-import {MAX_SWEEP_FUNDING_CHECKS,prepare,resolvePreverifyCandidate,sweepPreverifyCandidate,sweepSlot} from '../github/open-preverify.mjs';
-import {listPreverifiedIds,listPreverifyInFlight,preverifyArtifactName,preverifyPendingReader,preverifyStartedName,sweepTook} from '../github/preverify-cache.mjs';
+import {MAX_SWEEP_COMMENT_READS,MAX_SWEEP_FUNDING_CHECKS,SWEEP_TICK_MS,prepare,resolvePreverifyCandidate,sweepPreverifyCandidate,sweepSlot} from '../github/open-preverify.mjs';
+import {listPreverifiedIds,listPreverifyArtifactState,listPreverifyInFlight,preverifyArtifactName,preverifyPendingReader,preverifyStartedName,sweepMarkers,PREVERIFY_RUN_MAX_AGE_MS} from '../github/preverify-cache.mjs';
 
 const WALLET=privateKeyToAccount('0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d');
 const REPO='MuncleUscles/verified-ethereum';
@@ -52,6 +52,7 @@ async function queue(n,{head={},listedHead={},conflicting=[],draft=[]}={}){
   }))}}};},
   pr:async number=>{calls.rest.push('/pulls/'+number);return {number,state:'open',merged:false,draft:false,mergeable:true,user:{id:AUTHOR},
    head:{sha:listedHead[number]||HEAD},base:{ref:'research',sha:BASE,repo:{full_name:REPO}}};},
+  branchHead:async branch=>{calls.rest.push('/branches/'+branch);return BASE;},
   request:async url=>{calls.rest.push(url);
    if(url.startsWith('/actions/artifacts?name='))return {total_count:0,artifacts:[]};
    throw Error('Unexpected request '+url);},
@@ -59,15 +60,16 @@ async function queue(n,{head={},listedHead={},conflicting=[],draft=[]}={}){
  return {claims,github,calls};
 }
 
+const known=(verified=[],attempted=[])=>async()=>({verified:new Set(verified),attempted:new Set(attempted)});
 const sweep=(q,options={})=>sweepPreverifyCandidate({github:q.github,problem:problemFixture(),entries:[],readEvidence:async()=>null,
- intake:{has:async()=>true},verified:async()=>new Set(),pending:async()=>false,log:silent,...options});
+ intake:{has:async()=>true},state:known(),pending:async()=>false,mergeable:async()=>({ok:true}),now:()=>0,log:silent,...options});
 
 test('the sweep takes the oldest funded claim that has no result, no run and no index entry',async()=>{
  const q=await queue(6,{head:{4:'e'.repeat(40)},conflicting:[5]});
  const [c1,c2,c3]=q.claims;
  const funded=[];
  const picked=await sweep(q,{
-  verified:async()=>new Set([c1.id]),                       // 1 already has a result
+  state:known([c1.id]),                                    // 1 already has a result
   entries:[{id:c2.id,status:'verifying'}],                 // 2 belongs to the worker
   pending:async claim=>claim.commentId===c3.commentId,     // 3 has a run in flight
   intake:{has:async claim=>{funded.push(claim.commentId);return true;}},
@@ -95,6 +97,64 @@ test('one tick stops after a bounded number of unfunded claims',async()=>{
  assert.equal(await sweep(q,{intake:{has:async()=>{asked++;return false;}}}),null);
  assert.equal(asked,MAX_SWEEP_FUNDING_CHECKS);
  assert.equal(q.calls.rest.length,0);
+});
+
+test('unfunded claims at the head of the line do not block the claims behind them: the window moves each tick',async()=>{
+ const q=await queue(MAX_SWEEP_FUNDING_CHECKS+5);
+ const fundedId=9000+MAX_SWEEP_FUNDING_CHECKS+3;
+ const tick=n=>{const asked=[];return sweep(q,{now:()=>n*SWEEP_TICK_MS,intake:{has:async claim=>{asked.push(claim.commentId);return claim.commentId===fundedId;}}}).then(picked=>({picked,asked}));};
+ const first=await tick(0);
+ assert.equal(first.picked,null,'the first window holds only unfunded claims');
+ assert.deepEqual(first.asked,Array.from({length:MAX_SWEEP_FUNDING_CHECKS},(_,i)=>9001+i));
+ const second=await tick(1);
+ assert.equal(second.picked.candidate.commentId,fundedId);
+ assert.deepEqual(second.asked,[fundedId-2,fundedId-1,fundedId]);
+ // A queue that fits in one window is always read oldest first.
+ const small=await queue(3);
+ const order=[];
+ await sweep(small,{now:()=>7*SWEEP_TICK_MS,intake:{has:async claim=>{order.push(claim.commentId);return false;}}});
+ assert.deepEqual(order,[9001,9002,9003]);
+});
+
+test('a claim a sweep already took is not taken again while its marker lives',async()=>{
+ const q=await queue(3);
+ const [c1]=q.claims;
+ const asked=[];
+ const picked=await sweep(q,{state:known([],[c1.id]),intake:{has:async claim=>{asked.push(claim.commentId);return true;}}});
+ assert.equal(picked.candidate.commentId,9002);
+ assert.deepEqual(asked,[9002],'the attempted claim costs no Studio read');
+});
+
+test('a claim the worker would not select (base out of reach, slug taken) is not built',async()=>{
+ const q=await queue(3);
+ const checked=[];
+ const picked=await sweep(q,{mergeable:async({claim,pr,canonicalHead})=>{checked.push([claim.pr,pr.number,canonicalHead]);return {ok:claim.pr!==1,reason:'base-not-canonical'};}});
+ assert.equal(picked.candidate.commentId,9002);
+ assert.deepEqual(checked,[[1,1,BASE],[2,2,BASE]]);
+ assert.equal(q.calls.rest.filter(url=>url.startsWith('/branches/')).length,1,'the canonical head is read once per tick');
+});
+
+test('when the listing carries no comments, a tick reads the comments of a bounded number of pull requests',async()=>{
+ const n=MAX_SWEEP_COMMENT_READS+4;
+ const q=await queue(n);
+ const byPr=new Map(q.claims.map(c=>[c.pr,c]));
+ // The REST fallback: no token, so no GraphQL; pull requests come without inline comments.
+ delete q.github.token;
+ const reads=[];
+ q.github.request=async url=>{
+  if(url.startsWith('/pulls?'))return url.includes('&page=1')?q.claims.map((c,i)=>({id:5000+c.pr,number:c.pr,state:'open',draft:false,
+   created_at:new Date(Date.parse(CREATED)+i*1000).toISOString(),user:{id:AUTHOR},base:{ref:'research',sha:BASE},head:{sha:HEAD}})):[];
+  const m=url.match(/^\/issues\/(\d+)\/comments/);
+  if(m){reads.push(Number(m[1]));const c=byPr.get(Number(m[1]));
+   return url.includes('&page=1')||!url.includes('page=')?[{id:c.commentId,body:c.body,created_at:CREATED,updated_at:CREATED,
+    issue_url:`https://api.github.com/repos/${REPO}/issues/${c.pr}`,user:{id:AUTHOR}}]:[];}
+  if(url.startsWith('/actions/artifacts?name='))return {total_count:0,artifacts:[]};
+  throw Error('Unexpected request '+url);
+ };
+ const logged=[];
+ await sweep(q,{intake:{has:async()=>false},log:{log:line=>logged.push(line),warn(){}}});
+ assert.equal(new Set(reads).size,MAX_SWEEP_COMMENT_READS);
+ assert.ok(logged.some(line=>line.includes('4 pull requests were left out')),logged.join('\n'));
 });
 
 test('slots split claims by comment id, so two slots never take the same claim',async()=>{
@@ -125,7 +185,7 @@ test('a pull request whose head moved after the listing takes nothing from that 
 test('an unreadable artifact list selects nothing instead of re-verifying the whole queue',async()=>{
  const q=await queue(2);
  let asked=0;
- assert.equal(await sweep(q,{verified:async()=>null,intake:{has:async()=>{asked++;return true;}}}),null);
+ assert.equal(await sweep(q,{state:async()=>null,intake:{has:async()=>{asked++;return true;}}}),null);
  assert.equal(asked,0);
  assert.equal(q.calls.graphql,0);
 });
@@ -134,7 +194,7 @@ test('a scheduled run sweeps, and every other trigger keeps its own path',async(
  const q=await queue(2);
  const problem=problemFixture();
  const base={github:q.github,problem,readEvidence:async()=>null,intake:{has:async()=>true}};
- const options={verified:async()=>new Set(),pending:async()=>false,log:silent};
+ const options={state:known(),pending:async()=>false,mergeable:async()=>({ok:true}),now:()=>0,log:silent};
  const swept=await resolvePreverifyCandidate({...base,env:{PREVERIFY_SWEEP_SLOT:'0',PREVERIFY_SWEEP_SLOTS:'1'},eventName:'schedule',sweep:options});
  assert.equal(swept.candidate.commentId,9001);
  assert.equal(swept.sweep,true);
@@ -151,8 +211,17 @@ test('sweepSlot reads the job index and total, and anything unreadable is a sing
  assert.deepEqual(sweepSlot({PREVERIFY_SWEEP_SLOT:'2',PREVERIFY_SWEEP_SLOTS:'3'}),{slot:2,slots:3});
  assert.deepEqual(sweepSlot({PREVERIFY_SWEEP_SLOT:'0',PREVERIFY_SWEEP_SLOTS:'1'}),{slot:0,slots:1});
  for(const env of [{},{PREVERIFY_SWEEP_SLOT:'3',PREVERIFY_SWEEP_SLOTS:'3'},{PREVERIFY_SWEEP_SLOT:'0',PREVERIFY_SWEEP_SLOTS:'0'},
-  {PREVERIFY_SWEEP_SLOT:'x',PREVERIFY_SWEEP_SLOTS:'2'},{PREVERIFY_SWEEP_SLOT:'1',PREVERIFY_SWEEP_SLOTS:'9'},{PREVERIFY_SWEEP_SLOT:'-1',PREVERIFY_SWEEP_SLOTS:'2'}])
+  {PREVERIFY_SWEEP_SLOT:'x',PREVERIFY_SWEEP_SLOTS:'2'},{PREVERIFY_SWEEP_SLOT:'-1',PREVERIFY_SWEEP_SLOTS:'2'}])
   assert.deepEqual(sweepSlot(env),{slot:0,slots:1},JSON.stringify(env));
+});
+
+test('more slots than the limit: the first eight split the claims and the rest take nothing',async()=>{
+ assert.deepEqual(sweepSlot({PREVERIFY_SWEEP_SLOT:'1',PREVERIFY_SWEEP_SLOTS:'12'}),{slot:1,slots:8});
+ assert.deepEqual(sweepSlot({PREVERIFY_SWEEP_SLOT:'11',PREVERIFY_SWEEP_SLOTS:'12'}),{slot:11,slots:8});
+ const q=await queue(16);
+ assert.equal(await sweep(q,{slot:11,slots:8}),null);
+ assert.equal(q.calls.graphql,0,'a job past the limit lists nothing');
+ assert.equal((await sweep(q,{slot:1,slots:8})).candidate.commentId,9001);
 });
 
 test('prepare writes the marker file only for a sweep',async()=>{
@@ -164,7 +233,7 @@ test('prepare writes the marker file only for a sweep',async()=>{
    ...(name==='sweep'?{PREVERIFY_SWEEP_SLOT:'0',PREVERIFY_SWEEP_SLOTS:'1'}:{PREVERIFY_OFFSET:'0'})});
   const common={github:q.github,problem:problemFixture(),event:{},readEvidence:async()=>null,intake:{has:async()=>true},
    buildPlan:async()=>({needs_lean:true})};
-  await prepare({...common,env:env('sweep'),sweep:{verified:async()=>new Set(),pending:async()=>false,log:silent}});
+  await prepare({...common,env:env('sweep'),sweep:{state:known(),pending:async()=>false,mergeable:async()=>({ok:true}),now:()=>0,log:silent}});
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir,'sweep','started.json'),'utf8')),{version:1,id:q.claims[0].id,comment_id:9001});
   assert.match(fs.readFileSync(path.join(dir,'sweep.out'),'utf8'),new RegExp(`^ready=true\\nid=${q.claims[0].id}\\ncomment_id=9001\\nneeds_lean=true\\nneeds_ratchet=false\\nsweep=true\\n$`));
   await prepare({...common,env:env('offset')});
@@ -192,38 +261,59 @@ const NOW=Date.parse('2026-12-12T12:00:00Z');
 const run=(id,event,status,agoMs,title='Open research pre-verification')=>({id,event,status,display_title:title,
  created_at:new Date(NOW-agoMs).toISOString(),updated_at:new Date(NOW-agoMs).toISOString(),actor:{id:AUTHOR}});
 
-test('running sweep runs are listed by id, under the same age rules as every other pre-verification run',async()=>{
+test('running sweep runs are listed by id whatever their age, because a tick can wait long for its slot',async()=>{
  const runs=[run(11,'schedule','in_progress',10*60_000),run(12,'schedule','pending',60_000),run(13,'schedule','queued',6*60_000),
   run(14,'schedule','completed',60_000),run(15,'schedule','in_progress',41*60_000),
   run(16,'issue_comment','in_progress',60_000,'Open research pre-verification PR 7'),run(17,'workflow_dispatch','in_progress',60_000)];
  const listed=await listPreverifyInFlight({github:{request:async()=>({workflow_runs:runs})},now:()=>NOW});
  assert.equal(listed.ok,true);
- assert.deepEqual([...listed.sweeps],[11],'a sweep that waits for its slot or for a runner has uploaded no marker yet');
+ assert.deepEqual([...listed.sweeps],[11,15],'a sweep that waits for its slot or for a runner has uploaded no marker yet');
  assert.deepEqual([...listed.prs.keys()],[7]);
 });
 
 test('the worker sees the claim a running sweep took, and asks only while a sweep is running',async()=>{
- const claim={id:'pr-5-abc',commentId:9005,claim:{pr:5}};
+ const claim={id:'pr-5-abc',commentId:9005,claim:{pr:5}},other={id:'pr-6-def',commentId:9006,claim:{pr:6}};
  const requests=[];
- const github=(marker)=>({request:async url=>{requests.push(url);return {artifacts:marker?[marker]:[]};},pr:async()=>({user:{id:AUTHOR}})});
+ const marker=(id,agoMs=60_000,extra={})=>({name:preverifyStartedName(id),expired:false,created_at:new Date(NOW-agoMs).toISOString(),...extra});
+ const github=byRun=>({request:async url=>{requests.push(url);const run=Number(url.match(/^\/actions\/runs\/(\d+)\/artifacts/)?.[1]);
+  if(!run)throw Error('Unexpected request '+url);return {artifacts:byRun[run]??[]};},pr:async()=>({user:{id:AUTHOR}})});
  const list=sweeps=>async()=>({ok:true,prs:new Map(),comments:new Set(),sweeps:new Set(sweeps)});
- const marker={name:preverifyStartedName(claim.id),expired:false,workflow_run:{id:11}};
- // Marker from the running sweep: the claim is being verified.
- assert.equal(await preverifyPendingReader({github:github(marker),list:list([11])})(claim),true);
- assert.deepEqual(requests,[`/actions/artifacts?name=${encodeURIComponent(preverifyStartedName(claim.id))}&per_page=5`]);
- // Marker from a sweep that has ended (another one is running now): not held.
- assert.equal(await preverifyPendingReader({github:github(marker),list:list([12])})(claim),false);
- assert.equal(await preverifyPendingReader({github:github({...marker,expired:true}),list:list([11])})(claim),false);
- assert.equal(await preverifyPendingReader({github:github(null),list:list([11])})(claim),false);
+ const reader=(byRun,sweeps)=>preverifyPendingReader({github:github(byRun),list:list(sweeps),now:()=>NOW});
+ // Marker from the running sweep: the claim is being verified. One request per running
+ // sweep answers for every claim until the run list is read again.
+ const pending=reader({11:[marker(claim.id)]},[11]);
+ assert.equal(await pending(claim),true);
+ assert.equal(await pending(other),false);
+ assert.equal(await pending(claim),true);
+ assert.deepEqual(requests,['/actions/runs/11/artifacts?per_page=100']);
+ // The marker of a sweep that has ended is not read: only the running sweep's artifacts are.
+ assert.equal(await reader({11:[marker(claim.id)]},[12])(claim),false);
+ assert.equal(await reader({11:[marker(claim.id,60_000,{expired:true})]},[11])(claim),false);
+ assert.equal(await reader({},[11])(claim),false);
  // No sweep running: no artifact request at all.
  requests.length=0;
- assert.equal(await preverifyPendingReader({github:github(marker),list:list([])})(claim),false);
+ assert.equal(await reader({11:[marker(claim.id)]},[])(claim),false);
  assert.deepEqual(requests,[]);
  // A named run for the claim answers first, without reading a marker.
  const named=async()=>({ok:true,prs:new Map(),comments:new Set([9005]),sweeps:new Set([11])});
- assert.equal(await preverifyPendingReader({github:github(null),list:named})(claim),true);
+ assert.equal(await preverifyPendingReader({github:github({}),list:named})(claim),true);
  assert.deepEqual(requests,[]);
- // An unreadable marker never holds a claim.
- assert.equal(await sweepTook({github:{request:async()=>{throw Error('GitHub 502');}},id:claim.id,runs:new Set([11])}),false);
- assert.equal(await sweepTook({github:github(marker),id:claim.id,runs:new Set()}),false);
+});
+
+test('a marker holds its claim for a bounded time from its upload, and an unreadable run holds nothing',async()=>{
+ const id='pr-5-abc';
+ const artifacts=agoMs=>({request:async()=>({artifacts:[{name:preverifyStartedName(id),expired:false,created_at:new Date(NOW-agoMs).toISOString()},
+  {name:preverifyArtifactName('pr-9-result'),expired:false,created_at:new Date(NOW).toISOString()}]})});
+ assert.deepEqual([...await sweepMarkers({github:artifacts(PREVERIFY_RUN_MAX_AGE_MS-1000),runs:new Set([11]),now:()=>NOW})],[id]);
+ assert.deepEqual([...await sweepMarkers({github:artifacts(PREVERIFY_RUN_MAX_AGE_MS+1000),runs:new Set([11]),now:()=>NOW})],[]);
+ assert.deepEqual([...await sweepMarkers({github:{request:async()=>{throw Error('GitHub 502');}},runs:new Set([11]),now:()=>NOW})],[]);
+ assert.deepEqual([...await sweepMarkers({github:artifacts(0),runs:new Set(),now:()=>NOW})],[]);
+});
+
+test('the artifact list also says which claims a sweep already took',async()=>{
+ const state=await listPreverifyArtifactState({github:{request:async()=>({artifacts:[
+  {name:preverifyArtifactName('pr-1-a'),expired:false},{name:preverifyStartedName('pr-2-b'),expired:false},
+  {name:preverifyStartedName('pr-3-c'),expired:true}]})}});
+ assert.deepEqual([...state.verified],['pr-1-a']);
+ assert.deepEqual([...state.attempted],['pr-2-b']);
 });

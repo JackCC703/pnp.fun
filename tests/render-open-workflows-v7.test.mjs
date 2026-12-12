@@ -205,7 +205,7 @@ test('preverify.yml sweeps on a schedule, one serialized job per slot, with a ma
   const preverify=renderPolicy(policy,t).read('preverify.yml');
   assert.match(preverify,/\n  schedule:\n    - cron: '4-59\/15 \* \* \* \*'\npermissions:\n  actions: read\n  contents: read/);
   // The sweep can be turned off with a repository variable; other triggers do not read it.
-  assert.match(preverify,/      \(github\.event_name == 'workflow_dispatch' \|\|\n      \(github\.event_name == 'schedule' && vars\.OPEN_PREVERIFY_SWEEP != '0'\) \|\|\n      \(github\.event\.action == 'created'/);
+  assert.match(preverify,/      \(github\.event_name == 'workflow_dispatch' \|\|\n      \(github\.event_name == 'schedule' && !contains\(fromJSON\('\["0","off","false"\]'\), vars\.OPEN_PREVERIFY_SWEEP\)\) \|\|\n      \(github\.event\.action == 'created'/);
   // One job unless the sweep variable lists more slots.
   assert.match(preverify,/    strategy:\n      fail-fast: false\n      matrix:\n        slot: \$\{\{ fromJSON\(github\.event_name == 'schedule' && vars\.OPEN_PREVERIFY_SWEEP_SLOTS \|\| '\[0\]'\) \}\}\n/);
   // Comment and dispatch groups are unchanged; a sweep slot has one fixed group, so ticks never overlap.
