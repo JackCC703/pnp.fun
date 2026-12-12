@@ -24,6 +24,22 @@ export function verifyFinalizedOutcome(r,{execution='SUCCESS'}={}){
   if(Object.hasOwn(r,'lifecycle')&&(r.lifecycle?.state!=='finalized'||r.lifecycle?.outcome!=='accepted'))invalid();
   return true;
 }
+// The same outcome one step earlier: ACCEPTED by majority agreement with a successful
+// leader, not under appeal. A successful appeal of this transaction, or of an older one
+// on the same contract, sends it back to PENDING and executes it again, so an accepted
+// outcome may steer the worker but never stands in for FINALIZED. False means "wait".
+export function acceptedOutcome(r,{independent=false}={}){
+  if(!r||typeof r!=='object'||Array.isArray(r))return false;
+  const statuses=['status_name','statusName','status'].filter(k=>Object.hasOwn(r,k));
+  const names=['result_name','resultName'].filter(k=>Object.hasOwn(r,k));
+  const leaders=r.consensus_data?.leader_receipt,leader=Array.isArray(leaders)?leaders[0]:leaders;
+  if(!statuses.length||statuses.some(k=>r[k]!=='ACCEPTED'&&!(k==='status'&&r[k]===5))||!names.length||names.some(k=>r[k]!=='MAJORITY_AGREE')||
+    r.leader_only!==false||leader?.execution_result!=='SUCCESS'||r.appealed===true)return false;
+  if(r.result!==1||r.txExecutionResult!==1||r.txExecutionResultName!=='FINISHED_WITH_RETURN')return false;
+  if(Object.hasOwn(r,'lifecycle')&&(r.lifecycle?.state==='finalized'||r.lifecycle?.outcome!=='accepted'))return false;
+  if(independent&&!r.consensus_data?.validators?.some(v=>v.mode==='validator'&&v.vote==='agree'&&v.execution_result==='SUCCESS'))return false;
+  return true;
+}
 export function verifyReceiptCall(r,{hash,address,method,id,args}){
   if(!eq(r.hash,hash)||!eq(r.to_address,address))throw Error('Invalid finalized execution receipt');
   let call,decoded;try{decoded=decodeStudioCalldata(Uint8Array.from(r.data?.calldata?.raw||[]));call=normalize(decoded);}catch{throw Error('Invalid calldata');}

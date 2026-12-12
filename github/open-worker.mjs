@@ -22,7 +22,7 @@ import {journaledTransaction} from './journaled-transaction.mjs';
 import {walletIntake} from '../src/wallet-intake.mjs';
 import {journaledReview} from './review-transaction.mjs';
 import {routedImpactCall} from './federation-worker.mjs';
-import {clientFor,read,clean,sleep,retry,studioTransactionStatus,FinalizedExecutionError} from './runtime.mjs';
+import {clientFor,read,readAccepted,clean,sleep,retry,studioTransactionStatus,FinalizedExecutionError} from './runtime.mjs';
 import {withStudioBatchPacing} from './batch-studio-client.mjs';
 import {classifyOpenWorkerStatus} from '../scripts/open-agent.mjs';
 import {assertNoteAllowance,creditedIndexIds,loadCreditedRecords,selectRelatedContributions} from '../src/note-cap.mjs';
@@ -338,6 +338,39 @@ export function openReleaseMethod(protocolVersion,transactions){
 export const WINDOW_DEFER_MIN_MS=15_000;
 /** Rolling pipeline switch (ResearchV6 only): a claim's pass ends while its challenge window runs. */
 export const openPipelineEnabled=(env=process.env)=>/^(1|true|on)$/i.test(String(env?.OPEN_WORKER_PIPELINE??'').trim());
+/**
+ * Act on Studio's ACCEPTED status for a claim's register and review transactions
+ * (ResearchV6 pipeline only): the next transaction is sent, and the pass ends at the open
+ * challenge window, without waiting for FINALIZED. Merge, credit, release and every
+ * published outcome still wait for FINALIZED receipts and finalized state. Default off.
+ */
+export const openActOnAcceptedEnabled=(env=process.env)=>/^(1|true|on)$/i.test(String(env?.OPEN_WORKER_ACT_ON_ACCEPTED??'').trim());
+/**
+ * Bookkeeping for one pass that may act on ACCEPTED results. `early(method)` says whether
+ * a transaction may return at ACCEPTED; `note` remembers a stage that did; while one is
+ * `pending()` the record is read from accepted state, because finalized state does not
+ * show it yet. A successful appeal executes an accepted transaction again, so nothing
+ * but the review transaction and the end of the pass may follow from such a result:
+ * `settle()` waits for FINALIZED on every noted stage (through `finalize`, which throws
+ * when one did not finalize as accepted) and ends early returns for the rest of the pass.
+ * It resolves true when it had something to finalize, and the caller reads the record again.
+ */
+export function openAcceptedStages({enabled=false,finalize}){
+ const open=new Map();
+ let active=enabled===true;
+ return {
+  early:method=>active&&['register','adjudicate'].includes(method),
+  note(stage,call,entry){if(entry?.receipt==null)open.set(stage,call);},
+  pending:()=>open.size>0,
+  async settle(){
+   active=false;
+   if(!open.size)return false;
+   for(const [stage,call] of [...open]){await finalize(stage,call);open.delete(stage);}
+   return true;
+  },
+  abandon(){active=false;open.clear();},
+ };
+}
 
 /**
  * Accepted claims that are not credited yet. The contract shows the jury credited
@@ -379,11 +412,16 @@ export async function deferOpenChallengeWindow({report,record,save,now=Date.now}
  * therefore never merged into the canonical branch.
  */
 export async function runOpenV6Decision({id,report,claim,native,tx,recordState,waitWindow,github,expireIfStale,mergeAccepted,reconcileImpact,
- deferWindow=false,now=Date.now,beforeAdjudicate}){
+ deferWindow=false,now=Date.now,beforeAdjudicate,settle}){
  const witness=report.evidenceJSON;
  let record=await recordState();
  if(beforeAdjudicate&&['submitted','challenged'].includes(record.status))await beforeAdjudicate(record);
  if(await adjudicateOpenRecord({id,record,tx,witness}))record=await recordState();
+ // `settle` is set when this pass may hold results that Studio has ACCEPTED and not yet
+ // FINALIZED. Such a pass may send the review and end at the open window, nothing else:
+ // before any other step every such result is finalized and the record is read again
+ // from finalized state. settle() resolves true when it had something to finalize.
+ if(settle&&record.status!=='provisional'&&await settle())record=await recordState();
  if(record.status==='provisional'){
   await tx(`adjudicate-r${record.round}`,'adjudicate',[id,Number(record.round),witness],true);
   // deferWindow ends this pass at the verified provisional review while the challenge
@@ -392,6 +430,9 @@ export async function runOpenV6Decision({id,report,claim,native,tx,recordState,w
   const remainingMs=Number(record.deadline)*1000+1500-now();
   if(deferWindow===true&&Number.isFinite(remainingMs)&&remainingMs>WINDOW_DEFER_MIN_MS)
    return {record,rejected:false,deferred:false,windowDeferred:true};
+  if(settle&&await settle())record=await recordState();
+ }
+ if(record.status==='provisional'){
   await waitWindow(record);
   record=await recordState();
   if(record.status==='challenged')throw Error('Challenge blocks merge. Resume this signed comment for another review.');
@@ -878,7 +919,8 @@ export function recordStageTiming(report,stage,timing,startedAt,endedAt=Date.now
  const span=(from,to)=>Number.isFinite(from)&&Number.isFinite(to)&&to>=from?to-from:undefined;
  const entry={at:new Date(startedAt).toISOString(),totalMs:span(startedAt,endedAt),
   scanMs:span(timing.scanStartedAt,timing.scanEndedAt),sendMs:span(timing.scanEndedAt,timing.sentAt),
-  finalityMs:span(timing.sentAt??timing.scanEndedAt??startedAt,timing.finalizedAt)};
+  finalityMs:span(timing.sentAt??timing.scanEndedAt??startedAt,timing.finalizedAt),
+  acceptedMs:span(timing.sentAt??timing.scanEndedAt??startedAt,timing.acceptedAt)};
  report.timings={...(report.timings&&typeof report.timings==='object'&&!Array.isArray(report.timings)?report.timings:{}),
   [stage]:Object.fromEntries(Object.entries(entry).filter(([,value])=>value!==undefined))};
 }
@@ -957,7 +999,8 @@ export function createOpenOperatorClients(d,env=process.env){
  // verifier and executor write signing stay on the unwrapped clients.
  const reader=withStudioBatchPacing(executor);
  const native=(method,args)=>read(reader,d.contract,method,args);
- return {verifier,executor,reader,native};
+ const nativeAccepted=(method,args)=>readAccepted(reader,d.contract,method,args);
+ return {verifier,executor,reader,native,nativeAccepted};
 }
 
 let nextClaimOptions;
@@ -976,7 +1019,7 @@ async function main(){
  const rawRetryHash=options.retryHash??env.REVIEW_RETRY_HASH;
  const commentText=String(rawCommentId??''),commentId=Number(commentText);
  if(!/^[1-9][0-9]*$/.test(commentText)||!positiveId(commentId))throw Error('Selected signed claim comment ID required');
- const {verifier,executor,reader,native}=options.clients||createOpenOperatorClients(d,env);
+ const {verifier,executor,reader,native,nativeAccepted}=options.clients||createOpenOperatorClients(d,env);
  // The previous policy is acceptable for registration only while the chain's grace window is open.
  const problem=Object.hasOwn(loaded,'gracePolicy')?loaded:await withPolicyGrace(loaded,(method,args)=>native(method,args));
  const github=options.github||new GitHub({repository:d.repository,token:env.GITHUB_TOKEN});
@@ -1077,14 +1120,17 @@ async function main(){
    }
   }
   const transact=method==='adjudicate'?journaledReview:journaledTransaction;
-  const timing={},startedAt=Date.now(),known=Boolean(report.transactions[stage]?.receipt);
+  const saved=report.transactions[stage];
+  const timing={},startedAt=Date.now(),known=Boolean(saved?.receipt||saved?.acceptedAt);
+  const early=accepted.early(method);
   try{
    const result=await transact({
     client,address:d.contract,sender:client===verifier?d.verifier:d.executor,method,args,
     independent:['adjudicate','review_impact'].includes(method),recoverOnly,transactions:report.transactions,stage,save:saveTransaction,
     retryHash:method==='adjudicate'&&!recoverOnly?requestedRetry:undefined,staleIntentAt:priorUpdatedAt,
-    notBefore:claimHistoryBound(createdAt),timing,
+    notBefore:claimHistoryBound(createdAt),timing,...(early?{acceptAccepted:true}:{}),
    });
+   if(early)accepted.note(stage,{client,method,args},result);
    return result.hash;
   }finally{
    // A stage that already held its receipt is only re-verified; keep its first timing.
@@ -1100,6 +1146,11 @@ async function main(){
  }
  const pipeline=d.protocolVersion===6&&(options.pipeline??openPipelineEnabled(env))===true;
  let windowDeferred;
+ // Off unless OPEN_WORKER_ACT_ON_ACCEPTED is set. A retry and a recovery pass never use it.
+ const accepted=openAcceptedStages({
+  enabled:pipeline&&typeof nativeAccepted==='function'&&(options.actOnAccepted??openActOnAcceptedEnabled(env))===true&&
+   !requestedRetry&&!candidate.recoveryOnly,
+  finalize:(stage,call)=>tx(stage,call.client,call.method,call.args,true)});
  // Log which accepted claims the jury could not see, so the exposure can be audited.
  const noteInFlightAtAdjudication=record=>noteOpenInFlightAtAdjudication({report,record,deployment:d,id,retry:requestedRetry,
   readIndex:async()=>(await getFile('index.json'))?.data});
@@ -1111,7 +1162,7 @@ async function main(){
  let evidenceValidated=false,finalizedCheck;
  const completeContribution=(deferredImpact=false)=>completeOpenContribution({report,claim,native,save,github,problem,deferredImpact,readEvidence:async file=>(await getFile(file))?.data});
  async function recordState({settledImpact}={}){
-  const record=requireOpenRecord(await native('get',[id]),report.evidenceJSON,{settledImpact,protocolVersion:d.protocolVersion});
+  const record=requireOpenRecord(await (accepted.pending()?nativeAccepted:native)('get',[id]),report.evidenceJSON,{settledImpact,protocolVersion:d.protocolVersion});
   report.record=record;
   report.status=record.status;
   if(settledImpact)report.impact=settledImpact;
@@ -1229,7 +1280,7 @@ async function main(){
     }});
    };
    const outcome=await runOpenV6Decision({id,report,claim,native,tx:executorTx,recordState,waitWindow,github,expireIfStale,mergeAccepted,
-    deferWindow:pipeline,beforeAdjudicate:noteInFlightAtAdjudication,
+    deferWindow:pipeline,beforeAdjudicate:noteInFlightAtAdjudication,settle:()=>accepted.settle(),
     reconcileImpact:current=>reconcileOpenImpact({id,record:current,report,native,waitWindow,recordState,save,tx:executorTx,witness:report.evidenceJSON,deferWindow:!impactResumeOnly})});
    record=outcome.record;
    if(outcome.windowDeferred){
@@ -1293,6 +1344,12 @@ async function main(){
  try{await processPrimary();}
  catch(error){
   let failure=safeError(error);
+  // Recovery below reads the record and may release the claim: finalized state only.
+  if(accepted.pending()){
+   try{await accepted.settle();}
+   catch(settleError){failure+='\nAccepted transaction did not finalize as accepted: '+safeError(settleError);}
+   finally{accepted.abandon();}
+  }
   if(!candidate.recoveryOnly&&evidenceValidated&&report.record&&['submitted','provisional','challenged','approved'].includes(report.record.status)){
    try{await expireIfStale(await github.pr(claim.pr));}
    catch(recovery){failure+='\nStale-claim recovery: '+safeError(recovery);}

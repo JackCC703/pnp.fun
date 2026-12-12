@@ -118,6 +118,7 @@ ${executorConcurrency}
     env:
       OPEN_MATH_PROBLEM_DIR: \${{ github.workspace }}/problem
       OPEN_WORKER_PIPELINE: \${{ vars.OPEN_WORKER_PIPELINE || '' }}
+      OPEN_WORKER_ACT_ON_ACCEPTED: \${{ vars.OPEN_WORKER_ACT_ON_ACCEPTED || '' }}
       OPEN_WORKER_PREVERIFY_WAIT: \${{ vars.OPEN_WORKER_PREVERIFY_WAIT || '' }}
     steps:
 ${checkouts}      - name: Select a valid signed claim

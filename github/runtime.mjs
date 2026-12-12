@@ -6,7 +6,7 @@ import {studionet} from 'genlayer-js/chains';
 import {createStudioClient} from '../src/studio-client.mjs';
 import {rpcRateLimit,STUDIO_RATE_LIMIT_CODE} from '../src/rpc-errors.mjs';
 import {digest} from '../src/security.mjs';
-import {normalize,verifyReceipt,verifyReceiptCall,verifyFinalizedOutcome} from '../src/studio.mjs';
+import {acceptedOutcome,normalize,verifyReceipt,verifyReceiptCall,verifyFinalizedOutcome} from '../src/studio.mjs';
 export const clean=x=>JSON.parse(JSON.stringify(normalize(x)),(k,v)=>['node_config','contract_state','execution_stats'].includes(k)?undefined:v);
 export const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 // A Studio API key lifts a job out of the anonymous rate limits. Studio reads it from the last
@@ -192,6 +192,44 @@ export async function finalized(client,hash,expected,{wait=sleep,now=Date.now}={
  if(outcome.done)return outcome.value.receipt;
  throw Error('Finality timeout: '+hash);
 }
+/**
+ * Like finalized(), but may also return at ACCEPTED: {receipt,final}. `final:false`
+ * is returned only for an exact, successful, majority-agreed call that is not under
+ * appeal; every other ACCEPTED outcome keeps waiting, so failures are still reported
+ * from the FINALIZED receipt exactly as before.
+ */
+export async function acceptedOrFinalized(client,hash,expected,{wait=sleep,now=Date.now}={}){
+ const outcome=await pollWithAdaptiveBackoff({
+  budgetMs:FINALIZED_POLL_BUDGET_MS,
+  wait,
+  now,
+  step:async()=>{
+   const r=await retry(()=>client.getTransaction({hash}),{wait});
+   const status=studioTransactionStatus(r);
+   if(status==='FINALIZED'){
+    if(leaderReceipt(r)?.execution_result!=='SUCCESS'||r.leader_only!==false){
+     const failure=finalizedExecutionFailure(r,expected&&{...expected,hash});
+     throw failure??Error('Finalized execution failed: '+hash);
+    }
+    verifyFinalizedOutcome(r);
+    if(expected)verifyReceipt(r,{hash,...expected});
+    return {settled:true,receipt:clean(r),final:true};
+   }
+   if(status==='ACCEPTED'&&expected&&acceptedOutcome(r,{independent:expected.independent===true})){
+    verifyReceiptCall(r,{hash,...expected});
+    return {settled:true,receipt:clean(r),final:false};
+   }
+   if(['UNDETERMINED','CANCELED','LEADER_TIMEOUT','VALIDATORS_TIMEOUT'].includes(status))throw Error('Transaction '+status+': '+hash);
+   return {settled:false};
+  },
+  shouldContinue:state=>!state.settled,
+ });
+ if(outcome.done)return {receipt:outcome.value.receipt,final:outcome.value.final};
+ throw Error('Finality timeout: '+hash);
+}
+// Contract state including transactions that are ACCEPTED and not yet FINALIZED. It may
+// steer the worker; it never feeds a merge decision or a published number.
+export const readAccepted=async(client,address,method,args)=>normalize(await retry(()=>client.readContract({address,functionName:method,args,transactionHashVariant:'latest-nonfinal'})));
 export const read=async(client,address,method,args)=>normalize(await retry(()=>client.readContract({address,functionName:method,args,transactionHashVariant:'latest-final'})));
 export function saveJSON(file,value){
  const target=path.resolve(file),temporary=target+'.'+randomBytes(8).toString('hex')+'.tmp';
