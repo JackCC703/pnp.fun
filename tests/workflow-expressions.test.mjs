@@ -132,7 +132,7 @@ test('every rendered expression that reads a variable gives the same result for 
     for(const event of events){
      const context=vars=>({vars,github:{ref:'refs/heads/main',event_name:event,run_id:48980456823,
       event:{action:event==='workflow_run'?'completed':'created',workflow_run:{conclusion:'success'},issue:{pull_request:{}},comment:{body:'Open-Mathematics-Claim: {}'}}},
-      inputs:{},steps:{prepare:{outputs:{ready:'true',needs_lean:'true'}}},needs:{}});
+      inputs:{},matrix:{slot:0},steps:{prepare:{outputs:{ready:'true',needs_lean:'true'}}},needs:{}});
      const unset=evaluateExpression(expression,context({}));
      const empty=evaluateExpression(expression,context(Object.fromEntries(names.map(variable=>[variable,'']))));
      // An env line gives '' for both; a condition or a group must not change either.
@@ -176,5 +176,86 @@ test('the worker job timeout and budget env follow OPEN_WORKER_BUDGET_MINUTES, a
    assert.equal(got.timeout,fallback,`${label} ${JSON.stringify(value)}`);
    assert.equal(got.budget,'',`${label} ${JSON.stringify(value)}`);
   }
+ }
+});
+
+// The two groups of preverify.yml: the workflow's (per pull request) and the job's (slot, sweep or manual).
+function preverifyGroups(text){
+ const fold=block=>block.split('\n').map(line=>line.trim()).join(' ').trim();
+ const workflow=text.match(/\nconcurrency:\n  group: >-\n((?:    [^\n]*\n)+)  cancel-in-progress: false\njobs:/);
+ const job=text.match(/\n    concurrency:\n      group: >-\n((?:        [^\n]*\n)+)      cancel-in-progress: false\n      queue: max\n/);
+ assert.ok(workflow&&job,'preverify.yml has a workflow group and a job group');
+ return {workflow:fold(workflow[1]),job:fold(job[1])};
+}
+const claimComment=(pr,body='Open-Mathematics-Claim: {}')=>({action:'created',issue:{number:pr,pull_request:{}},comment:{body}});
+
+test('pre-verification jobs started by a comment share two slots per track unless a variable says otherwise',t=>{
+ for(const policy of policies){
+  const {job}=preverifyGroups(render(policy,t)['preverify.yml']);
+  const group=(runId,vars,pr=7)=>evaluateExpression(job,{vars,inputs:{},matrix:{slot:0},github:{event_name:'issue_comment',run_id:runId,event:claimComment(pr)}});
+  for(let id=48980456820;id<48980456840;id++){
+   // Nothing set, set to nothing, or not a count from 1 to 10: two slots, whatever the pull request.
+   for(const vars of [{},{OPEN_PREVERIFY_SLOTS:''},{OPEN_PREVERIFY_SLOTS:'0'},{OPEN_PREVERIFY_SLOTS:'11'},{OPEN_PREVERIFY_UNCAPPED:'0'}]){
+    assert.equal(group(id,vars),`open-preverify-slot-${id%2}`,JSON.stringify(vars));
+    assert.equal(group(id,vars,912),`open-preverify-slot-${id%2}`);
+   }
+   for(let count=1;count<=10;count++)assert.equal(group(id,{OPEN_PREVERIFY_SLOTS:String(count)}),`open-preverify-slot-${(id%10)%count}`);
+   // The kill switch gives each pull request its own group again, as before the cap.
+   assert.equal(group(id,{OPEN_PREVERIFY_UNCAPPED:'1',OPEN_PREVERIFY_SLOTS:'3'},912),'open-preverify-912');
+  }
+  // The preflight variables do not move it, and it does not move preflight.
+  assert.equal(group(48980456821,{OPEN_PREFLIGHT_SLOTS:'7',OPEN_PREFLIGHT_UNCAPPED:'1'}),'open-preverify-slot-1');
+ }
+});
+
+test('the sweep and manual pre-verification runs stay outside the comment slots',t=>{
+ const {job}=preverifyGroups(render({version:7},t)['preverify.yml']);
+ const group=(event,{inputs={},slot=0,vars={}}={})=>evaluateExpression(job,{vars,inputs,matrix:{slot},github:{event_name:event,run_id:48980456823,event:{}}});
+ for(const vars of [{},{OPEN_PREVERIFY_SLOTS:'1'},{OPEN_PREVERIFY_UNCAPPED:'1'}]){
+  for(const event of ['schedule','workflow_run']){
+   assert.equal(group(event,{vars}),'open-preverify-sweep-0');
+   assert.equal(group(event,{vars,slot:2}),'open-preverify-sweep-2');
+  }
+  assert.equal(group('workflow_dispatch',{vars,inputs:{comment_id:'7653619802'}}),'open-preverify-7653619802');
+  assert.equal(group('workflow_dispatch',{vars,inputs:{preverify_offset:'3'}}),'open-preverify-batch-3-48980456823');
+ }
+});
+
+test('one pre-verification at a time per pull request, and no other comment or trigger shares that group',t=>{
+ for(const policy of policies){
+  const {workflow}=preverifyGroups(render(policy,t)['preverify.yml']);
+  const group=(event,payload,runId=48980456823)=>evaluateExpression(workflow,{vars:{},github:{event_name:event,run_id:runId,event:payload}});
+  assert.equal(group('issue_comment',claimComment(7)),'open-preverify-pr-7');
+  assert.equal(group('issue_comment',claimComment(7,'Open-Mathematics-Process: 123')),'open-preverify-pr-7');
+  assert.equal(group('issue_comment',claimComment(8)),'open-preverify-pr-8');
+  // A comment that is no claim would otherwise cancel a waiting pre-verification of the same pull request.
+  assert.equal(group('issue_comment',claimComment(7,'looks good')),'open-preverify-run-48980456823');
+  assert.equal(group('issue_comment',claimComment(7,'Open-Mathematics-Check')),'open-preverify-run-48980456823');
+  // A comment on an issue that is no pull request, and every other trigger.
+  assert.equal(group('issue_comment',{action:'created',issue:{number:7},comment:{body:'Open-Mathematics-Claim: {}'}}),'open-preverify-run-48980456823');
+  assert.equal(group('workflow_dispatch',{},5),'open-preverify-run-5');
+ }
+});
+
+test('sweep ticks share one workflow group, so a newer waiting tick replaces an older one',t=>{
+ for(const policy of policies){
+  const {workflow,job}=preverifyGroups(render(policy,t)['preverify.yml']);
+  const group=(event,payload,runId=48980456823,vars={})=>evaluateExpression(workflow,{vars,github:{event_name:event,run_id:runId,event:payload}});
+  assert.equal(group('schedule',{},5),'open-preverify-sweep');
+  // A tick that starts no job stays out of the sweep group: it must not replace a waiting tick.
+  assert.equal(group('workflow_run',{action:'completed',workflow_run:{conclusion:'skipped'}},11),'open-preverify-run-11');
+  for(const off of ['0','off','false']){
+   assert.equal(group('schedule',{},12,{OPEN_PREVERIFY_SWEEP:off}),'open-preverify-run-12');
+   assert.equal(group('workflow_run',{action:'completed',workflow_run:{conclusion:'success'}},13,{OPEN_PREVERIFY_SWEEP:off}),'open-preverify-run-13');
+  }
+  assert.equal(group('schedule',{},14,{OPEN_PREVERIFY_SWEEP:'schedule'}),'open-preverify-sweep');
+  assert.equal(group('workflow_run',{action:'completed',workflow_run:{conclusion:'success'}},15,{OPEN_PREVERIFY_SWEEP:'schedule'}),'open-preverify-run-15');
+  assert.equal(group('workflow_run',{action:'completed',workflow_run:{conclusion:'success'}},6),'open-preverify-sweep');
+  assert.equal(group('workflow_dispatch',{},7),'open-preverify-run-7');
+  assert.equal(group('issue_comment',claimComment(7,'looks good'),8),'open-preverify-run-8');
+  assert.equal(group('issue_comment',claimComment(7),9),'open-preverify-pr-7');
+  // The job group of a sweep run is unchanged.
+  for(const event of ['schedule','workflow_run'])assert.equal(evaluateExpression(job,{vars:{},inputs:{},matrix:{slot:1},github:{event_name:event,run_id:5,event:{}}}),'open-preverify-sweep-1');
+  assert.doesNotMatch(workflow,/queue/);
  }
 });

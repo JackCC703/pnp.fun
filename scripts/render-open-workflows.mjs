@@ -225,8 +225,17 @@ const DIGITS=['0','1','2','3','4','5','6','7','8','9'];
 const preflightSlotCounts=Array.from({length:PREFLIGHT_MAX_SLOTS},(_,index)=>String(index+1));
 const PREFLIGHT_SLOT_TABLE=JSON.stringify(Object.fromEntries(preflightSlotCounts.map(count=>
  [count,Object.fromEntries(DIGITS.map(digit=>['d'+digit,String(Number(digit)%Number(count))]))])));
-const PREFLIGHT_SLOT_COUNT=`(contains(fromJSON('${JSON.stringify(preflightSlotCounts)}'), vars.OPEN_PREFLIGHT_SLOTS) && vars.OPEN_PREFLIGHT_SLOTS || '${PREFLIGHT_SLOTS}')`;
+const slotCount=(variable,fallback)=>`(contains(fromJSON('${JSON.stringify(preflightSlotCounts)}'), vars.${variable}) && vars.${variable} || '${fallback}')`;
+const PREFLIGHT_SLOT_COUNT=slotCount('OPEN_PREFLIGHT_SLOTS',PREFLIGHT_SLOTS);
+// Pre-verification jobs started by a comment share slots the same way: 2 per track unless
+// OPEN_PREVERIFY_SLOTS names 1 to 10. The sweep and manual runs keep groups of their own.
+const PREVERIFY_SLOTS=2;
+const PREVERIFY_SLOT_COUNT=slotCount('OPEN_PREVERIFY_SLOTS',PREVERIFY_SLOTS);
 const PREFLIGHT_RUN_DIGIT=`(${DIGITS.slice(0,9).map(d=>`endsWith(format('{0}', github.run_id), '${d}') && 'd${d}'`).join(' || ')} || 'd9')`;
+// A sweep tick that runs the job: the schedule, or the end of a worker run that was not skipped
+// whole. The same condition picks the workflow's sweep group and lets the job run.
+const PREVERIFY_SWEEP_TICK=`(github.event_name == 'schedule' && !contains(fromJSON('["0","off","false"]'), format('{0}', vars.OPEN_PREVERIFY_SWEEP))) ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'skipped' && !contains(fromJSON('["0","off","false","schedule"]'), format('{0}', vars.OPEN_PREVERIFY_SWEEP)))`;
 const preflight=`name: Open research preflight
 run-name: \${{ github.event.issue.title && format('Preflight · {0}', github.event.issue.title) || 'Open research preflight' }}
 on:
@@ -324,6 +333,20 @@ on:
 permissions:
   actions: read
   contents: read${v7?'\n  packages: read':''}
+# One pre-verification at a time per pull request; a newer waiting one replaces an older waiting
+# one. Sweep ticks that will run the job share one group: one sweep run at a time per track, and
+# a newer waiting tick replaces an older waiting one, so ticks never pile up. This is set here
+# because the job below has queue: max, which would keep every waiting tick. A tick that starts
+# no job (the sweep is off, or the worker run was skipped whole) stays out of the group, so it
+# cannot replace a waiting tick that would have run. Trade-off: with more than one sweep slot the
+# next tick waits for the slowest slot of the previous tick. Any other comment and every other
+# trigger has a group of its own, so it cancels nothing.
+concurrency:
+  group: >-
+    \${{ (${PREVERIFY_SWEEP_TICK}) && 'open-preverify-sweep' ||
+    (github.event.action == 'created' && github.event.issue.pull_request && (startsWith(github.event.comment.body, 'Open-Mathematics-Claim: ') || startsWith(github.event.comment.body, 'Open-Mathematics-Process: '))) && format('open-preverify-pr-{0}', github.event.issue.number) ||
+    format('open-preverify-run-{0}', github.run_id) }}
+  cancel-in-progress: false
 jobs:
   # A variable that is not set is null, and GitHub compares null with a string as numbers,
   # so null equals '0'. format() makes the variable a string before it is compared.
@@ -331,8 +354,7 @@ jobs:
     if: >-
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'schedule' && !contains(fromJSON('["0","off","false"]'), format('{0}', vars.OPEN_PREVERIFY_SWEEP))) ||
-      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'skipped' && !contains(fromJSON('["0","off","false","schedule"]'), format('{0}', vars.OPEN_PREVERIFY_SWEEP))) ||
+      ${PREVERIFY_SWEEP_TICK} ||
       (github.event.action == 'created' && github.event.issue.pull_request && (startsWith(github.event.comment.body, 'Open-Mathematics-Claim: ') || startsWith(github.event.comment.body, 'Open-Mathematics-Process: '))))
     environment: protocol
     # One job for every trigger except the sweep, which runs one job per slot.
@@ -340,10 +362,19 @@ jobs:
       fail-fast: false
       matrix:
         slot: \${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_run') && vars.OPEN_PREVERIFY_SWEEP_SLOTS || '[0]') }}
+    # At most ${PREVERIFY_SLOTS} pre-verification jobs started by a comment run at once per track (OPEN_PREVERIFY_SLOTS
+    # sets 1 to ${PREFLIGHT_MAX_SLOTS}), so the account's runner limit leaves room for the research worker. The last digit
+    # of the run id picks the slot and waiting jobs queue without a runner. OPEN_PREVERIFY_UNCAPPED=1
+    # lifts the cap. Sweep runs are serialized by the workflow group above, so no second
+    # sweep job ever waits here and queue: max affects comment jobs only. A manual run is held only by a
+    # run for the same comment.
     concurrency:
-      # A sweep slot runs one claim at a time; a later tick waits for it, and a newer waiting tick replaces it.
-      group: open-preverify-\${{ github.event.issue.number || inputs.comment_id || (github.event_name == 'schedule' || github.event_name == 'workflow_run') && format('sweep-{0}', matrix.slot) || format('batch-{0}-{1}', inputs.preverify_offset, github.run_id) }}
+      group: >-
+        \${{ github.event.issue.number && (vars.OPEN_PREVERIFY_UNCAPPED == '1' && format('open-preverify-{0}', github.event.issue.number) ||
+        format('open-preverify-slot-{0}', fromJSON('${PREFLIGHT_SLOT_TABLE}')[${PREVERIFY_SLOT_COUNT}][${PREFLIGHT_RUN_DIGIT}])) ||
+        format('open-preverify-{0}', inputs.comment_id || (github.event_name == 'schedule' || github.event_name == 'workflow_run') && format('sweep-{0}', matrix.slot) || format('batch-{0}-{1}', inputs.preverify_offset, github.run_id)) }}
       cancel-in-progress: false
+      queue: max
     runs-on: ubuntu-24.04
     timeout-minutes: ${v7?55:40}
     defaults:
