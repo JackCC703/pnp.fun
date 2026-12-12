@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {clientFor, FINALIZED_POLL_BUDGET_MS, finalized, retry} from '../github/runtime.mjs';
+import {adaptivePollDelay, clientFor, FINALIZED_POLL_BUDGET_MS, finalized, retry} from '../github/runtime.mjs';
 import {isDailyStudioQuotaError, rpcRateLimit} from '../src/rpc-errors.mjs';
 
 const details = {bucket: 'standard', window: 'hour', limit: 500, current: 500, retry_after_seconds: 1020};
@@ -152,9 +152,9 @@ test('finalized() uses adaptive backoff while preserving the exact 10-minute dea
   assert.equal(caught?.message, 'Finality timeout: ' + hash);
   assert.equal(FINALIZED_POLL_BUDGET_MS, 240 * 2500);
   assert.equal(waits.reduce((a, b) => a + b, 0), FINALIZED_POLL_BUDGET_MS);
-  assert.deepEqual(waits.slice(0, 8), [2500, 2500, 2500, 5000, 5000, 5000, 10000, 10000]);
-  assert.equal(waits.at(-1), 7500);
-  assert.equal(polls, 65);
+  assert.deepEqual(waits.slice(0, 8), [2500, 2500, 2500, 5000, 5000, 5000, 5000, 5000]);
+  assert.equal(waits.at(-1), 2500);
+  assert.equal(polls, 123);
 
   // If the transaction finalizes on the final check right at the 600s deadline, it succeeds.
   let finalPoll = 0;
@@ -168,7 +168,7 @@ test('finalized() uses adaptive backoff while preserving the exact 10-minute dea
   const result = await finalized({
     async getTransaction() {
       finalPoll++;
-      return finalPoll === 65 ? okReceipt : {statusName: 'PENDING'};
+      return finalPoll === 123 ? okReceipt : {statusName: 'PENDING'};
     },
   }, hash, undefined, {
     wait: async ms => { elapsed += ms; },
@@ -206,4 +206,8 @@ test('clientFor() caches Studionet getChainId() per process and never caches err
   assert.equal(chainCalls, 3);
   assert.equal(await b.getChainId(), 61999);
   assert.equal(chainCalls, 3);
+});
+
+test('adaptivePollDelay is 2.5 s for the first three polls and never more than 5 s after', () => {
+  assert.deepEqual([0, 1, 2, 3, 4, 5, 6, 7, 50, 1000].map(adaptivePollDelay), [2500, 2500, 2500, 5000, 5000, 5000, 5000, 5000, 5000, 5000]);
 });

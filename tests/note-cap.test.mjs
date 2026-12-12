@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {privateKeyToAccount} from 'viem/accounts';
 import {selectRelatedContributions as workerSelect} from '../github/open-worker.mjs';
-import {CREDITED_INDEX_SCAN_LIMIT,creditedIndexIds,findCreditedNote,relatedRecordFromNative,selectRelatedContributions,noteAccountLimitMessage,NOTE_LIMIT_WARNING} from '../src/note-cap.mjs';
+import {CREDITED_INDEX_SCAN_LIMIT,creditedIndexIds,loadCreditedRecords,findCreditedNote,relatedRecordFromNative,selectRelatedContributions,noteAccountLimitMessage,NOTE_LIMIT_WARNING} from '../src/note-cap.mjs';
 import {assertPreflightNoteAllowance,formatPreflightComment} from '../github/open-preflight.mjs';
 import {formatOpenTrackingComment} from '../github/open-worker.mjs';
 import {prepareWalletSubmission} from '../public/open/wallet-submission.mjs';
@@ -146,4 +146,66 @@ test('the wallet page blocks a second research note before wallet signing',async
  assert.equal((await prepareWalletSubmission(url,'',{readGitHub,client})).method,'submit');
  noteAuthor=9;kind='lemma';
  assert.equal((await prepareWalletSubmission(url,'',{readGitHub,client})).method,'submit');
+});
+
+const delay=(ms,value)=>new Promise(resolve=>setTimeout(()=>resolve(value),ms));
+const native=(n,status='credited')=>({status,evidence:{id:id(n),github_author_id:2,claim:'C',research_direction:'D'}});
+
+test('credited records are read together but returned in id order, skipping ignorable errors',async()=>{
+ const ids=[id(1),id(2),id(3),id(4)];
+ const started=[];
+ let resolvedFirst=false;
+ const unknown=Object.assign(Error('unknown'),{unknown:true});
+ const records=await loadCreditedRecords({ids,skipError:e=>e.unknown,readRecord:async got=>{
+  started.push(got);
+  if(got===ids[0]){await delay(30);resolvedFirst=true;return native(1);}
+  if(got===ids[1]){assert.equal(resolvedFirst,false,'second read starts before the first finishes');throw unknown;}
+  return got===ids[2]?native(3):native(4,'submitted');
+ }});
+ assert.deepEqual(started,ids);
+ assert.deepEqual(records.map(r=>r.id),[id(1),id(3)]); // id 4 is not credited: filtered as before
+});
+
+test('credited records keep id order when later reads finish first',async()=>{
+ const ids=[id(1),id(2),id(3)];
+ const records=await loadCreditedRecords({ids,readRecord:got=>delay((4-ids.indexOf(got)-1)*15,native(ids.indexOf(got)+1))});
+ assert.deepEqual(records.map(r=>r.id),ids);
+});
+
+test('credited records throw the earliest failing id error and leave no unhandled rejection',async()=>{
+ const unhandled=[];
+ const onUnhandled=reason=>unhandled.push(reason);
+ process.on('unhandledRejection',onUnhandled);
+ try{
+  const ids=[id(1),id(2),id(3),id(4)];
+  const early=Error('early'),late=Error('late'),skipped=Object.assign(Error('skip'),{skip:true});
+  await assert.rejects(loadCreditedRecords({ids,skipError:e=>e.skip,readRecord:async got=>{
+   if(got===ids[0])return native(1);
+   if(got===ids[1]){await delay(40);throw early;}
+   if(got===ids[2]){await delay(5);throw late;}
+   throw skipped;
+  }}),e=>e===early);
+  await delay(80);await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(unhandled,[]);
+ }finally{process.off('unhandledRejection',onUnhandled);}
+});
+
+test('credited records: a synchronous throw from the reader counts as that id failing, in id order',async()=>{
+ await assert.rejects(loadCreditedRecords({ids:[id(1),id(2)],readRecord:got=>{if(got===id(2))throw Error('sync');return Promise.reject(Error('first'));}}),e=>e.message==='first');
+});
+
+test('loadCreditedRecords keeps at most six reads in flight', async()=>{
+ const {CREDITED_READ_CONCURRENCY}=await import('../src/note-cap.mjs');
+ assert.equal(CREDITED_READ_CONCURRENCY,6);
+ let inFlight=0,peak=0;
+ const ids=Array.from({length:40},(_,i)=>`id-${i}`);
+ const seen=[];
+ await loadCreditedRecords({ids,readRecord:async id=>{
+  inFlight++;peak=Math.max(peak,inFlight);seen.push(id);
+  await new Promise(resolve=>setTimeout(resolve,1));
+  inFlight--;
+  throw Object.assign(Error('unknown'),{skip:true});
+ },skipError:error=>error.skip===true});
+ assert.equal(peak,6);
+ assert.equal(seen.length,40);
 });

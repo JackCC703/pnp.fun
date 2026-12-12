@@ -4,10 +4,20 @@ import {boundedJSON} from './bounded-json.mjs';
 import {CanonicalMergeMismatch,addedContributionPaths,ancestorSnapshotCurrent,readCanonicalTree,verifyCanonicalMergeCommit} from './canonical-ancestor.mjs';
 
 export class GitHub {
-  constructor({repository,token,fetcher=fetch}){if(!/^[\w.-]+\/[\w.-]+$/.test(repository))throw Error('Repository enrollment required');this.repository=repository;this.token=token;this.fetcher=fetcher;}
+  constructor({repository,token,fetcher=fetch}){if(!/^[\w.-]+\/[\w.-]+$/.test(repository))throw Error('Repository enrollment required');this.repository=repository;this.token=token;this.fetcher=fetcher;this.requests=0;this.rate=null;}
+  // The job token's request limit is per repository and hour. Every response says what is
+  // left; keep the latest so a caller can log it (reads only, never changes a request).
+  noteResponse(r){
+    this.requests++;
+    const header=name=>{const value=Number(r?.headers?.get?.(name));return Number.isFinite(value)?value:null;};
+    const remaining=r?.headers?.get?.('x-ratelimit-remaining')==null?null:header('x-ratelimit-remaining');
+    if(remaining!==null)this.rate={remaining,limit:header('x-ratelimit-limit'),reset:header('x-ratelimit-reset'),resource:r.headers.get('x-ratelimit-resource')||null};
+  }
+  usage(){return {requests:this.requests,...(this.rate||{})};}
   async request(path,{method='GET',body,maxResponseBytes}={}){
     if(maxResponseBytes!==undefined&&(!Number.isSafeInteger(maxResponseBytes)||maxResponseBytes<1))throw Error('Positive GitHub response byte limit required');
     const r=await this.fetcher(`https://api.github.com/repos/${this.repository}${path}`,{method,headers:{Accept:'application/vnd.github+json',...(this.token?{Authorization:`Bearer ${this.token}`}:{ }),'X-GitHub-Api-Version':'2022-11-28','Content-Type':'application/json'},body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(15000),...(maxResponseBytes===undefined?{}:{redirect:'error'})});
+    this.noteResponse(r);
     if(!r.ok){
       const err=Error(`GitHub ${r.status}`);
       if(r.status===403&&r.headers?.get?.('x-ratelimit-remaining')==='0'){
