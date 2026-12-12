@@ -253,8 +253,9 @@ test('preverify.yml sweeps on a schedule, one serialized job per slot, with a ma
   // The schedule, and the end of every worker run: GitHub starts few scheduled runs on these repositories.
   assert.match(preverify,/\n  schedule:\n    - cron: '4-59\/15 \* \* \* \*'\n(?:  #[^\n]*\n)*  workflow_run:\n    workflows: \['Open research adjudication'\]\n    types: \[completed\]\npermissions:\n  actions: read\n  contents: read/);
   assert.match(read('research.yml'),/^name: Open research adjudication\n/,'the trigger names the worker workflow exactly');
-  // Of the run that ended only the conclusion is read, and only in the job condition.
-  assert.deepEqual(preverify.match(/github\.event\.workflow_run[.\w]*/g),['github.event.workflow_run.conclusion']);
+  // Of the run that ended only the conclusion is read: in the job condition, and in the workflow
+  // group, which a tick that starts no job must stay out of.
+  assert.deepEqual(preverify.match(/github\.event\.workflow_run[.\w]*/g),Array(2).fill('github.event.workflow_run.conclusion'));
   // The sweep can be turned off with a repository variable; other triggers do not read it.
   assert.match(preverify,/      \(github\.event_name == 'workflow_dispatch' \|\|\n      \(github\.event_name == 'schedule' && !contains\(fromJSON\('\["0","off","false"\]'\), format\('\{0\}', vars\.OPEN_PREVERIFY_SWEEP\)\)\) \|\|\n      \(github\.event_name == 'workflow_run' && github\.event\.workflow_run\.conclusion != 'skipped' && !contains\(fromJSON\('\["0","off","false","schedule"\]'\), format\('\{0\}', vars\.OPEN_PREVERIFY_SWEEP\)\)\) \|\|\n      \(github\.event\.action == 'created'/);
   // One job unless the sweep variable lists more slots.
