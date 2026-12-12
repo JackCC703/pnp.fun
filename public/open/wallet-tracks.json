@@ -48,7 +48,7 @@
   "verified-ethereum": {
     "ledger": "0x10092E065eA4cdbc29Be45Fc832E987b12192899",
     "intake": "0x77B919Ac4500c66d6630EC9a44C15A7EB58C5610",
-    "policy": "937054a9f8f6d216c5849d3384edb4d6dff1372f60576faa6ba59390caaa4ae1",
+    "policy": "4c12f3a1927907dc5b7c2f3e2a118f92573a3ccdfa3b9efb8fea01a349547e50",
     "pagedPredecessor": {
       "chain_id": 61999,
       "address": "0xB0252576Fdd4af7d0b33Ee51242ab8aAe8Fc9CC1",
@@ -58,6 +58,7 @@
     },
     "origin": "https://pnp.fun",
     "priorPolicyHashes": [
+      "937054a9f8f6d216c5849d3384edb4d6dff1372f60576faa6ba59390caaa4ae1",
       "ca1fcec2077c2caeb215972ad38e4622b19ef0ccbbb418eb890b18759ca63745",
       "897e6fc105cd4187dc981d79d670cecb2de2982fd238c380297e7de986128698"
     ]
@@ -65,8 +66,9 @@
   "pq-evm-blueprints": {
     "ledger": "0xa066dD0c424FEc9dA22B9309dBabd57228d5114c",
     "intake": "0x447D54181176bba0f25C7AC86995395F4d855E6d",
-    "policy": "85fc7bd3727c1e148e5d58bcf5d079527a584ce8cc49814f9f5b868c80b15930",
+    "policy": "77580ddfcdad10983a0187bbc05913dd7728cb05bf148fc46fa6c280e8c1b08b",
     "priorPolicyHashes": [
+      "85fc7bd3727c1e148e5d58bcf5d079527a584ce8cc49814f9f5b868c80b15930",
       "3424eb3ec271d5cdf880294c1708e65287742cac4a88e9855bdfd13517c857f2",
       "7d931f90533626e08e2e56dbcfc185ad4f367bff3a974aaff70b182b52e5b531",
       "dd2ec2bf74f5100944406b711e69106912dda4f9b1fd4b120abb4629a2906d6f",
