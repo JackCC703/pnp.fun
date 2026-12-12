@@ -241,7 +241,8 @@ test('the preflight cap touches no other workflow',t=>{
    const text=read(file);
    assert.ok(!text.includes('preflight-slot-'),file);
    assert.ok(!text.includes('OPEN_PREFLIGHT_UNCAPPED'),file);
-   assert.ok(!/^concurrency:/m.test(text),file+' has no workflow-level group');
+   // Pre-verification has its own workflow group, per pull request; nothing else has one.
+   assert.equal(/^concurrency:/m.test(text),file==='preverify.yml',file+' workflow-level group');
   }
  }
 });
@@ -259,7 +260,8 @@ test('preverify.yml sweeps on a schedule, one serialized job per slot, with a ma
   // One job unless the sweep variable lists more slots.
   assert.match(preverify,/    strategy:\n      fail-fast: false\n      matrix:\n        slot: \$\{\{ fromJSON\(\(github\.event_name == 'schedule' \|\| github\.event_name == 'workflow_run'\) && vars\.OPEN_PREVERIFY_SWEEP_SLOTS \|\| '\[0\]'\) \}\}\n/);
   // Comment and dispatch groups are unchanged; a sweep slot has one fixed group, so ticks never overlap.
-  assert.match(preverify,/      group: open-preverify-\$\{\{ github\.event\.issue\.number \|\| inputs\.comment_id \|\| \(github\.event_name == 'schedule' \|\| github\.event_name == 'workflow_run'\) && format\('sweep-\{0\}', matrix\.slot\) \|\| format\('batch-\{0\}-\{1\}', inputs\.preverify_offset, github\.run_id\) \}\}\n      cancel-in-progress: false\n/);
+  // A sweep slot has one fixed group; a manual run is grouped by its comment, or alone. Waiting jobs queue.
+  assert.ok(preverify.includes("        format('open-preverify-{0}', inputs.comment_id || (github.event_name == 'schedule' || github.event_name == 'workflow_run') && format('sweep-{0}', matrix.slot) || format('batch-{0}-{1}', inputs.preverify_offset, github.run_id)) }}\n      cancel-in-progress: false\n      queue: max\n"));
   assert.match(preverify,/          PREVERIFY_SWEEP_SLOT: \$\{\{ strategy\.job-index \}\}\n          PREVERIFY_SWEEP_SLOTS: \$\{\{ strategy\.job-total \}\}\n/);
   // The marker is uploaded right after selection, before any build, and only by a sweep.
   const marker=preverify.indexOf('      - name: Mark the claim this sweep took\n        if: steps.prepare.outputs.ready == \'true\' && steps.prepare.outputs.sweep == \'true\'\n');
