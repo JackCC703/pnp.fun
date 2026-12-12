@@ -221,6 +221,7 @@ export async function journaledTransaction({
           }
           throw saveError;
         }
+        mark('intentSavedAt');
       }
       let hash;
       const call = { address, functionName: method, args: stableArgs, leaderOnly: false };
@@ -243,6 +244,7 @@ export async function journaledTransaction({
       if (typeof hash !== 'string' || !HASH.test(hash)) {
         throw Error(`Broadcast for journal stage ${stage} did not return a valid transaction hash`);
       }
+      mark('broadcastAt');
       remember({ hash });
       await save();
       mark('sentAt');

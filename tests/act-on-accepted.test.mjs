@@ -289,6 +289,13 @@ test('the stage timing records how long acceptance took when the pass did not wa
  recordStageTiming(report,'register',{scanStartedAt:1000,scanEndedAt:1400,sentAt:2000,acceptedAt:11_000},1000,11_500);
  assert.deepEqual(report.timings.register,{at:new Date(1000).toISOString(),totalMs:10_500,scanMs:400,sendMs:600,acceptedMs:9000});
 });
+test('the stage timing splits the send into the intent save, the broadcast and the hash save',()=>{
+ const report={};
+ recordStageTiming(report,'register',{scanStartedAt:1000,scanEndedAt:1400,intentSavedAt:1700,broadcastAt:1850,sentAt:2000,acceptedAt:11_000},1000,11_500);
+ assert.deepEqual(report.timings.register,{at:new Date(1000).toISOString(),totalMs:10_500,scanMs:400,sendMs:600,
+  intentMs:300,broadcastMs:150,hashSaveMs:150,acceptedMs:9000});
+});
+
 
 test('settling a marked record verifies the native registration regardless of the stored receipt',async()=>{
  const base=()=>({evidenceJSON:'{"id":"x"}',status:'provisional',record:{status:'provisional'},

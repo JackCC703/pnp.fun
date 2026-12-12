@@ -1017,6 +1017,10 @@ export function recordStageTiming(report,stage,timing,startedAt,endedAt=Date.now
  const span=(from,to)=>Number.isFinite(from)&&Number.isFinite(to)&&to>=from?to-from:undefined;
  const entry={at:new Date(startedAt).toISOString(),totalMs:span(startedAt,endedAt),
   scanMs:span(timing.scanStartedAt,timing.scanEndedAt),sendMs:span(timing.scanEndedAt,timing.sentAt),
+  // Where sendMs goes: reads and the intent save before signing, signing and the send itself,
+  // then the save of the hash. Studio's own time starts at the broadcast.
+  intentMs:span(timing.scanEndedAt,timing.intentSavedAt),broadcastMs:span(timing.intentSavedAt,timing.broadcastAt),
+  hashSaveMs:span(timing.broadcastAt,timing.sentAt),
   finalityMs:span(timing.sentAt??timing.scanEndedAt??startedAt,timing.finalizedAt),
   acceptedMs:span(timing.sentAt??timing.scanEndedAt??startedAt,timing.acceptedAt)};
  report.timings={...(report.timings&&typeof report.timings==='object'&&!Array.isArray(report.timings)?report.timings:{}),

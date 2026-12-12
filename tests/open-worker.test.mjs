@@ -1692,6 +1692,8 @@ test('a switch-off release uploads the same report bytes as the worker before sh
  // Digest of the actual evidence PUT body from the worker before short receipts on this fixed
  // clock. The check marker and tracker id were added to reports later and are set aside here.
  const {evidenceCheck:_check,trackingCommentId:_tracker,...before}=JSON.parse(putsOf(seen,w.file).at(-1).bytes.toString());
+ // So is the later split of each stage's send time.
+ for(const timing of Object.values(before.timings??{}))for(const key of ['intentMs','broadcastMs','hashSaveMs'])delete timing[key];
  const bytes=serializeEvidenceFile(w.file,before);
  assert.equal(digest(bytes),'4e506f73fd0f26afb5a3b47c36503e7519eeeaa654f70eeda5ed8d6bf56b4dff');
 });
