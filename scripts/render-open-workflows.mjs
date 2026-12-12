@@ -202,8 +202,16 @@ ${checkouts}      - name: Process exact federation evidence and native decision
 `;
 // Policy v8 also renders the zero-gas preflight from the same protocol pin: formal PRs
 // use the Lean image (needs_lean), ratchet PRs the ratchet image (needs_ratchet).
-const PREFLIGHT_SLOTS=2;
-const PREFLIGHT_EVEN_RUN=`(${['0','2','4','6','8'].map(d=>`endsWith(format('{0}', github.run_id), '${d}')`).join(' || ')})`;
+// Preflight slots per track: 2 unless the repository variable OPEN_PREFLIGHT_SLOTS names 1 to 10.
+// GitHub's expression language has no arithmetic, so the last digit of the run id picks the
+// slot through a table: slot = digit mod slots. With 2 slots that is the run id's parity.
+const PREFLIGHT_SLOTS=2,PREFLIGHT_MAX_SLOTS=10;
+const DIGITS=['0','1','2','3','4','5','6','7','8','9'];
+const preflightSlotCounts=Array.from({length:PREFLIGHT_MAX_SLOTS},(_,index)=>String(index+1));
+const PREFLIGHT_SLOT_TABLE=JSON.stringify(Object.fromEntries(preflightSlotCounts.map(count=>
+ [count,Object.fromEntries(DIGITS.map(digit=>['d'+digit,String(Number(digit)%Number(count))]))])));
+const PREFLIGHT_SLOT_COUNT=`(contains(fromJSON('${JSON.stringify(preflightSlotCounts)}'), vars.OPEN_PREFLIGHT_SLOTS) && vars.OPEN_PREFLIGHT_SLOTS || '${PREFLIGHT_SLOTS}')`;
+const PREFLIGHT_RUN_DIGIT=`(${DIGITS.slice(0,9).map(d=>`endsWith(format('{0}', github.run_id), '${d}') && 'd${d}'`).join(' || ')} || 'd9')`;
 const preflight=`name: Open research preflight
 run-name: \${{ github.event.issue.title && format('Preflight · {0}', github.event.issue.title) || 'Open research preflight' }}
 on:
@@ -235,13 +243,13 @@ jobs:
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' ||
       (github.event.action == 'created' && github.event.issue.pull_request && startsWith(github.event.comment.body, 'Open-Mathematics-Check')))
-    # At most ${PREFLIGHT_SLOTS} preflights run at once per track, so the research worker and pre-verification
-    # always find a hosted runner. A group runs one job at a time; the run id's parity picks the slot,
-    # and waiting checks queue. OPEN_PREFLIGHT_UNCAPPED=1 lifts the cap.
+    # At most ${PREFLIGHT_SLOTS} preflights run at once per track (OPEN_PREFLIGHT_SLOTS sets 1 to ${PREFLIGHT_MAX_SLOTS}), so the research
+    # worker and pre-verification always find a hosted runner. A group runs one job at a time; the last
+    # digit of the run id picks the slot, and waiting checks queue. OPEN_PREFLIGHT_UNCAPPED=1 lifts the cap.
     concurrency:
       group: >-
         \${{ vars.OPEN_PREFLIGHT_UNCAPPED == '1' && format('preflight-run-{0}', github.run_id) ||
-        (${PREFLIGHT_EVEN_RUN} && 'preflight-slot-0' || 'preflight-slot-1') }}
+        format('preflight-slot-{0}', fromJSON('${PREFLIGHT_SLOT_TABLE}')[${PREFLIGHT_SLOT_COUNT}][${PREFLIGHT_RUN_DIGIT}]) }}
       cancel-in-progress: false
       queue: max
     runs-on: ubuntu-24.04
