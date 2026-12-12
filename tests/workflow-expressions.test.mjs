@@ -1,0 +1,146 @@
+// The rendered workflows' expressions, evaluated with GitHub's comparison rules and with
+// repository variables that are not set at all (null), not only empty.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {execFileSync} from 'node:child_process';
+import {evaluateExpression,expressionIsTrue,looseEqual} from './github-expression.mjs';
+
+const protocolCommit='6'.repeat(40);
+function render(policy,t){
+ const directory=fs.mkdtempSync(path.join(os.tmpdir(),'open-workflow-expr-'));
+ t.after(()=>fs.rmSync(directory,{recursive:true,force:true}));
+ fs.mkdirSync(path.join(directory,'.open-math'));
+ fs.writeFileSync(path.join(directory,'.open-math/open.json'),JSON.stringify({schemaVersion:5,id:'demo-track',
+  policy:{path:'.open-math/open-policy.json'},protocol:{repository:'MuncleUscles/pnp.fun',commit:protocolCommit}}));
+ fs.writeFileSync(path.join(directory,'.open-math/open-policy.json'),JSON.stringify(policy));
+ const out=JSON.parse(execFileSync(process.execPath,['scripts/render-open-workflows.mjs',directory,protocolCommit],{encoding:'utf8',stdio:'pipe'}));
+ return Object.fromEntries(out.files.map(name=>[name,fs.readFileSync(path.join(directory,'.github/workflows',name),'utf8')]));
+}
+const policies=[{version:6},{version:7},{version:8},{version:8,checker:'equivalence-ratchet-v1'}];
+
+// The `if:` of a job, whether written on one line or folded over several.
+function jobCondition(text,job){
+ const block=text.match(new RegExp(`\\n  ${job}:\\n(?:    #[^\\n]*\\n)*    if: >-\\n((?:      [^\\n]*\\n)+)`));
+ assert.ok(block,`job ${job} has a folded condition`);
+ return block[1].split('\n').map(line=>line.trim()).join(' ').trim();
+}
+// Every expression of a workflow that reads a repository variable: ${{ }} bodies and folded job conditions.
+function variableExpressions(text){
+ // A `}}` inside a quoted string (the slot table is JSON) does not end the expression.
+ const found=[];
+ for(let start=text.indexOf('${{');start!==-1;start=text.indexOf('${{',start+3)){
+  let end=start+3,quoted=false;
+  for(;end<text.length&&(quoted||text.slice(end,end+2)!=='}}');end++)if(text[end]==="'")quoted=!quoted;
+  assert.ok(end<text.length,'every expression is closed');
+  found.push(text.slice(start+3,end));
+ }
+ for(const block of text.matchAll(/\n    if: >-\n((?:      [^\n]*\n)+)/g)){
+  const body=block[1].split('\n').map(line=>line.trim()).join(' ').trim();
+  if(!body.startsWith('${{'))found.push(body);
+ }
+ return found.filter(expression=>/\bvars\./.test(expression));
+}
+const variablesOf=expression=>[...new Set([...expression.matchAll(/\bvars\.([A-Z0-9_]+)/g)].map(match=>match[1]))];
+
+test('GitHub compares a value that is not set with a string as numbers, so null equals "0"',()=>{
+ assert.equal(looseEqual(null,'0'),true);
+ assert.equal(looseEqual(null,''),true);
+ assert.equal(looseEqual(null,'off'),false);
+ assert.equal(looseEqual('','0'),false,'two strings are compared as strings');
+ assert.equal(looseEqual('OFF','off'),true,'and without regard to case');
+ // The condition as first shipped: skipped with the variable not set (keccak-proving, 12 Dec 2026).
+ const shipped=`!contains(fromJSON('["0","off","false"]'), vars.OPEN_PREVERIFY_SWEEP)`;
+ assert.equal(expressionIsTrue(shipped,{vars:{}}),false);
+ assert.equal(expressionIsTrue(shipped,{vars:{OPEN_PREVERIFY_SWEEP:''}}),true);
+ // A string is compared as a string.
+ const fixed=`!contains(fromJSON('["0","off","false"]'), format('{0}', vars.OPEN_PREVERIFY_SWEEP))`;
+ assert.equal(expressionIsTrue(fixed,{vars:{}}),true);
+ assert.equal(expressionIsTrue(fixed,{vars:{OPEN_PREVERIFY_SWEEP:'0'}}),false);
+ assert.throws(()=>evaluateExpression('hashFiles(1)',{}),/Unsupported function/);
+ assert.throws(()=>evaluateExpression('unknown.value',{}),/Unknown context/);
+});
+
+test('the sweep runs unless its variable turns it off, and an unset variable means on',t=>{
+ for(const policy of policies){
+  const condition=jobCondition(render(policy,t)['preverify.yml'],'preverify');
+  const runs=(event,vars,extra={})=>expressionIsTrue(condition,{vars,github:{ref:'refs/heads/main',event_name:event,
+   event:event==='workflow_run'?{action:'completed',workflow_run:{conclusion:'success'}}:{},...extra}});
+  // Not set at all, and set to nothing: both sweep triggers run.
+  for(const vars of [{},{OPEN_PREVERIFY_SWEEP:''},{OPEN_PREVERIFY_SWEEP:'on'},{OPEN_PREVERIFY_SWEEP:'1'}]){
+   assert.equal(runs('schedule',vars),true,'schedule '+JSON.stringify(vars));
+   assert.equal(runs('workflow_run',vars),true,'workflow_run '+JSON.stringify(vars));
+  }
+  // The off values stop both, in any letter case.
+  for(const value of ['0','off','false','OFF','False']){
+   assert.equal(runs('schedule',{OPEN_PREVERIFY_SWEEP:value}),false,value);
+   assert.equal(runs('workflow_run',{OPEN_PREVERIFY_SWEEP:value}),false,value);
+  }
+  // `schedule` keeps the schedule and stops the sweep after a worker run.
+  assert.equal(runs('schedule',{OPEN_PREVERIFY_SWEEP:'schedule'}),true);
+  assert.equal(runs('workflow_run',{OPEN_PREVERIFY_SWEEP:'schedule'}),false);
+  // A worker run that was skipped whole starts no sweep; any other conclusion does.
+  for(const [conclusion,expected] of [['skipped',false],['failure',true],['cancelled',true]])
+   assert.equal(runs('workflow_run',{},{event:{action:'completed',workflow_run:{conclusion}}}),expected,conclusion);
+  // The variable touches no other trigger, and nothing runs off main.
+  for(const vars of [{},{OPEN_PREVERIFY_SWEEP:'off'}]){
+   assert.equal(runs('workflow_dispatch',vars),true);
+   assert.equal(runs('issue_comment',vars,{event:{action:'created',issue:{pull_request:{}},comment:{body:'Open-Mathematics-Claim: {}'}}}),true);
+   assert.equal(runs('issue_comment',vars,{event:{action:'created',issue:{pull_request:{}},comment:{body:'hello'}}}),false);
+   assert.equal(runs('schedule',vars,{ref:'refs/heads/other'}),false);
+  }
+ }
+});
+
+test('the sweep has one slot unless its variable lists more',t=>{
+ const text=render({version:7},t)['preverify.yml'];
+ const slots=text.match(/\n        slot: (\$\{\{[^\n]*\}\})\n/)?.[1];
+ assert.ok(slots);
+ const of=(event,vars)=>evaluateExpression(slots,{vars,github:{event_name:event}});
+ for(const event of ['schedule','workflow_run']){
+  assert.deepEqual(of(event,{}),[0]);
+  assert.deepEqual(of(event,{OPEN_PREVERIFY_SWEEP_SLOTS:''}),[0]);
+  assert.deepEqual(of(event,{OPEN_PREVERIFY_SWEEP_SLOTS:'[0,1,2]'}),[0,1,2]);
+ }
+ assert.deepEqual(of('workflow_dispatch',{OPEN_PREVERIFY_SWEEP_SLOTS:'[0,1,2]'}),[0]);
+ assert.deepEqual(of('issue_comment',{}),[0]);
+});
+
+test('the preflight group, evaluated as GitHub does, gives two slots with nothing set and the listed count otherwise',t=>{
+ const text=render({version:7},t)['preflight.yml'];
+ const group=text.match(/\n      group: >-\n((?:        [^\n]*\n)+)/)?.[1].split('\n').map(line=>line.trim()).join(' ').trim();
+ assert.ok(group,'the job group is a folded expression');
+ const of=(runId,vars)=>evaluateExpression(group,{vars,github:{run_id:runId}});
+ for(let id=48980456820;id<48980456840;id++){
+  for(const vars of [{},{OPEN_PREFLIGHT_SLOTS:''},{OPEN_PREFLIGHT_SLOTS:'0'},{OPEN_PREFLIGHT_SLOTS:'11'},{OPEN_PREFLIGHT_UNCAPPED:'0'}])
+   assert.equal(of(id,vars),`preflight-slot-${id%2}`,JSON.stringify(vars));
+  for(let count=1;count<=10;count++)
+   assert.equal(of(id,{OPEN_PREFLIGHT_SLOTS:String(count)}),`preflight-slot-${(id%10)%count}`);
+  assert.equal(of(id,{OPEN_PREFLIGHT_UNCAPPED:'1',OPEN_PREFLIGHT_SLOTS:'4'}),`preflight-run-${id}`);
+ }
+});
+
+test('every rendered expression that reads a variable gives the same result for a variable that is not set as for an empty one',t=>{
+ const events=['schedule','workflow_run','workflow_dispatch','issue_comment'];
+ let checked=0;
+ for(const policy of policies){
+  for(const [name,text] of Object.entries(render(policy,t))){
+   for(const expression of variableExpressions(text)){
+    const names=variablesOf(expression);
+    for(const event of events){
+     const context=vars=>({vars,github:{ref:'refs/heads/main',event_name:event,run_id:48980456823,
+      event:{action:event==='workflow_run'?'completed':'created',workflow_run:{conclusion:'success'},issue:{pull_request:{}},comment:{body:'Open-Mathematics-Claim: {}'}}},
+      inputs:{},steps:{prepare:{outputs:{ready:'true',needs_lean:'true'}}},needs:{}});
+     const unset=evaluateExpression(expression,context({}));
+     const empty=evaluateExpression(expression,context(Object.fromEntries(names.map(variable=>[variable,'']))));
+     // An env line gives '' for both; a condition or a group must not change either.
+     assert.deepEqual(unset??'',empty??'',`${name} (${JSON.stringify(policy)}), ${event}: ${expression}`);
+     checked++;
+    }
+   }
+  }
+ }
+ assert.ok(checked>=40,'the workflows read variables in expressions this test evaluated');
+});

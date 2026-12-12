@@ -238,7 +238,7 @@ test('preverify.yml sweeps on a schedule, one serialized job per slot, with a ma
   // Of the run that ended only the conclusion is read, and only in the job condition.
   assert.deepEqual(preverify.match(/github\.event\.workflow_run[.\w]*/g),['github.event.workflow_run.conclusion']);
   // The sweep can be turned off with a repository variable; other triggers do not read it.
-  assert.match(preverify,/      \(github\.event_name == 'workflow_dispatch' \|\|\n      \(github\.event_name == 'schedule' && !contains\(fromJSON\('\["0","off","false"\]'\), vars\.OPEN_PREVERIFY_SWEEP\)\) \|\|\n      \(github\.event_name == 'workflow_run' && github\.event\.workflow_run\.conclusion != 'skipped' && !contains\(fromJSON\('\["0","off","false","schedule"\]'\), vars\.OPEN_PREVERIFY_SWEEP\)\) \|\|\n      \(github\.event\.action == 'created'/);
+  assert.match(preverify,/      \(github\.event_name == 'workflow_dispatch' \|\|\n      \(github\.event_name == 'schedule' && !contains\(fromJSON\('\["0","off","false"\]'\), format\('\{0\}', vars\.OPEN_PREVERIFY_SWEEP\)\)\) \|\|\n      \(github\.event_name == 'workflow_run' && github\.event\.workflow_run\.conclusion != 'skipped' && !contains\(fromJSON\('\["0","off","false","schedule"\]'\), format\('\{0\}', vars\.OPEN_PREVERIFY_SWEEP\)\)\) \|\|\n      \(github\.event\.action == 'created'/);
   // One job unless the sweep variable lists more slots.
   assert.match(preverify,/    strategy:\n      fail-fast: false\n      matrix:\n        slot: \$\{\{ fromJSON\(\(github\.event_name == 'schedule' \|\| github\.event_name == 'workflow_run'\) && vars\.OPEN_PREVERIFY_SWEEP_SLOTS \|\| '\[0\]'\) \}\}\n/);
   // Comment and dispatch groups are unchanged; a sweep slot has one fixed group, so ticks never overlap.
