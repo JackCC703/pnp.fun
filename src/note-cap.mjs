@@ -10,6 +10,7 @@ export const NOTE_ALLOWED_KINDS=['counterexample','failed-approach','research-no
 export const RELATED_CONTRIBUTION_LIMIT=16; // research_v5.py register() ceiling
 export const SAME_AUTHOR_RELATED_LIMIT=10;
 export const CREDITED_INDEX_SCAN_LIMIT=12; // research_v5.py already loads credited_order[-50:] on chain
+export const CREDITED_READ_CONCURRENCY=6; // credited records read at the same time
 export const NOTE_LIMIT_WARNING='Research notes are diagnostic only (kind counterexample, failed-approach, or research-note proving an enrolled target or pinned upstream spec impossible, tight, or unsound), capped at 1 credited note per GitHub account per track (30-point cap on ResearchV6). Submit positive lemmas, algorithms, and optimizations as 6-checker Lean proofs or equivalence-checked ratchet artifacts.';
 export const noteAccountLimitMessage=priorNoteId=>
  `Each GitHub account is limited to at most 1 credited non-formal research note per track (already credited in ${priorNoteId}); submit a 6-checker-verified formal Lean 4.36 proof instead.`;
@@ -56,12 +57,28 @@ export function creditedIndexIds(entries,{inScope=()=>true,limit=CREDITED_INDEX_
 // Confirm each candidate on chain. `skipError` decides which read failures are
 // safe to ignore (for example an unknown id); everything else propagates.
 export async function loadCreditedRecords({ids,readRecord,skipError=()=>false}){
+ // Up to CREDITED_READ_CONCURRENCY reads are in flight at once (each costs a network
+ // round trip), but the outcome is the one the old one-by-one loop gave: results in
+ // `ids` order, and the error of the earliest failing id. Every read settles into its
+ // own slot, so a later failure is never left unhandled and a synchronous throw from
+ // `readRecord` counts as that read's failure. The bound holds whatever the caller's
+ // reader does about pacing: the preflight passes every credited id, not twelve.
+ const settled=new Array(ids.length);
+ let next=0;
+ await Promise.all(Array.from({length:Math.min(CREDITED_READ_CONCURRENCY,ids.length)},async()=>{
+  while(next<ids.length){
+   const index=next++;
+   try{settled[index]={status:'fulfilled',value:await readRecord(ids[index])};}
+   catch(reason){settled[index]={status:'rejected',reason};}
+  }
+ }));
  const records=[];
- for(const id of ids){
-  let record;
-  try{record=await readRecord(id);}
-  catch(error){if(skipError(error))continue;throw error;}
-  const related=relatedRecordFromNative(id,record);
+ for(const [index,outcome] of settled.entries()){
+  if(outcome.status==='rejected'){
+   if(skipError(outcome.reason))continue;
+   throw outcome.reason;
+  }
+  const related=relatedRecordFromNative(ids[index],outcome.value);
   if(related)records.push(related);
  }
  return records;

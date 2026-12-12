@@ -32,10 +32,11 @@ function fetchStore(store,fetchFn){
  return map;
 }
 
+// Fast at first, then every 5 s at most: a longer step only delays noticing that a
+// transaction finished. Callers bound the wait by time (budgetMs), not poll count.
 export function adaptivePollDelay(poll){
  if(poll<3)return 2500;
- if(poll<6)return 5000;
- return 10000;
+ return 5000;
 }
 
 export async function pollWithAdaptiveBackoff({budgetMs,wait=sleep,now=Date.now,step,shouldContinue}){

@@ -415,9 +415,9 @@ test('journaledReview uses adaptive backoff for appeal polling while preserving 
   }), new RegExp(`Transaction UNDETERMINED: ${hash}`));
   assert.equal(REVIEW_POLL_BUDGET_MS, 120 * 2500);
   assert.equal(waits.reduce((a, b) => a + b, 0), REVIEW_POLL_BUDGET_MS);
-  assert.deepEqual(waits.slice(0, 8), [2500, 2500, 2500, 5000, 5000, 5000, 10000, 10000]);
-  assert.equal(waits.at(-1), 7500);
-  assert.equal(polls, 35);
+  assert.deepEqual(waits.slice(0, 8), [2500, 2500, 2500, 5000, 5000, 5000, 5000, 5000]);
+  assert.equal(waits.at(-1), 2500);
+  assert.equal(polls, 63);
 });
 
 test('recoverResearchOperation fails fast on daily quota errors without sleeping or losing temporary classification', async () => {
