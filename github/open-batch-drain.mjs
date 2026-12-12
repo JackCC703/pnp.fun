@@ -331,6 +331,15 @@ function inFlightClaim(entry,report,deployment){
   keys:bound?pipelineClaimKeys({id:entry.id,claim:report.claim?.claim,evidence:report.attestation?.evidence}):{id:entry.id,known:false}};
 }
 
+// One line per claim step: how many GitHub requests it made and what the job token has left
+// of its hourly limit, as the last response reported it.
+export function githubUsageLine({kind,item,before,after,now}){
+ const made=after.requests-before.requests;
+ const left=Number.isFinite(after.remaining)?`; ${after.remaining}${Number.isFinite(after.limit)?` of ${after.limit}`:''} left in the token's limit`+
+  (Number.isFinite(after.reset)?`, reset in ${Math.max(0,Math.ceil((after.reset*1000-now)/60_000))}m`:''):'';
+ return `Pipeline: ${kind} step for claim ${item.commentId} made ${made} GitHub request(s)${left}.`;
+}
+
 export async function drainOpenClaimPipeline({
  github,
  problem,
@@ -446,6 +455,7 @@ export async function drainOpenClaimPipeline({
  async function step(kind,item,call){
   if(busy)throw Object.assign(Error('Pipeline claim steps must not overlap'),{fatal:true});
   busy=true;
+  const used=github?.usage?.();
   try{
    const result=await executeClaim(call);
    outcomes.push({commentId:item.commentId,id:item.id,kind,status:result?.windowDeferred===true?'window-open':'completed'});
@@ -460,7 +470,11 @@ export async function drainOpenClaimPipeline({
     log.warn(`Pipeline claim ${item.commentId} (${item.id}) finished with claim failure: ${message}`);
     outcomes.push({commentId:item.commentId,id:item.id,kind,status:'claim-error',error:message});
    }
-  }finally{busy=false;}
+  }finally{
+   busy=false;
+   const usage=github?.usage?.();
+   if(used&&usage)log.log(githubUsageLine({kind,item,before:used,after:usage,now:now()}));
+  }
  }
 
  // In-flight claims come from the evidence index on every turn, never from memory, so a
