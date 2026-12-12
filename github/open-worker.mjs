@@ -60,7 +60,7 @@ export async function authorizeWalletWork({intake,candidate,report,requestedRetr
 }
 
 export function blockedOpenConsensus(error,failure=String(error.message)){
- if(error.code==='STUDIO_REGISTER_DECIDED')return false;
+ if(['STUDIO_REGISTER_DECIDED','STUDIO_MERGE_AWAITING_FINALITY'].includes(error.code))return false;
  return ['WORKER_ATTESTATION_MISMATCH','STUDIO_FINALIZED_OUTCOME_INVALID','STUDIO_REGISTER_UNEXECUTED'].includes(error.code)||
   /UNDETERMINED|CANCELED|LEADER_TIMEOUT|VALIDATORS_TIMEOUT|Finalized execution failed|failed receipt verification|corrected attribution requires|attribution changed before impact/.test(failure);
 }
@@ -702,6 +702,10 @@ export function formatOpenTrackingComment({report,problem,candidate,pr}){
   whoActsNext=report.operatorStop?'**Operator**: check the evidence described below before dispatching the original claim comment.':
    '**Platform worker**: a later job will read the saved transaction again.';
   stage1='Passed';stage2='Waiting for Studio';stage3='Pending';stage4='Pending';
+ }else if(report.transactions?.merge?.finalityDeferredAt&&openCreditDueAt(report)!==undefined){
+  headline='**Merged. Waiting for the credit transaction to finalize.**';
+  whoActsNext='**Platform worker** — a later job will read the saved transaction again.';
+  stage1='Passed';stage2='Accepted';stage3='Cleared';stage4='Merged (awaiting credit)';
  }else if(report.status==='credited'&&!report.completedAt&&report.impact?.status==='provisional'){
   const pts=report.record?.credited_points||'0';
   const until=Number.isFinite(Number(report.impact.deadline))?new Date(Number(report.impact.deadline)*1000).toISOString():'shortly';
@@ -953,9 +957,11 @@ export async function finishOpenV5Rejection({record,report,check,complete}){
 // finish this report without knowing about an extra field that needs clearing.
 export function openCreditDueAt(report){
  const merge=report?.transactions?.merge;
- if(!merge?.acceptedAt||!merge.hash||merge.receipt||merge.failedReceipt||report.blockedConsensus||!['provisional','approved'].includes(report.status))return;
+ if(!merge?.hash||merge.receipt||merge.failedReceipt||report.blockedConsensus||!['provisional','approved'].includes(report.status))return;
  const accepted=Date.parse(merge.acceptedAt);
  if(Number.isFinite(accepted))return accepted+STUDIO_FINALITY_WINDOW_MS+WINDOW_MARGIN_MS;
+ const deferred=Date.parse(merge.finalityDeferredAt);
+ if(Number.isFinite(deferred))return deferred;
 }
 
 /** Exact index.json entry for one open report (shared by the worker and the impact drain). */
@@ -973,7 +979,7 @@ export function openIndexEntry({report,problem,claim,id,commentId,reportPath=`re
   impact:report.impact?Object.fromEntries(['downstream','status','budget','band_points','paid_points','returned_points','allocations','reason'].map(key=>[key,report.impact[key]])):null,
   dependencies:report.record?.evidence?.dependencies||[],report:reportPath,run:report.run,updatedAt:report.updatedAt,commentId,
   ...(report.registrationPendingSince?{registrationPendingSince:report.registrationPendingSince}:{}),
-  ...(creditDueAt!==undefined?{creditDueAt}:{}),
+  ...(creditDueAt!==undefined?{creditDueAt,...(report.transactions.merge.finalityDeferredAt?{creditFinalityDeferred:true}:{})}:{}),
   needsResume:!report.completedAt&&!report.blockedConsensus&&!report.operatorStop&&!terminal.has(report.status)&&report.status!=='dependency-audit-pending',
  };
 }
@@ -1345,7 +1351,7 @@ async function main(){
    }
   }
   const transact=method==='adjudicate'?journaledReview:journaledTransaction;
-  const saved=report.transactions[stage],pendingMerge=stage==='merge'&&Boolean(saved?.acceptedAt);
+  const saved=report.transactions[stage],pendingMerge=stage==='merge'&&Boolean(saved?.acceptedAt||saved?.finalityDeferredAt);
   const timing={},startedAt=Date.now();
   // `final` calls decide a release or a recovery: they never return at ACCEPTED.
   // A merge may yield only on its first send, after all earlier stages have settled.
@@ -1357,6 +1363,8 @@ async function main(){
     independent:['adjudicate','review_impact'].includes(method),recoverOnly,transactions:report.transactions,stage,save:saveTransaction,receiptForm,
     retryHash:method==='adjudicate'&&!recoverOnly?requestedRetry:undefined,staleIntentAt:priorUpdatedAt,
     deferPendingRegistration:method==='register'&&Boolean(report.registrationPendingSince),
+    trackPendingMerge:method==='confirm_merge'&&d.protocolVersion===6,
+    deferPendingMerge:method==='confirm_merge'&&Boolean(saved?.finalityDeferredAt),
     notBefore:claimHistoryBound(createdAt),timing,...(early?{acceptAccepted:true}:{}),
    });
    if(stage==='register'&&result.receipt){
@@ -1370,12 +1378,19 @@ async function main(){
     delete report.operatorStop;delete report.blockedConsensus;delete report.error;
    }
    if(earlyMerge&&result.acceptedReceipt)return {creditPending:true};
-   if(stage==='merge')needsMergeReceipt=false;
+   if(stage==='merge'){
+    needsMergeReceipt=false;
+    if(saved?.finalityDeferredAt){
+     delete saved.finalityDeferredAt;
+     delete report.error;
+    }
+   }
    if(early&&!earlyMerge)accepted.note(stage,{client,method,args},result);
    return result.hash;
   }catch(error){
    if(pendingMerge&&blockedOpenConsensus(error)){
     delete saved.acceptedAt;
+    delete saved.finalityDeferredAt;
     if(report.timings?.merge)delete report.timings.merge.acceptedMs;
    }
    if(stage==='register'&&(error instanceof FinalizedExecutionError||
@@ -1415,7 +1430,7 @@ async function main(){
  const creditAfterFinality=actOnAccepted&&/^(1|true|on)$/i.test(String(env.OPEN_WORKER_CREDIT_AFTER_FINALITY??'').trim());
  // A restart can first see the credited native record before the journal has its receipt.
  const priorMerge=report.transactions.merge;
- const resumeMerge=Boolean(priorMerge&&(creditAfterFinality||priorMerge.acceptedAt)&&(!priorMerge.receipt||!report.outcome));
+ const resumeMerge=d.protocolVersion===6&&Boolean(priorMerge&&(!priorMerge.receipt||!report.outcome));
  let needsMergeReceipt=resumeMerge;
  const accepted=openAcceptedStages({
   enabled:actOnAccepted,
@@ -1652,6 +1667,14 @@ async function main(){
    if(readError instanceof EvidenceChangedElsewhere)throw readError;
    failure+='\nFinalized record: '+safeError(readError);return 'unread';
   })==='dropped')console.warn('Registration did not finalize as accepted; the accepted record was dropped.');
+  if(cause.code==='STUDIO_MERGE_AWAITING_FINALITY'){
+   report.transactions.merge.finalityDeferredAt??=new Date().toISOString();
+   report.error=safeError(cause);
+   delete report.temporaryFailure;delete report.blockedConsensus;
+   await save();
+   console.warn('Merge confirmation deferred:',report.error);
+   return {id,commentId,status:report.status,deferred:true};
+  }
   if(cause.code==='STUDIO_REGISTER_DECIDED'||cause.code==='STUDIO_NONCE_UNRESOLVED'||cause instanceof CanonicalMergeMismatch){
    const registration=cause.code==='STUDIO_REGISTER_DECIDED';
    if(registration)report.registrationPendingSince??=new Date().toISOString();
@@ -1659,7 +1682,8 @@ async function main(){
    if(needsOperator)report.operatorStop={stage:registration?'register':cause.stage??'merge'};
    report.blockedConsensus=needsOperator||(releaseOnly&&report.blockedConsensus===true);
    report.status=registration?'registration-pending':openClaimFailureOutcome(report,cause).status;
-   report.error=registration&&needsOperator?'Registration still awaits finality. Inspect the saved hash in Studio. '+safeError(cause):safeError(cause);
+   const detail=registration&&!needsOperator?failure:safeError(cause);
+   report.error=registration&&needsOperator?'Registration still awaits finality. Inspect the saved hash in Studio. '+detail:detail;
    report.temporaryFailure=false;
    await save();
    console.warn('Claim deferred:',report.error);

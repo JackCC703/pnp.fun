@@ -337,6 +337,13 @@ function world(specs,{clock=0,inFlight=[]}={}){
     if(entry.creditDueAt){
      events.push(['settle',c.id,clock]);
      assert.ok(clock>=entry.creditDueAt);
+     if(c.deferCredit&&!report.transactions.merge.finalityDeferredAt){
+      clock++;
+      report.transactions.merge.finalityDeferredAt=new Date(clock).toISOString();
+      entry.creditFinalityDeferred=true;
+      entry.updatedAt=iso(clock);
+      return {status:entry.status,deferred:true};
+     }
      delete entry.creditDueAt;
      settle(c,'credited');return {status:'credited'};
     }
@@ -362,6 +369,13 @@ function world(specs,{clock=0,inFlight=[]}={}){
  return {claims,index,events,reads,expected,options,now:()=>clock,maxOpen:()=>maxOpen,
   order:()=>events.map(([kind,id])=>`${kind} ${id}`),statuses:()=>Object.fromEntries(index.map(e=>[e.id,e.status]))};
 }
+
+test('a deferred credit recheck holds conflicts and lets unrelated claims use the last slot',async()=>{
+ const w=world([{creditStatus:'provisional',deferCredit:true},{author:1},{endsAtStart:'rejected'}]);
+ await drainOpenClaimPipeline({...w.options,maxDepth:1});
+ assert.deepEqual(w.order(),['start c1','merge c1','settle c1','start c3']);
+ assert.equal(w.index.find(e=>e.id==='c1').creditFinalityDeferred,true);
+});
 
 test('independent claims overlap their windows and each merges after its own window',async()=>{
  const w=world([{},{},{}]);

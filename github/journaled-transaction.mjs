@@ -9,7 +9,7 @@ import { studioEnvelopeFailure } from '../src/studio-client.mjs';
 const ADDRESS = /^0x[0-9a-f]{40}$/i;
 const HASH = /^0x[0-9a-f]{64}$/i;
 const activeJournals = new WeakMap();
-const KNOWN_MATCH = new Set(['STUDIO_MATCH_UNFINALIZED', 'STUDIO_MATCH_UNAVAILABLE', 'STUDIO_MATCH_INVALID', 'STUDIO_REGISTER_DECIDED', 'STUDIO_REGISTER_UNEXECUTED']);
+const KNOWN_MATCH = new Set(['STUDIO_MATCH_UNFINALIZED', 'STUDIO_MATCH_UNAVAILABLE', 'STUDIO_MATCH_INVALID', 'STUDIO_REGISTER_DECIDED', 'STUDIO_REGISTER_UNEXECUTED', 'STUDIO_MERGE_AWAITING_FINALITY']);
 const NONCE_HISTORY_BUDGET_MS = 30_000;
 export const UNBROADCAST_GRACE_MS = 120_000;
 
@@ -38,6 +38,7 @@ function sameIntent(saved, expected) {
 export async function journaledTransaction({
   client, address, sender, method, args, independent = false, transactions, stage, save, recoverOnly = false,
   staleIntentAt, now = Date.now, wait, notBefore, timing, acceptAccepted = false, receiptForm, deferPendingRegistration = false,
+  trackPendingMerge = false, deferPendingMerge = false,
 }) {
   if (typeof address !== 'string' || !ADDRESS.test(address) ||
       typeof sender !== 'string' || !ADDRESS.test(sender) ||
@@ -126,7 +127,7 @@ export async function journaledTransaction({
     // scan stays complete whenever the history still fits the reader's row limit.
     async function lookup(consumedNonce) {
       try {
-        return await recoverReceipt(client, { ...expected, consumedNonce,
+        return await recoverReceipt(client, { ...expected, consumedNonce, trackPendingMerge,
           ...(notBefore === undefined ? {} : { since: notBefore, complete: Boolean(entry) }) });
       } catch (error) {
         if (error instanceof FinalizedExecutionError) {
@@ -253,8 +254,9 @@ export async function journaledTransaction({
     // The journal stores copies of receipts, so resume verifies the native transaction again.
     let receipt, final = true;
     try {
-      if (acceptAccepted && !deferPendingRegistration) ({ receipt, final } = await acceptedOrFinalized(client, entry.hash, expected));
-      else receipt = await finalized(client, entry.hash, expected, { deferPendingRegistration });
+      const polling = { deferPendingRegistration, trackPendingMerge, deferPendingMerge };
+      if (acceptAccepted && !deferPendingRegistration) ({ receipt, final } = await acceptedOrFinalized(client, entry.hash, expected, polling));
+      else receipt = await finalized(client, entry.hash, expected, polling);
     } catch (error) {
       if (error instanceof FinalizedExecutionError) await rememberFailure(error);
       throw error;

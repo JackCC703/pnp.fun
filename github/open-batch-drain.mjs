@@ -335,6 +335,7 @@ function inFlightClaim(entry,report,deployment){
  const window=bound&&report.status==='provisional'&&Number.isSafeInteger(deadline)&&deadline>0;
  // An unreadable in-flight report is due at once (its own pass reports the problem) and overlaps nothing.
  return {id:entry.id,pr:report?.claim?.claim?.pr??entry.pr,commentId:entry.commentId,creditPending:creditDueAt!==undefined,
+  creditFinalityDeferred:creditDueAt!==undefined&&Boolean(report.transactions.merge.finalityDeferredAt),
   dueAt:creditDueAt??(window?deadline*1000+WINDOW_MARGIN_MS:0),
   keys:creditDueAt!==undefined||window?pipelineClaimKeys({id:entry.id,claim:report.claim?.claim,evidence:report.attestation?.evidence}):{id:entry.id,known:false}};
 }
@@ -711,13 +712,15 @@ export async function drainOpenClaimPipeline({
    return Boolean(pass)&&!(long&&pass.count<PIPELINE_MERGE_PASSES&&now()-pass.at>=mergeRetryMs);
   };
   const pending=flight.filter(item=>!passed(item));
-  const depth=flight.filter(item=>item.creditPending||!passed(item)).length;
+  // Keep the conflict keys, but a delayed finality check uses no challenge-window slot.
+  const depth=flight.filter(item=>!item.creditFinalityDeferred&&(item.creditPending||!passed(item))).length;
 
   // 1. A closed window goes first: merge or finalize the oldest one.
   const ending=!starting||remaining()<=startReserveMs||startedCount>=maxClaims;
-  const credits=ending?pending.filter(item=>item.creditPending):[];
+  const credits=ending?pending.filter(item=>item.creditPending&&!item.creditFinalityDeferred):[];
   const toSettle=credits.length?credits:pending;
-  const due=toSettle.filter(item=>item.dueAt<=now()).sort((a,b)=>a.dueAt-b.dueAt||a.commentId-b.commentId)[0];
+  const due=toSettle.filter(item=>item.dueAt<=now()).sort((a,b)=>
+   Number(a.creditFinalityDeferred)-Number(b.creditFinalityDeferred)||a.dueAt-b.dueAt||a.commentId-b.commentId)[0];
   if(due){
    // The steps after the drain need the margin under the job timeout, so a merge pass
    // starts only with its allowance of budget left.

@@ -36,7 +36,7 @@ function readHistoryCall(row) {
 // Null is an absence from this Studio history snapshot, which can lag a new broadcast.
 // `since` (epoch ms) is a time before which this exact call cannot have been sent.
 // It lets the history reader stop early; `complete` prefers the whole history.
-export async function recoverReceipt(client, { address, sender, method, args, independent = false, since, complete = false, consumedNonce }) {
+export async function recoverReceipt(client, { address, sender, method, args, independent = false, since, complete = false, consumedNonce, trackPendingMerge = false }) {
   if (typeof address !== 'string' || !ADDRESS.test(address) ||
       typeof sender !== 'string' || !ADDRESS.test(sender) ||
       typeof method !== 'string' || !method || !Array.isArray(args) || typeof independent !== 'boolean' ||
@@ -113,6 +113,11 @@ export async function recoverReceipt(client, { address, sender, method, args, in
     });
   }
   if (!receipt || !matchesAddress(receipt.from_address, sender)) {
+    if (receipt && trackPendingMerge) {
+      throw Object.assign(Error(`Matching Studio transaction ${hash} failed receipt verification: unexpected sender`), {
+        code: 'STUDIO_MATCH_INVALID', hash,
+      });
+    }
     throw Object.assign(Error(`Matching Studio transaction ${hash} is unavailable or has an unexpected sender`), {
       code: 'STUDIO_MATCH_UNAVAILABLE', hash,
     });
@@ -124,12 +129,14 @@ export async function recoverReceipt(client, { address, sender, method, args, in
       code: 'STUDIO_MATCH_INVALID', hash,
     });
   }
-  if (method === 'register') {
+  if (method === 'register' || trackPendingMerge) {
     try {
-      const verified = finalReceipt(receipt, status, hash, { address, sender, method, args, independent });
+      const verified = finalReceipt(receipt, status, hash, { address, sender, method, args, independent },
+        {trackPendingMerge, deferPendingMerge: trackPendingMerge});
       if (verified) return { hash, receipt: verified };
     } catch (error) {
-      if (error instanceof FinalizedExecutionError || ['STUDIO_REGISTER_DECIDED','STUDIO_REGISTER_UNEXECUTED'].includes(error.code)) throw error;
+      if (error instanceof FinalizedExecutionError ||
+          ['STUDIO_REGISTER_DECIDED','STUDIO_REGISTER_UNEXECUTED','STUDIO_MERGE_AWAITING_FINALITY','STUDIO_MATCH_INVALID'].includes(error.code)) throw error;
       throw Object.assign(Error(`Matching Studio transaction ${hash} failed receipt verification: ${error.message}`), {
         code: 'STUDIO_MATCH_INVALID', hash,
       });

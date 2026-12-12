@@ -82,6 +82,30 @@ test('revalidates exact PR and protection after check reads immediately before m
   }
 });
 
+test('a change during the merge intent save stops the merge even if the head is unchanged',async()=>{
+  for(const kind of ['target','rules','draft']){
+    const f=fixture();let saved=false;
+    f.journal.beforeMerge=async()=>{saved=true;};
+    f.github.pr=async()=>({...f.pr(),draft:saved&&kind==='draft',
+      base:{sha:base,ref:saved&&kind==='target'?'main':'research'}});
+    f.github.protection=async()=>({...f.policy,rulesDigest:saved&&kind==='rules'?'changed':'original'});
+    await assert.rejects(executeDecision(f),/changed|mechanically mergeable/);
+    assert.equal(saved,true);assert.equal(f.calls.merged,0);assert.equal(f.calls.credited,0);
+  }
+});
+
+test('a delayed final snapshot does not repeat the merge intent write',async()=>{
+  const f=fixture();let saves=0,slow=true;
+  f.journal.beforeMerge=async()=>{saves++;};
+  f.github.pr=async()=>{
+    if(saves&&slow){slow=false;return {...f.pr(),mergeable:null};}
+    return f.pr();
+  };
+  await executeDecision(f);
+  assert.equal(saves,1);assert.deepEqual(f.calls.waited,[2000]);
+  assert.equal(f.calls.merged,1);assert.equal(f.calls.credited,1);
+});
+
 test('wrong published check identity cannot enter the journal or merge',async()=>{
   for(const edit of [{id:0},{app:{id:999}},{head_sha:base},{external_id:'other'},
     {name:'unrelated'},{status:'in_progress'},{conclusion:'failure'}]){

@@ -474,26 +474,47 @@ function pollsPerBudget(budget=FINALIZED_POLL_BUDGET_MS){
  for(let poll=0;;poll++){polls++;const left=budget-waited;if(left<=0)return polls;waited+=Math.min(adaptivePollDelay(poll),left);}
 }
 
-test('7. a failure after an accepted register whose finality wait times out settles once and keeps the accepted record',async t=>{
+test('7. a failure after an accepted register whose finality wait times out defers once and keeps the accepted record',async t=>{
  const w=await acceptedWorld();t.after(w.cleanup);
  w.script('register',['PENDING','ACCEPTED']);
  w.state.writeFails.adjudicate=Error('Studio refused the review call');
  const outcome=await w.run();
  const events=w.since();
- assert.match(outcome.error??'',/Studio refused the review call/);
- assert.match(outcome.failure,/Accepted transaction did not finalize as accepted: Finality timeout/);
+ assert.equal(outcome.deferred,true);
+ assert.match(w.saved().error,/Studio refused the review call/);
+ assert.match(w.saved().error,/Finality timeout.*ACCEPTED/);
  const review=events.indexOf('write:adjudicate');
  const after=events.slice(review+1);
  // One settle: exactly one budget of register reads, all still ACCEPTED, and no second wait.
- // After the wait, one more read asks whether Studio ended the registration without executing it.
- assert.equal(after.filter(event=>event.startsWith('read:register:')).length,pollsPerBudget()+1);
- assert.equal(reads(after,'register','ACCEPTED'),pollsPerBudget()+1);
+ // The last poll already bound this nonfinal receipt to the exact registration.
+ assert.equal(after.filter(event=>event.startsWith('read:register:')).length,pollsPerBudget());
+ assert.equal(reads(after,'register','ACCEPTED'),pollsPerBudget());
  assert.equal(after.some(event=>event.startsWith('write:')),false,'no release is attempted');
  assert.equal(after.some(event=>event.startsWith('native:')),false,'finalized state is not read while register is not final');
  const report=w.saved();
  assert.equal(report.recordAcceptedOnly,true);
  assert.equal(report.transactions.register.receipt,undefined);
  assert.equal(report.record.status,'submitted');
+});
+
+for(const actOnAccepted of [false,true])test('a first registration still PENDING at its poll budget defers, accepted switch '+actOnAccepted,async t=>{
+ const w=await acceptedWorld();t.after(w.cleanup);
+ w.script('register',['PENDING']);
+ assert.equal((await w.run({actOnAccepted})).deferred,true);
+ assert.equal(reads(w.since(),'register','PENDING'),pollsPerBudget());
+ const since=w.saved().registrationPendingSince;
+ assert.ok(since);
+ assert.equal(w.index().registrationPendingSince,since);
+ assert.equal(w.index().needsResume,true);
+ assert.equal(w.saved().transactions.register.hash,REGISTER);
+ assert.equal((await w.run({actOnAccepted})).deferred,true);
+ assert.equal(reads(w.since(),'register','PENDING'),1);
+ assert.equal(w.saved().registrationPendingSince,since);
+ w.script('register',['FINALIZED'],{now:true});
+ assert.equal((await w.run({actOnAccepted})).windowDeferred,true);
+ assert.equal(w.saved().registrationPendingSince,undefined);
+ assert.equal(w.saved().transactions.register.receipt.status,'FINALIZED');
+ assert.equal(w.state.events.filter(event=>event==='write:register').length,1);
 });
 
 test('8. a review that cannot be sent and a register that then finalizes as failed end as a registration rejection',async t=>{
@@ -527,10 +548,11 @@ test('9. a failed pass whose record is still accepted-only does not start the st
  Object.defineProperty(w.state.writeFails,'adjudicate',{get(){w.state.pr.head={sha:commit('b')};return Error('Studio refused the review call');}});
  const outcome=await w.run();
  const events=w.since();
- assert.match(outcome.error??'',/Studio refused the review call/);
+ assert.equal(outcome.deferred,true);
+ assert.match(w.saved().error,/Studio refused the review call/);
  const after=events.slice(events.indexOf('write:adjudicate')+1);
- // One finality wait and one status read: the recovery would wait for the same finality again.
- assert.equal(after.filter(event=>event.startsWith('read:register:')).length,pollsPerBudget()+1);
+ // One finality wait. The recovery would wait for the same finality again.
+ assert.equal(after.filter(event=>event.startsWith('read:register:')).length,pollsPerBudget());
  assert.equal(after.some(event=>event.startsWith('write:')),false,'no release on a registration that is not final');
  assert.equal(after.some(event=>event.startsWith('native:')),false);
  assert.equal(w.saved().recordAcceptedOnly,true);
@@ -1175,7 +1197,8 @@ test('pending merge replay on the previous worker and with the switch disabled',
  }
 });
 
-test('a crash after confirm_merge broadcast before the hash save recovers the exact call from history',async t=>{
+for(const [on,historyStatus] of [[true,'FINALIZED'],[false,'FINALIZED'],[false,'UNDETERMINED'],[false,'CANCELED']])
+test(`a lost confirm_merge hash recovers from ${historyStatus} history, switch ${on}`,async t=>{
  const w=await creditMergeWorld(t,executeOpenClaim,creditOptions('1'));
  w.state.beforePut=(route,data)=>{
   if(route.includes('/reports/')&&data.transactions.merge?.hash)throw new EvidenceChangedElsewhere();
@@ -1187,11 +1210,57 @@ test('a crash after confirm_merge broadcast before the hash save recovers the ex
  const tx=w.tx('confirm_merge');
  w.state.history=[{hash:tx.hash,from_address:tx.from,to_address:w.problem.deployment.contract,type:2,
   data:{calldata:Buffer.from(abi.calldata.encode({method:tx.method,args:tx.args})).toString('base64')}}];
- w.script('confirm_merge',['FINALIZED'],{now:true});
- const end=await w.run();
+ const options=creditOptions(on?'1':'off');
+ w.script('confirm_merge',[historyStatus],{now:true});
+ if(historyStatus==='CANCELED'){
+  assert.match((await w.run(options)).error,/CANCELED/);
+  assert.equal(w.saved().transactions.merge.hash,tx.hash);
+  assert.equal(w.index().needsResume,false);
+  assertUncredited(w);
+  return;
+ }
+ if(historyStatus==='UNDETERMINED'){
+  assert.equal((await w.run(options)).deferred,true);
+  assert.equal(reads(w.since(),'confirm_merge','UNDETERMINED'),1);
+  assert.equal(w.saved().transactions.merge.hash,tx.hash);
+  assert.equal(w.saved().transactions.merge.acceptedAt,undefined);
+  assert.equal(w.index().creditFinalityDeferred,true);
+  assertUncredited(w);
+  w.script('confirm_merge',['FINALIZED'],{now:true});
+ }
+ const end=await w.run(options);
  assert.equal(end.status,'credited',end.failure??'expected the worker to finish the credit');
  assert.equal(w.saved().transactions.merge.receipt.hash,tx.hash);
  assert.equal(w.state.txs.filter(t=>t.method==='confirm_merge').length,1);
+});
+
+for(const status of ['UNDETERMINED','ACCEPTED'])test('unfinalized merge '+status+' retains its hash and can later settle',async t=>{
+ const w=await creditMergeWorld(t,executeOpenClaim,creditOptions('1'));
+ assert.equal((await w.run()).status,'credit-pending');
+ const before=w.saved().transactions.merge;
+ w.script('confirm_merge',[status],{now:true});
+ assert.equal((await w.run(creditOptions('off'))).deferred,true);
+ assert.equal(reads(w.since(),'confirm_merge',status),status==='ACCEPTED'?pollsPerBudget():1);
+ assertUncredited(w);
+ assert.equal(w.saved().transactions.merge.acceptedAt,before.acceptedAt);
+ assert.equal(w.saved().transactions.merge.hash,before.hash);
+ assert.equal(w.saved().blockedConsensus,undefined);
+ assert.equal(w.index().needsResume,true);
+ assert.equal(w.index().creditFinalityDeferred,true);
+ assert.equal(w.index().creditDueAt,Date.parse(before.acceptedAt)+31_500);
+
+ w.script('confirm_merge',['APPEAL_COMMITTING'],{now:true});
+ assert.equal((await w.run(creditOptions('off'))).deferred,true);
+ assert.equal(reads(w.since(),'confirm_merge','APPEAL_COMMITTING'),1);
+ assertUncredited(w);
+
+ w.script('confirm_merge',['FINALIZED'],{now:true});
+ assert.equal((await w.run(creditOptions('off'))).status,'credited');
+ assert.equal(w.saved().transactions.merge.receipt.hash,before.hash);
+ assert.equal(w.saved().transactions.merge.finalityDeferredAt,undefined);
+ assert.equal(w.index().creditFinalityDeferred,undefined);
+ assert.equal(w.index().needsResume,false);
+ assert.equal(w.state.events.filter(event=>event==='write:confirm_merge').length,1);
 });
 
 test('a credited native record cannot bypass a mismatched finalized merge receipt',async t=>{

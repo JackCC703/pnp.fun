@@ -522,10 +522,10 @@ export async function selectOpenClaim({github,problem,event={},eventName,readEvi
   }
   return null;
  }
- // A merged result can wait on another attribution case indefinitely. It
- // should not consume every sweep while new contributor requests are ready.
- const waitsForRegistration=entry=>entry.registrationPendingSince&&Date.now()-Date.parse(entry.registrationPendingSince)<REGISTRATION_WAIT_MS;
- const waiting=new Set(entries.filter(waitsForRegistration).map(entry=>entry.commentId));
+ // Finality and deferred impact can outlast a sweep. Try new contributor requests first.
+ const waitsForFinality=entry=>entry.creditFinalityDeferred===true||
+  (entry.registrationPendingSince&&Date.now()-Date.parse(entry.registrationPendingSince)<REGISTRATION_WAIT_MS);
+ const waiting=new Set(entries.filter(waitsForFinality).map(entry=>entry.commentId));
  const active=await firstResumable(resumable.filter(entry=>entry.status!=='credited'&&!waiting.has(entry.commentId)));
  if(active)return active;
  const prs=await listPulls(github,d.branch,MAX_OPEN_PR_PAGES);

@@ -132,7 +132,7 @@ export function latestCheck(checks,{head,name,appId}){
   return matching.reduce((latest,check)=>!latest||check.id>latest.id?check:latest,null);
 }
 
-async function waitForMerge({d,github,policy,finalCheck,evidenceCheck,wait,now,verifySnapshot}){
+async function waitForMerge({d,github,journal,policy,finalCheck,evidenceCheck,wait,now,verifySnapshot}){
   const timeoutMs=60000,pollMs=2000,deadline=now()+timeoutMs;
   // Without strict status checks GitHub reports an ancestor-based PR as `behind`;
   // the tree-conservation proof after merge replaces the up-to-date requirement.
@@ -158,8 +158,8 @@ async function waitForMerge({d,github,policy,finalCheck,evidenceCheck,wait,now,v
     if(!current.merged&&(current.state!=='open'||current.draft===true||current.mergeable===false))throw Error('PR not mechanically mergeable');
     return current;
   }
-  // GitHub's check store and rules engine can lag the successful POST. Only
-  // observe here: never replace a native decision or bypass repository rules.
+  // GitHub's check store and rules engine can lag the successful POST.
+  let intentSaved=false;
   for(let attempt=0;attempt<=timeoutMs/pollMs;attempt++){
     if(attempt)await wait(Math.min(pollMs,Math.max(0,deadline-now())));
     if(now()>=deadline)timeout();
@@ -175,6 +175,12 @@ async function waitForMerge({d,github,policy,finalCheck,evidenceCheck,wait,now,v
     const verified=successfulCheck(latestCheck(evidenceChecks,evidenceBinding),evidenceBinding);
     if(now()>=deadline)timeout();
     if(visible&&verified&&current.mergeable===true&&stateReady(current.mergeable_state)){
+      // Saving the intent can take several network round trips. GitHub only
+      // binds the head on merge, so recheck the target and rules after saving.
+      if(!intentSaved){
+        await journal.beforeMerge?.(d);
+        intentSaved=true;
+      }
       const ready=await snapshot();
       if(now()>=deadline)timeout();
       if(ready.merged||(ready.mergeable===true&&stateReady(ready.mergeable_state)))return ready;
@@ -222,14 +228,13 @@ export async function executeDecision({id,chain,github,journal,evidenceCheck='op
      finalCheck.external_id!==d.receiptHash||!successfulCheck(finalCheck,{head:d.head,name:'open-mathematics/finalized',appId:d.appId}))
     throw Error('Finalized check does not bind the approved head and receipt');
   await journal.finalizedCheck?.({id:finalCheck.id,head:d.head,receiptHash:d.receiptHash});
-  const current=await waitForMerge({d,github,policy,finalCheck,evidenceCheck,wait,now,verifySnapshot});
+  const current=await waitForMerge({d,github,journal,policy,finalCheck,evidenceCheck,wait,now,verifySnapshot});
   let merged;
   if(current.merged){
     if(journal.ownsMerge&&!journal.ownsMerge(d,current))throw new CanonicalMergeMismatch('PR merged before this claim was approved');
     merged={merged:true,sha:current.merge_commit_sha};
   }else{
     if(current.state!=='open'||current.mergeable!==true)throw Error('PR not mechanically mergeable');
-    await journal.beforeMerge?.(d);
     merged=await github.merge(d.pr,d.head);
   }
   if(!merged.merged||!merged.sha)throw Error('Merge not confirmed');
