@@ -8,7 +8,7 @@ import {
  PIPELINE_MERGE_PASSES,PIPELINE_MERGE_RETRY_MS,PIPELINE_RECONCILE_MS,PIPELINE_SKIP_REFRESH_MS,
  drainOpenClaimPipeline,pipelineCandidateKeys,pipelineClaimKeys,pipelineConflict,
 } from '../github/open-batch-drain.mjs';
-import {HISTORY_BOUND_MARGIN_MS,WINDOW_DEFER_MIN_MS,claimHistoryBound,deferOpenChallengeWindow,formatOpenTrackingComment,inFlightAcceptedIds,noteOpenInFlightAtAdjudication,
+import {HISTORY_BOUND_MARGIN_MS,WINDOW_DEFER_MIN_MS,claimHistoryBound,completeOpenContribution,deferOpenChallengeWindow,formatOpenTrackingComment,inFlightAcceptedIds,noteOpenInFlightAtAdjudication,
  openIndexEntry,openPipelineEnabled,runOpenV6Decision} from '../github/open-worker.mjs';
 
 const MIN=60_000,WINDOW=300_000;
@@ -44,7 +44,7 @@ function decisionHarness({status='submitted',accept=true,deadlineMs,clock=1_000_
   reconcileImpact:async()=>({deferred:false}),
   beforeAdjudicate:async record=>{noted.push(Number(record.round));},
   ...overrides});
- return {state,calls,waits,noted,run,advance:ms=>{clock+=ms;},id};
+ return {state,report,calls,waits,noted,run,advance:ms=>{clock+=ms;},id};
 }
 
 test('with deferral on, a fresh review ends the pass at the verified provisional record without sleeping or merging',async()=>{
@@ -65,6 +65,45 @@ test('with deferral on, a fresh review ends the pass at the verified provisional
  assert.deepEqual(h.calls,['adjudicate','adjudicate:recover','adjudicate:recover','merge']);
  assert.equal(h.waits.length,1);
  assert.deepEqual(h.noted,[0],'a resumed provisional record is not noted again');
+});
+
+test('passing the caller record saves one Studio get and save on start and merge with identical report bytes',async t=>{
+ t.mock.timers.enable({apis:['Date'],now:1_000_000_000});
+ for(const status of ['submitted','provisional']){
+  async function step(reuse){
+   const h=decisionHarness({status,deadlineMs:0}),reads=[],saves=[];
+   const save=async()=>saves.push(JSON.stringify(h.report));
+   const recordState=async()=>{
+    h.report.record=structuredClone(h.state.record);
+    h.report.status=h.report.record.status;
+    reads.push(h.report.status);
+    await save();
+    return h.report.record;
+   };
+   const record=await recordState();
+   const result=await h.run({recordState,deferWindow:true,...(reuse?{initialRecord:record}:{})});
+   if(result.windowDeferred)await deferOpenChallengeWindow({report:h.report,record:result.record,save});
+   else await completeOpenContribution({report:h.report,claim:{wallet:'wallet'},native:async()=>'400',save});
+   return {reads,saves};
+  }
+  const old=await step(false),current=await step(true);
+  assert.deepEqual(current.reads,status==='submitted'?['submitted','provisional']:['provisional','provisional','credited']);
+  assert.deepEqual(old.reads,[status,...current.reads]);
+  assert.deepEqual(old.saves,[old.saves[0],...current.saves]);
+  assert.equal(current.saves.at(-1),old.saves.at(-1));
+ }
+});
+
+test('a stale registered PR after the window is expired before the merge decision',async()=>{
+ const h=decisionHarness({status:'provisional',deadlineMs:0});
+ let expired=0;
+ await assert.rejects(h.run({
+  waitWindow:async()=>{h.calls.push('window');},
+  github:{pr:async()=>({merged:false,state:'closed'})},
+  expireIfStale:async current=>{assert.equal(current.state,'closed');expired++;return true;},
+ }),/Stale PR expired/);
+ assert.equal(expired,1);
+ assert.deepEqual(h.calls,['adjudicate:recover','window']);
 });
 
 test('without the flag the pass waits out the window exactly as before',async()=>{

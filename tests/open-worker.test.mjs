@@ -19,7 +19,7 @@ import {
 import {FinalizedExecutionError,clean} from "../github/runtime.mjs";
 import {prepareOpenPriorContext,settleOpenImpact,verifierRun,prepareWalletWork,blockedOpenConsensus,openEvidenceJSON,requireOpenRecord,expireUnregisteredOpenReport,openClaimFailureOutcome,adjudicateOpenRecord,recoverStaleOpenRegistration,bindOpenRegistration,
  savedRegisteredEvidence,releaseOnlyForFencedClaim,dispatchedCommentId,recordOpenFailure,openIndexEntry,executeOpenClaim,
- writeOpenReport,evidenceWriteConflict,forgetOpenIndexWrites,drainElapsedCreditedImpacts} from '../github/open-worker.mjs';
+ syncOpenTrackingComment,writeOpenReport,evidenceWriteConflict,forgetOpenIndexWrites,drainElapsedCreditedImpacts} from '../github/open-worker.mjs';
 import {serializeEvidenceFile} from '../github/evidence-file.mjs';
 
 const commit=x=>x.repeat(40);
@@ -1505,7 +1505,8 @@ test('a save that would upload what this run last saved is skipped; the first sa
  for(let i=1;i<reports.length;i++)assert.notDeepEqual(withoutStamp(reports[i].data),withoutStamp(reports[i-1].data),'save '+i);
  // A run whose first save changes nothing still writes it, with a new updatedAt.
  // The register receipt and native record this run saved make the next run's first save a no-op.
- const again=await releaseWorld({pr:CLOSED,strict:true,report:{...withoutStamp(reports[0].data),record:reports[1].data.record}});t.after(again.cleanup);
+ const again=await releaseWorld({pr:CLOSED,strict:true,report:{...withoutStamp(reports[0].data),
+  trackingCommentId:reports[1].data.trackingCommentId,record:reports[1].data.record}});t.after(again.cleanup);
  const before=structuredClone(again.saved()),seenAgain=uploads(again);
  assert.equal(await again.run(),null);
  const first=putsOf(seenAgain,again.file)[0];
@@ -1582,8 +1583,10 @@ test('a switch-off release uploads the same report bytes as the worker before sh
  const w=await releaseWorld({pr:CLOSED,strict:true});t.after(w.cleanup);
  const seen=uploads(w);
  assert.equal(await w.run({env:{OPEN_WORKER_SHORT_RECEIPTS:'off'}}),null);
- // Digest of the actual evidence PUT body from the previous worker on this fixed clock.
- const bytes=putsOf(seen,w.file).at(-1).bytes;
+ // Digest of the actual evidence PUT body from the worker before short receipts on this fixed
+ // clock. The check marker and tracker id were added to reports later and are set aside here.
+ const {evidenceCheck:_check,trackingCommentId:_tracker,...before}=JSON.parse(putsOf(seen,w.file).at(-1).bytes.toString());
+ const bytes=serializeEvidenceFile(w.file,before);
  assert.equal(digest(bytes),'4e506f73fd0f26afb5a3b47c36503e7519eeeaa654f70eeda5ed8d6bf56b4dff');
 });
 
@@ -1615,5 +1618,29 @@ test('the elapsed impact drain verifies its own report stage and honors the trac
   assert.equal(stage.receipt.hash,impactHash);
   assert.equal(stage.receipt.form,value==='true'?'short-v1':undefined);
   assert.equal(Boolean(stage.receipt.data),value==='off');
+ }
+});
+
+test('a deleted saved tracker is found or recreated once and other PATCH failures propagate',async()=>{
+ for(const replacement of [null,12]){
+  const calls=[],report={trackingCommentId:11};
+  const github={request:async(path,options)=>{
+   calls.push([options?.method??'GET',path]);
+   if(path==='/issues/comments/11')throw Error('GitHub 404');
+   if(!options)return replacement?[{id:replacement,user:{type:'Bot'},body:'<!-- open-mathematics-status:42 -->'}]:[];
+   return {id:13};
+  }};
+  const sync=()=>syncOpenTrackingComment({github,prNumber:7,commentId:42,body:'state',state:{report}});
+  const id=replacement??13;
+  assert.equal(await sync(),id);
+  assert.equal(report.trackingCommentId,id);
+  assert.deepEqual(calls,[['PATCH','/issues/comments/11'],['GET','/issues/7/comments?per_page=100'],
+   replacement?['PATCH','/issues/comments/12']:['POST','/issues/7/comments']]);
+  calls.length=0;
+  assert.equal(await sync(),id);
+  assert.deepEqual(calls,[['PATCH','/issues/comments/'+id]]);
+  github.request=async()=>{throw Error('GitHub 503');};
+  await assert.rejects(sync(),/GitHub 503/);
+  assert.equal(report.trackingCommentId,id);
  }
 });

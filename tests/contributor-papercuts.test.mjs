@@ -117,13 +117,30 @@ test('Fix 1: notifySupersededOpenClaims reads the branch head when none is given
  const prs=Array.from({length:20},(_,i)=>openPR(100+i));
  const comments={};for(const pr of prs)comments[pr.number]=[await signedComment({id:1000+pr.number,pr:pr.number})];
  const github=githubDouble({prs,comments});
- const original=github.request;let fetched=0;
- github.request=async(url,opts)=>{if(/^\/issues\/\d+\/comments\?/.test(url)){fetched++;if(url.includes('/100/'))throw Error('GitHub 500');}return original(url,opts);};
+ const original=github.request;let fetched=0,active=0,peak=0;
+ github.request=async(url,opts)=>{
+  if(/^\/issues\/\d+\/comments\?/.test(url)){
+   fetched++;peak=Math.max(peak,++active);
+   await new Promise(resolve=>setImmediate(resolve));
+   if(url.includes('/101/'))await new Promise(resolve=>setImmediate(resolve));
+   active--;
+   if(url.includes('/100/'))throw Error('GitHub 500');
+  }
+  return original(url,opts);
+ };
  const warn=console.warn;console.warn=()=>{};
  try{
   const notified=await notifySupersededOpenClaims({github,problem,mergedPrNumber:1,readEvidence:async()=>null});
   assert.equal(fetched,12);
-  assert.equal(notified.length,11);
+  assert.equal(peak,6);
+  assert.deepEqual(notified.map(h=>h.pr),prs.slice(1,12).map(pr=>pr.number));
+  const expected=[];
+  for(const pr of prs.slice(1,12)){
+   const single=githubDouble({prs:[pr],comments:{[pr.number]:[comments[pr.number][0]]}});
+   await notifySupersededOpenClaims({github:single,problem,mergedPrNumber:1,readEvidence:async()=>null});
+   expected.push(...single.posted);
+  }
+  assert.deepEqual(github.posted,expected);
  }finally{console.warn=warn;}
 });
 

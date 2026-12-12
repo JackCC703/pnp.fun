@@ -207,7 +207,7 @@ async function acceptedWorld({large=false}={}){
   native:reader('native',false),nativeAccepted:reader('accepted',true)};
  const blobOf=data=>({...blob(Buffer.from(JSON.stringify(data)+'\n')),type:'file'});
  const checks=new Map(),mergeSha=commit('5');
- const github={checks:async(head,name)=>[checks.get(name)],
+ const github={
   protection:async()=>({enforce_admins:{enabled:true},required_status_checks:{strict:true,checks:[
    {context:'open-mathematics/finalized',app_id:1},{context:'open-mathematics/evidence',app_id:2}]}}),
   commit:async sha=>({sha,parents:(sha===mergeSha?[claim.base,claim.head]:[claim.base]).map(sha=>({sha})),tree:{sha:commit('6')}}),
@@ -217,16 +217,25 @@ async function acceptedWorld({large=false}={}){
    Object.assign(state.pr,{merged:true,state:'closed',merge_commit_sha:mergeSha});return {merged:true,sha:mergeSha};
   },repository:d.repository,pr:async()=>structuredClone(state.pr),branchHead:async()=>claim.base,
   bindAuthor:async()=>structuredClone(state.pr),
+  checks:async(head,name)=>{
+   if(name!=='open-mathematics/evidence')return [checks.get(name)];
+   state.events.push('checks:evidence');return state.evidenceRuns;
+  },
+
   request:async(endpoint,options={})=>{
    if(endpoint===`/issues/comments/${COMMENT}`)return f.comment;
    const read=endpoint.match(/^\/contents\/(.+?)\?ref=evidence$/),write=options.method==='PUT'&&endpoint.match(/^\/contents\/(.+)$/);
    if(read){if(!files.has(read[1]))throw Error('GitHub 404');return {...blobOf(files.get(read[1])),path:read[1]};}
    if(write){files.set(write[1],JSON.parse(Buffer.from(options.body.content,'base64').toString()));return {};}
    if(endpoint==='/check-runs'){
-    const check={...options.body,id:checks.size+1,app:{id:options.body.name==='open-mathematics/evidence'?2:1}};
-    checks.set(check.name,check);return check;
+    const evidence=options.body.name==='open-mathematics/evidence';
+    const check={...options.body,id:evidence?(state.evidenceRuns?.at(-1)?.id??40)+1:checks.size+1,app:{id:evidence?2:1}};
+    checks.set(check.name,check);
+    if(evidence){state.events.push('post:evidence');state.evidenceRuns=[check];}
+    return check;
    }
-   if(endpoint===`/issues/${PR}/comments?per_page=100`||endpoint.startsWith('/pulls?'))return [];
+   if(endpoint===`/issues/${PR}/comments?per_page=100`){state.events.push('list:tracker');return [];}
+   if(endpoint.startsWith('/pulls?'))return [];
    if(endpoint===`/issues/${PR}/comments`&&options.method==='POST')return {id:999};
    if(endpoint==='/issues/comments/999'&&options.method==='PATCH')return {};
    assert.fail(endpoint);
@@ -280,8 +289,7 @@ test('1. switch on: register and the first review return at ACCEPTED and the pas
  // Catches reading the record from finalized state while register is not final: `native`
  // knows no record yet, so it is never asked, and the accepted reader is.
  assert.equal(events.some(event=>event.startsWith('native:')),false);
- assert.ok(events.includes('accepted:get:submitted'));
- assert.ok(events.includes('accepted:get:provisional'));
+ assert.deepEqual(events.filter(e=>e.startsWith('accepted:get:')),['accepted:get:submitted','accepted:get:provisional']);
  // Order: register is sent and accepted, the record is read from accepted state, then the review.
  const at=event=>events.indexOf(event);
  assert.ok(at('write:register')<at('read:register:ACCEPTED'));
@@ -346,6 +354,23 @@ test('3. a resumed pass with the window still open stores both FINALIZED receipt
  assert.equal(Object.hasOwn(report,'recordAcceptedOnly'),false);
  assert.equal(report.status,'provisional');
  assert.equal(report.mergeCommit,undefined);
+});
+
+test('a resumed claim reuses its posted evidence and tracker, and restores a superseded check',async t=>{
+ const {w,events}=await acceptedPass(t);
+ const marker=w.saved().evidenceCheck;
+ assert.deepEqual(marker,{id:41,head:commit('8'),conclusion:'success',externalId:digest(w.saved().attestation.evidence)});
+ assert.equal(w.saved().trackingCommentId,999);
+ assert.deepEqual(events.filter(e=>['post:evidence','list:tracker'].includes(e)),['list:tracker','post:evidence']);
+ w.script('register',['FINALIZED'],{now:true});
+ w.script('adjudicate',['FINALIZED'],{now:true});
+ assert.equal((await w.run()).windowDeferred,true);
+ assert.deepEqual(w.since().filter(e=>['post:evidence','checks:evidence','list:tracker'].includes(e)),['checks:evidence']);
+ const [first]=w.state.evidenceRuns;
+ w.state.evidenceRuns.push({...first,id:42,conclusion:'failure'});
+ assert.equal((await w.run()).windowDeferred,true);
+ assert.deepEqual(w.since().filter(e=>['post:evidence','checks:evidence'].includes(e)),['checks:evidence','post:evidence']);
+ assert.equal(w.saved().evidenceCheck.id,43);
 });
 
 test('4. a stale PR on a resumed pass is released only after register is FINALIZED, from finalized state',async t=>{

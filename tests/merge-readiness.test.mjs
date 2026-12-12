@@ -44,7 +44,7 @@ test('waits for exact check visibility and rules readiness, publishing only once
   };
   f.github.pr=async()=>({...f.pr(),mergeable_state:attempt<2?'blocked':'clean'});
   assert.equal((await executeDecision(f)).status,'credited');
-  assert.deepEqual(f.calls.waited,[5000,5000]);
+  assert.deepEqual(f.calls.waited,[2000,2000]);
   assert.deepEqual(f.calls.journal,[{id:42,head,receiptHash}]);
   assert.equal(f.calls.published,1);assert.equal(f.calls.merged,1);assert.equal(f.calls.credited,1);
 });
@@ -52,7 +52,7 @@ test('waits for exact check visibility and rules readiness, publishing only once
 test('an unknown mergeability result is polled without attempting a merge',async()=>{
   const f=fixture();let reads=0;
   f.github.pr=async()=>({...f.pr(),mergeable:++reads<3?null:true});
-  await executeDecision(f);assert.equal(f.calls.waited.length,1);assert.equal(f.calls.merged,1);
+  await executeDecision(f);assert.deepEqual(f.calls.waited,[2000]);assert.equal(f.calls.checks,4);assert.equal(f.calls.merged,1);
 });
 
 test('head, PR base, branch head and protection changes during propagation stop execution',async()=>{
@@ -114,7 +114,7 @@ test('elapsed deadline stops even a clean snapshot after slow check reads',async
 
 test('poll count remains bounded when an injected clock does not advance',async()=>{
   const f=fixture();f.now=()=>0;f.github.checks=async()=>[];
-  await assert.rejects(executeDecision(f),/timed out/);assert.equal(f.calls.waited.length,12);assert.equal(f.calls.merged,0);
+  await assert.rejects(executeDecision(f),/timed out/);assert.equal(f.calls.waited.length,30);assert.equal(f.calls.merged,0);
 });
 
 test('closed, draft and conflicting PRs fail immediately after publication',async()=>{
@@ -135,6 +135,14 @@ test('an already-merged exact PR recovers without waiting for check visibility',
   f.github.checks=async()=>{throw Error('Readiness is irrelevant after merge');};
   assert.equal((await executeDecision(f)).status,'credited');
   assert.equal(f.calls.merged,0);assert.equal(f.calls.credited,1);assert.deepEqual(f.calls.waited,[]);
+});
+
+test('a PR already merged on the first poll still needs fresh protection before credit',async()=>{
+ const f=fixture();let reads=0;
+ f.github.pr=async()=>({...f.pr(),merged:true,merge_commit_sha:merge});
+ f.github.protection=async()=>({...f.policy,rulesDigest:++reads});
+ await assert.rejects(executeDecision(f),/Branch protection changed/);
+ assert.equal(f.calls.credited,0);
 });
 
 test('the protection fingerprint includes review rules beyond the required check pair',async()=>{

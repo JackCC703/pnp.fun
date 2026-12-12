@@ -16,7 +16,7 @@ import {
  MAX_CANONICAL_ANCESTOR_LAG,CanonicalMergeMismatch,isCanonicalAncestor,pathsAbsentFromTree,pathsCollide,
  submissionSlugCandidatePaths,verifyCanonicalMergeCommit,openClaimStillMergeable,addedContributionPaths,
 } from '../src/canonical-ancestor.mjs';
-import {executeDecision} from '../src/github.mjs';
+import {GitHub,executeDecision} from '../src/github.mjs';
 import {acceptedOpenProtocolCommits,loadOpenProblem,sha256,validateOpenClaim} from '../src/open-research.mjs';
 import {expireStaleUnmergedClaim} from '../github/claim-recovery.mjs';
 import {eligibleOpenClaim,openClaimLive,readOpenClaimComment,selectOpenClaim,staleOpenRecoveryPR,diagnoseSkippedClaimComment} from '../github/open-select.mjs';
@@ -321,6 +321,53 @@ test('executeDecision merges an ancestor-snapshot PR (strict:false, behind) and 
  const f=decisionFixture(gh,{head:H2,base:B0,strict:false,merge:M2});
  assert.deepEqual(await executeDecision(f),{status:'credited',mergeCommit:M2});
  assert.deepEqual(f.calls,{published:1,merged:1,credited:1});
+});
+
+test('an unchanged ancestor snapshot reads each immutable object once per decision and refreshes the final refs and rules',async()=>{
+ const {gh,B0,M1,H2,M2}=scenario();
+ gh.state.rules=['deletion','non_fast_forward','pull_request','required_status_checks'].map(type=>({type,ruleset_id:5,
+  parameters:{strict_required_status_checks_policy:false,required_status_checks:[
+   {context:'open-mathematics/finalized',integration_id:123},{context:'open-mathematics/evidence',integration_id:456}]}}));
+ const request=gh.request;
+ gh.request=async path=>{
+  if(path==='/rulesets/5'){gh.calls.push(path);return {enforcement:'active',bypass_actors:[]};}
+  return request(path);
+ };
+ for(let pass=0;pass<2;pass++){
+  gh.state.head=M1;
+  gh.calls.length=0;
+  const f=decisionFixture(gh,{head:H2,base:B0,strict:false,merge:M2});
+  gh.protection=GitHub.prototype.protection;
+  for(const name of ['pr','checks','merge']){
+   const call=gh[name];
+   gh[name]=async(...args)=>{gh.calls.push(name);return call(...args);};
+  }
+  assert.equal((await executeDecision(f)).status,'credited');
+  const count=prefix=>gh.calls.filter(c=>c.startsWith(prefix)).length;
+  assert.deepEqual({commit:count('commit'),tree:count('/git/trees/'),compare:count('/compare/'),rules:count('/rules/'),rulesets:count('/rulesets/')},
+   {commit:4,tree:4,compare:2,rules:2,rulesets:2});
+  const put=gh.calls.indexOf('merge');
+  assert.deepEqual(gh.calls.slice(put-5,put),['checks','pr','branchHead','/rules/branches/research?per_page=100','/rulesets/5']);
+ }
+});
+
+test('a changed live head or PR base invalidates the ancestor result before the merge PUT',async()=>{
+ for(const moved of ['live head','PR base']){
+  const {gh,B0,M1,H2,M2}=scenario(),f=decisionFixture(gh,{head:H2,base:B0,strict:false,merge:M2});
+  const checks=gh.checks,pr=gh.pr;
+  let checked=false;
+  gh.checks=async(...args)=>{checked=true;return checks(...args);};
+  gh.pr=async()=>{
+   const current=await pr();
+   if(checked&&moved==='PR base')current.base.sha=H2;
+   if(checked&&moved==='live head')gh.state.head=H2;
+   return current;
+  };
+  await assert.rejects(executeDecision(f),moved==='live head'?/path-collision/:/pr-base/);
+  assert.ok(gh.calls.includes(moved==='live head'?`/compare/${B0}...${H2}`:`/compare/${H2}...${M1}`));
+  assert.equal(f.calls.merged,0);
+  assert.equal(f.calls.credited,0);
+ }
 });
 
 test('executeDecision keeps legacy exact-base behavior under a strict ruleset',async()=>{

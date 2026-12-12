@@ -8,7 +8,7 @@ import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {createAccount} from 'genlayer-js';
-import {GitHub,executeDecision} from '../src/github.mjs';
+import {GitHub,executeDecision,latestCheck} from '../src/github.mjs';
 import {readEvidenceFile,serializeEvidenceFile} from './evidence-file.mjs';
 import {StudioAuthority,StudioAuthorityV6} from '../src/studio.mjs';
 import {ratchetBeats} from '../src/ratchet.mjs';
@@ -440,9 +440,9 @@ export async function deferOpenChallengeWindow({report,record,save,now=Date.now}
  * therefore never merged into the canonical branch.
  */
 export async function runOpenV6Decision({id,report,claim,native,tx,recordState,waitWindow,github,expireIfStale,mergeAccepted,reconcileImpact,
- deferWindow=false,now=Date.now,beforeAdjudicate,settle}){
+ initialRecord,deferWindow=false,now=Date.now,beforeAdjudicate,settle}){
  const witness=report.evidenceJSON;
- let record=await recordState();
+ let record=initialRecord??await recordState();
  // `settle` is set when this pass may hold results that Studio has ACCEPTED and not yet
  // FINALIZED. Such a pass may send the first review of a freshly registered claim and end
  // at the open window (again, when a later pass is woken before the window ends),
@@ -786,22 +786,30 @@ ${stage1Row} ${stage1} |
 
 export async function syncOpenTrackingComment({github,prNumber,commentId,body,state}){
  const marker=`<!-- open-mathematics-status:${commentId} -->`;
- if(state.lastBody===body)return state.trackingCommentId;
- if(state.trackingCommentId===null){
-  const comments=await github.request(`/issues/${prNumber}/comments?per_page=100`);
-  if(Array.isArray(comments)){
-   const existing=comments.find(c=>c?.id!==commentId&&botComment(c)&&c.body.includes(marker));
-   if(existing?.id)state.trackingCommentId=existing.id;
+ const tracker=state.report??state;
+ if(state.lastBody===body)return tracker.trackingCommentId;
+ const patch=id=>github.request(`/issues/comments/${id}`,{method:'PATCH',body:{body}});
+ if(positiveId(tracker.trackingCommentId)&&tracker.trackingCommentId!==commentId){
+  try{
+   await patch(tracker.trackingCommentId);
+   state.lastBody=body;
+   return tracker.trackingCommentId;
+  }catch(error){
+   if(error?.message!=='GitHub 404')throw error;
+   delete tracker.trackingCommentId;
   }
  }
- if(state.trackingCommentId){
-  await github.request(`/issues/comments/${state.trackingCommentId}`,{method:'PATCH',body:{body}});
+ const comments=await github.request(`/issues/${prNumber}/comments?per_page=100`);
+ const existing=Array.isArray(comments)&&comments.find(c=>c?.id!==commentId&&botComment(c)&&c.body.includes(marker));
+ if(existing?.id){
+  await patch(existing.id);
+  tracker.trackingCommentId=existing.id;
  }else{
   const created=await github.request(`/issues/${prNumber}/comments`,{method:'POST',body:{body}});
-  if(created?.id)state.trackingCommentId=created.id;
+  if(created?.id)tracker.trackingCommentId=created.id;
  }
  state.lastBody=body;
- return state.trackingCommentId;
+ return tracker.trackingCommentId;
 }
 
 // points (kept for compatibility) and walletTotalPoints are the wallet's cumulative track
@@ -831,28 +839,34 @@ export async function notifySupersededOpenClaims({github,problem,mergedPrNumber,
  const siblings=openPRs.filter(item=>item?.number!==mergedPrNumber&&item?.base?.sha&&item.base.sha!==headSha).slice(0,MAX_SUPERSEDED_NOTIFICATIONS);
  const notified=[];let strict;
  const strictBranch=()=>strict??=requiresUpToDateBranch(github,d.branch);
- for(const item of siblings){
-  try{
-   const comments=Array.isArray(item._inlineComments)?item._inlineComments:await github.request(`/issues/${item.number}/comments?per_page=100`);
-   if(!Array.isArray(comments))continue;
-   const claims=comments.filter(c=>c?.user?.id===item.user?.id&&positiveId(c?.user?.id)&&typeof c.body==='string'&&c.body.startsWith('Open-Mathematics-Claim: '))
-    .sort((a,b)=>Date.parse(b.created_at)-Date.parse(a.created_at)||b.id-a.id);
-   let comment=null,parsed=null;
-   for(const c of claims){try{parsed=await readOpenClaimComment({comment:c,problem,commentId:c.id});comment=c;break;}catch{}}
-   if(!parsed||parsed.claim.base===headSha)continue;
-   const slugPaths=submissionSlugCandidatePaths(parsed.claim.submission_path);
-   const collides=item.mergeable===false||merged.some(p=>slugPaths.some(q=>pathsCollide(p,q)));
-   // Strict (up-to-date) rulesets keep the legacy rule: any advance supersedes the sibling.
-   const outside=!collides&&(!await isCanonicalAncestor(github,parsed.claim.base,headSha)||await strictBranch());
-   if(!collides&&!outside)continue;
-   const marker=`<!-- open-mathematics-claim-hint:${comment.id} -->`,trackerMarker=`<!-- open-mathematics-status:${comment.id} -->`;
-   if(comments.some(c=>botComment(c)&&(c.body.includes(marker)||c.body.includes(trackerMarker))))continue;
-   if(await readEvidence('reports/'+parsed.id+'.json'))continue;
-   const hint={marker,branch:d.branch,commentId:comment.id,prNumber:item.number,claim:parsed.claim,canonicalHead:headSha};
-   const body=collides?slugCollisionHint({...hint,conflict:item.mergeable===false}):advancedBranchHint(hint);
-   await github.request(`/issues/${item.number}/comments`,{method:'POST',body:{body}});
-   notified.push({pr:item.number,commentId:comment.id,reason:collides?'slug-collision':'outside-ancestor-window'});
-  }catch(err){console.warn(`Could not check PR #${item.number} for a superseded claim:`,safeError(err));}
+ for(let start=0;start<siblings.length;start+=6){
+  const batch=siblings.slice(start,start+6);
+  const reads=await Promise.allSettled(batch.map(async item=>Array.isArray(item._inlineComments)?item._inlineComments:
+   github.request(`/issues/${item.number}/comments?per_page=100`)));
+  for(const [index,item] of batch.entries()){
+   try{
+    if(reads[index].status==='rejected')throw reads[index].reason;
+    const comments=reads[index].value;
+    if(!Array.isArray(comments))continue;
+    const claims=comments.filter(c=>c?.user?.id===item.user?.id&&positiveId(c?.user?.id)&&typeof c.body==='string'&&c.body.startsWith('Open-Mathematics-Claim: '))
+     .sort((a,b)=>Date.parse(b.created_at)-Date.parse(a.created_at)||b.id-a.id);
+    let comment=null,parsed=null;
+    for(const c of claims){try{parsed=await readOpenClaimComment({comment:c,problem,commentId:c.id});comment=c;break;}catch{}}
+    if(!parsed||parsed.claim.base===headSha)continue;
+    const slugPaths=submissionSlugCandidatePaths(parsed.claim.submission_path);
+    const collides=item.mergeable===false||merged.some(p=>slugPaths.some(q=>pathsCollide(p,q)));
+    // Strict (up-to-date) rulesets keep the legacy rule: any advance supersedes the sibling.
+    const outside=!collides&&(!await isCanonicalAncestor(github,parsed.claim.base,headSha)||await strictBranch());
+    if(!collides&&!outside)continue;
+    const marker=`<!-- open-mathematics-claim-hint:${comment.id} -->`,trackerMarker=`<!-- open-mathematics-status:${comment.id} -->`;
+    if(comments.some(c=>botComment(c)&&(c.body.includes(marker)||c.body.includes(trackerMarker))))continue;
+    if(await readEvidence('reports/'+parsed.id+'.json'))continue;
+    const hint={marker,branch:d.branch,commentId:comment.id,prNumber:item.number,claim:parsed.claim,canonicalHead:headSha};
+    const body=collides?slugCollisionHint({...hint,conflict:item.mergeable===false}):advancedBranchHint(hint);
+    await github.request(`/issues/${item.number}/comments`,{method:'POST',body:{body}});
+    notified.push({pr:item.number,commentId:comment.id,reason:collides?'slug-collision':'outside-ancestor-window'});
+   }catch(err){console.warn(`Could not check PR #${item.number} for a superseded claim:`,safeError(err));}
+  }
  }
  return notified;
 }
@@ -1002,7 +1016,7 @@ export async function drainElapsedCreditedImpacts({github,problem,native,executo
    const liveImpact=await native('get_impact',[entry.id]);
    const elapsed=liveImpact?.status==='provisional'&&impactElapsed(liveImpact,now());
    if(!(liveImpact?.status==='settled'||elapsed))continue;
-   const priorUpdatedAt=otherReport.updatedAt,trackingState={trackingCommentId:null,lastBody:null};
+   const priorUpdatedAt=otherReport.updatedAt,trackingState={report:otherReport,lastBody:null};
    async function save(){
     otherReport.updatedAt=new Date(now()).toISOString();
     if(runUrl)otherReport.run=runUrl;
@@ -1168,7 +1182,7 @@ async function main(){
  if(!exactOpenReport(candidate,report,d)||!report.transactions||typeof report.transactions!=='object'||
   Array.isArray(report.transactions))throw Error('Report binding mismatch');
  if(terminal.has(report.status)||(report.status==='rejected'&&report.completedAt))throw Error('This exact claim has a terminal outcome');
- const trackingState={trackingCommentId:null,lastBody:null};
+ const trackingState={report,lastBody:null};
  // The report as this run's last successful save wrote it, minus updatedAt and run. Null
  // before the first save and after any failed one, since a failed save may have written
  // part of its state (say the report but not the index): the next save then always writes.
@@ -1250,11 +1264,23 @@ async function main(){
   }
  }
  async function check(name,conclusion,title,summary,externalId){
+  const evidence=name==='open-mathematics/evidence',appId=evidence?d.verifierAppId:d.appId;
+  const marker=report.evidenceCheck,output={title,summary:summary.slice(0,60000)};
+  if(evidence&&conclusion==='success'&&marker?.head===claim.head&&marker.conclusion===conclusion&&marker.externalId===externalId){
+   // A different claim on this head may have replaced the check. Restore it if it is gone.
+   try{
+    const latest=latestCheck(await github.checks(claim.head,name),{head:claim.head,name,appId});
+    if(latest&&latest.id===marker.id&&latest.status==='completed'&&latest.conclusion===conclusion&&latest.external_id===externalId&&
+     latest.output?.title===output.title&&latest.output.summary===output.summary)return;
+   }catch{
+    // If the lookup fails, publish through the usual checked POST.
+   }
+  }
   const result=await github.request('/check-runs',{method:'POST',body:{
-   name,head_sha:claim.head,status:'completed',conclusion,external_id:externalId,
-   output:{title,summary:summary.slice(0,60000)},
+   name,head_sha:claim.head,status:'completed',conclusion,external_id:externalId,output,
   }});
-  if(result.app?.id!==(name==='open-mathematics/evidence'?d.verifierAppId:d.appId))throw Error('Wrong check publisher');
+  if(result.app?.id!==appId)throw Error('Wrong check publisher');
+  if(evidence&&conclusion==='success'&&positiveId(result.id))report.evidenceCheck={id:result.id,head:claim.head,conclusion,externalId};
  }
  const pipeline=d.protocolVersion===6&&(options.pipeline??openPipelineEnabled(env))===true;
  let windowDeferred;
@@ -1396,7 +1422,7 @@ async function main(){
      record:async(_,sha)=>{report.mergeCommit=sha;await save();},
     }});
    };
-   const outcome=await runOpenV6Decision({id,report,claim,native,tx:executorTx,recordState,waitWindow,github,expireIfStale,mergeAccepted,
+   const outcome=await runOpenV6Decision({id,report,claim,native,tx:executorTx,initialRecord:record,recordState,waitWindow,github,expireIfStale,mergeAccepted,
     deferWindow:pipeline,beforeAdjudicate:noteInFlightAtAdjudication,settle:()=>accepted.settle(),
     reconcileImpact:current=>reconcileOpenImpact({id,record:current,report,native,waitWindow,recordState,save,tx:executorTx,witness:report.evidenceJSON,deferWindow:!impactResumeOnly})});
    record=outcome.record;

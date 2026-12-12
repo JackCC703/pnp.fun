@@ -1,7 +1,7 @@
 import {canonical,digest} from './security.mjs';
 
 import {boundedJSON} from './bounded-json.mjs';
-import {CanonicalMergeMismatch,addedContributionPaths,ancestorSnapshotCurrent,readCanonicalTree,verifyCanonicalMergeCommit} from './canonical-ancestor.mjs';
+import {CanonicalMergeMismatch,addedContributionPaths,ancestorSnapshotCurrent,readCanonicalTree,readCommitTree,verifyCanonicalMergeCommit} from './canonical-ancestor.mjs';
 
 export class GitHub {
   constructor({repository,token,fetcher=fetch}){if(!/^[\w.-]+\/[\w.-]+$/.test(repository))throw Error('Repository enrollment required');this.repository=repository;this.token=token;this.fetcher=fetcher;this.requests=0;this.rate=null;}
@@ -101,15 +101,24 @@ function requireMergePolicy(policy,d,evidenceCheck){
   if(policy.enforce_admins?.enabled!==true||!policy.required_status_checks||!policy.required_status_checks.checks?.some(c=>c.context==='open-mathematics/finalized'&&c.app_id===d.appId)||!policy.required_status_checks.checks?.some(c=>c.context===evidenceCheck&&c.app_id===d.verifierAppId))throw Error('Protected branch and app-bound checks required');
 }
 
+function cacheBySha(read){
+ const objects=new Map();
+ return sha=>{
+  if(!objects.has(sha))objects.set(sha,read(sha));
+  return objects.get(sha);
+ };
+}
+
 // Non-strict ruleset: the live branch may have advanced past the signed base, but
 // only along bounded canonical history and without touching the contribution's paths.
-async function requireAncestorSnapshot({github,d,prBase,liveHead,message}){
-  const [head,base]=await Promise.all([github.commit(d.head),github.commit(d.base)]);
+async function requireAncestorSnapshot({github,d,prBase,liveHead,message,objects}){
+  const [head,base]=await Promise.all([objects.readCommit(d.head),objects.readCommit(d.base)]);
   if(head?.sha!==d.head||head.parents?.length!==1||head.parents[0]?.sha!==d.base||base?.sha!==d.base)throw Error(message);
-  const [headTree,baseTree]=await Promise.all([readCanonicalTree(github,head.tree?.sha),readCanonicalTree(github,base.tree?.sha)]);
+  const [headTree,baseTree]=await Promise.all([objects.readTree(head.tree?.sha),objects.readTree(base.tree?.sha)]);
   const added=addedContributionPaths(baseTree,headTree);
   if(!added)throw Error(message);
-  const current=await ancestorSnapshotCurrent({github,branch:d.branch,signedBase:d.base,prBase,canonicalHead:liveHead,paths:added,upToDateRequired:async()=>false});
+  const current=await ancestorSnapshotCurrent({github,branch:d.branch,signedBase:d.base,prBase,canonicalHead:liveHead,paths:added,
+    loadTree:()=>readCommitTree(github,liveHead,objects),upToDateRequired:async()=>false});
   if(!current.ok)throw Error(`${message} (${current.reason})`);
 }
 
@@ -117,21 +126,20 @@ function successfulCheck(check,{head,name,appId}){
   return check?.head_sha===head&&check.name===name&&check.app?.id===appId&&check.status==='completed'&&check.conclusion==='success';
 }
 
-function latestCheck(checks,{head,name,appId}){
+export function latestCheck(checks,{head,name,appId}){
   const matching=checks.filter(check=>check.head_sha===head&&check.name===name&&check.app?.id===appId);
   if(matching.some(check=>!Number.isSafeInteger(check.id)||check.id<1))throw Error('Invalid check-run identity');
   return matching.reduce((latest,check)=>!latest||check.id>latest.id?check:latest,null);
 }
 
-async function waitForMerge({d,github,policy,finalCheck,evidenceCheck,wait,now}){
-  const deadline=now()+60000;
+async function waitForMerge({d,github,policy,finalCheck,evidenceCheck,wait,now,verifySnapshot}){
+  const timeoutMs=60000,pollMs=2000,deadline=now()+timeoutMs;
   // Without strict status checks GitHub reports an ancestor-based PR as `behind`;
   // the tree-conservation proof after merge replaces the up-to-date requirement.
   const stateReady=state=>state==='clean'||(!policy.required_status_checks?.strict&&state==='behind');
   const timeout=()=>{throw Error('GitHub merge readiness timed out; finalized approval remains valid for this exact head');};
   const strict=Boolean(policy.required_status_checks?.strict);
-  const verifiedSnapshots=new Set();
-  async function snapshot(){
+  async function snapshot(initialPolicy){
     const current=await github.pr(d.pr);
     if(current.head.sha!==d.head||current.base.ref!==d.branch||(!current.merged&&strict&&current.base.sha!==d.base))throw Error('PR changed before merge');
     if(!current.merged){
@@ -140,15 +148,11 @@ async function waitForMerge({d,github,policy,finalCheck,evidenceCheck,wait,now})
         if(current.base.sha!==d.base)throw Error('PR changed before merge');
       }else{
         if(strict)throw Error('Canonical branch advanced before merge');
-        // Re-verify only when the live head or GitHub's PR base moved since the last poll.
-        const key=liveHead+':'+current.base.sha;
-        if(!verifiedSnapshots.has(key)){
-          await requireAncestorSnapshot({github,d,prBase:current.base.sha,liveHead,message:'Canonical branch diverged from signed base before merge'});
-          verifiedSnapshots.add(key);
-        }
+        await verifySnapshot(current.base.sha,liveHead,'Canonical branch diverged from signed base before merge');
       }
     }
-    const currentPolicy=await github.protection(d.branch);
+    // An already merged PR goes straight to credit recovery without another snapshot.
+    const currentPolicy=(!current.merged&&initialPolicy)||await github.protection(d.branch);
     requireMergePolicy(currentPolicy,d,evidenceCheck);
     if(canonical(currentPolicy)!==canonical(policy))throw Error('Branch protection changed before merge');
     if(!current.merged&&(current.state!=='open'||current.draft===true||current.mergeable===false))throw Error('PR not mechanically mergeable');
@@ -156,10 +160,10 @@ async function waitForMerge({d,github,policy,finalCheck,evidenceCheck,wait,now})
   }
   // GitHub's check store and rules engine can lag the successful POST. Only
   // observe here: never replace a native decision or bypass repository rules.
-  for(let attempt=0;attempt<13;attempt++){
-    if(attempt)await wait(Math.min(5000,Math.max(0,deadline-now())));
+  for(let attempt=0;attempt<=timeoutMs/pollMs;attempt++){
+    if(attempt)await wait(Math.min(pollMs,Math.max(0,deadline-now())));
     if(now()>=deadline)timeout();
-    const current=await snapshot();
+    const current=await snapshot(attempt===0?policy:undefined);
     if(current.merged)return current;
     const [finalChecks,evidenceChecks]=await Promise.all([
       github.checks(d.head,'open-mathematics/finalized'),github.checks(d.head,evidenceCheck),
@@ -188,6 +192,15 @@ export async function executeDecision({id,chain,github,journal,evidenceCheck='op
   if(d.status!=='approved'||d.openChallenges!==0||Date.now()<d.deadline)throw Error('Decision is not executable');
   const pr=await github.pr(d.pr);
   if(pr.head.sha!==d.head||pr.base.ref!==d.branch)throw Error('Stale head or base: reverify and readjudicate');
+  const objects={readCommit:cacheBySha(sha=>github.commit(sha)),readTree:cacheBySha(sha=>readCanonicalTree(github,sha))};
+  const verifiedSnapshots=new Set();
+  async function verifySnapshot(prBase,liveHead,message){
+   // The signed base and PR head are fixed for this decision. GitHub can move either base ref.
+   const key=JSON.stringify({base:d.base,head:d.head,liveHead,prBase});
+   if(verifiedSnapshots.has(key))return;
+   await requireAncestorSnapshot({github,d,prBase,liveHead,message,objects});
+   verifiedSnapshots.add(key);
+  }
   let policy;
   if(!pr.merged){
     const liveHead=await github.branchHead(d.branch);
@@ -197,8 +210,7 @@ export async function executeDecision({id,chain,github,journal,evidenceCheck='op
       policy=await github.protection(d.branch);
       requireMergePolicy(policy,d,evidenceCheck);
       if(policy.required_status_checks.strict)throw Error('Canonical branch advanced: rebase, reverify and sign again');
-      await requireAncestorSnapshot({github,d,prBase:pr.base.sha,liveHead,
-        message:'Canonical branch diverged from signed base: rebase, reverify and sign again'});
+      await verifySnapshot(pr.base.sha,liveHead,'Canonical branch diverged from signed base: rebase, reverify and sign again');
     }
   }
   policy??=await github.protection(d.branch);
@@ -210,7 +222,7 @@ export async function executeDecision({id,chain,github,journal,evidenceCheck='op
      finalCheck.external_id!==d.receiptHash||!successfulCheck(finalCheck,{head:d.head,name:'open-mathematics/finalized',appId:d.appId}))
     throw Error('Finalized check does not bind the approved head and receipt');
   await journal.finalizedCheck?.({id:finalCheck.id,head:d.head,receiptHash:d.receiptHash});
-  const current=await waitForMerge({d,github,policy,finalCheck,evidenceCheck,wait,now});
+  const current=await waitForMerge({d,github,policy,finalCheck,evidenceCheck,wait,now,verifySnapshot});
   let merged;
   if(current.merged){merged={merged:true,sha:current.merge_commit_sha};}
   else {if(current.state!=='open'||current.mergeable!==true)throw Error('PR not mechanically mergeable');merged=await github.merge(d.pr,d.head);}
@@ -219,7 +231,7 @@ export async function executeDecision({id,chain,github,journal,evidenceCheck='op
   // may also produce [P, head] for a canonical descendant P of the signed base,
   // accepted only with exact tree conservation (P plus the two approved files).
   try{
-    await verifyCanonicalMergeCommit({github,branch:d.branch,headSha:d.head,baseSha:d.base,mergeSha:merged.sha,
+    await verifyCanonicalMergeCommit({github,...objects,branch:d.branch,headSha:d.head,baseSha:d.base,mergeSha:merged.sha,
       checkCanonicalBranch:false,allowAncestor:!policy.required_status_checks.strict});
   }catch(error){
     if(error instanceof CanonicalMergeMismatch)throw Error('Merge commit does not bind approved base and head: '+error.message);
