@@ -5,11 +5,36 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import {requiresSubmittedClaim,STATIC_PREFLIGHT_TITLE} from '../src/hosted-lean.mjs';
-import {finishStaticPreflight} from '../github/open-preflight.mjs';
+import {finishStaticPreflight,inspectPreflightPR,reportPreflightFailure} from '../github/open-preflight.mjs';
 
 const tracks=['keccak-proving','pq-evm-blueprints','post-quantum-signatures','verified-ethereum','pq-theory'];
 const repo=name=>'MuncleUscles/'+name;
 const head='a'.repeat(40);
+test('a stale preflight fails without reporting against a newer revision',async()=>{
+ const pr={number:73,state:'open',head:{sha:head},base:{ref:'research',repo:{full_name:repo('pq-theory')}}};
+ const problem={deployment:{repository:repo('pq-theory'),branch:'research'}};
+ const other='b'.repeat(40),writes=[];
+ const github={async pr(){return pr;},async request(path,options){writes.push([path,options]);}};
+ const args={github,prNumber:73,pr,requestedHead:other,problem};
+ await assert.rejects(inspectPreflightPR(args),/PR head changed/);
+ const error=Error('wrong revision');
+ await reportPreflightFailure({...args,error});
+ await reportPreflightFailure({...args,error,requestedHead:null,pr:{...pr,head:{sha:other}}});
+ await reportPreflightFailure({...args,error,requestedHead:null,pr:null});
+ assert.deepEqual(writes,[]);
+});
+test('an actual preflight failure still reports against the exact inspected revision',async()=>{
+ const pr={number:73,head:{sha:head}},requests=[];
+ const github={async pr(){return pr;},async request(path,options){
+  if(!options)return [];
+  requests.push([path,options.body]);
+ }};
+ await reportPreflightFailure({github,pr,prNumber:73,requestedHead:head.slice(0,12),error:Error('invalid submission')});
+ assert.deepEqual(requests.map(([path])=>path),['/issues/73/comments','/check-runs']);
+ assert.equal(requests[1][1].head_sha,head);
+ assert.equal(requests[1][1].conclusion,'failure');
+ assert.match(requests[1][1].output.summary,/invalid submission/);
+});
 function render(t,repository,version=7){
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'submitted-lean-'));
  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));

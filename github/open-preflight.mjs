@@ -87,9 +87,12 @@ async function readImmutableBlob(github,sha,maximum){
  return bytes;
 }
 
-export async function inspectPreflightPR({github,problem,prNumber,requestedHead=null,commentUser=null,now=Date.now()}){
+export async function inspectPreflightPR(options){
+ return inspectPreflightSnapshot(await options.github.pr(options.prNumber),options);
+}
+
+async function inspectPreflightSnapshot(pr,{github,problem,prNumber,requestedHead=null,commentUser=null,now=Date.now()}){
  const d=problem.deployment,repoOwner=d.repository.split('/')[0];
- const pr=await github.pr(prNumber);
  if(pr.state!=='open'||pr.merged||pr.base?.ref!==d.branch||pr.base?.repo?.full_name!==d.repository)
   throw Error(`PR #${prNumber} must be an open pull request targeting ${d.repository}:${d.branch}`);
  if(pr.draft===true)
@@ -313,6 +316,18 @@ export async function finishStaticPreflight({github,repository,inspected,runUrl}
  return true;
 }
 
+// A queued request can outlive its revision. Fail that job without publishing
+// a check or overwriting the preflight comment for a different revision.
+export async function reportPreflightFailure({github,prNumber,pr,requestedHead,error,runUrl}){
+ const head=pr?.head?.sha;
+ if(!head||(requestedHead&&!head.toLowerCase().startsWith(requestedHead)))return;
+ const current=await github.pr(prNumber).catch(()=>null);
+ if(current?.head?.sha!==head)return;
+ const body=formatPreflightComment({pr,recordPath:'research/submissions/<slug>.json',status:'fail',error:error.message,runUrl});
+ await syncPreflightComment({github,prNumber,body}).catch(()=>{});
+ await publishPreflightCheckRun(github,{headSha:head,status:'completed',conclusion:'failure',title:'Preflight rejected before Lean run',summary:body,detailsUrl:runUrl});
+}
+
 async function main(){
  const mode=process.argv.includes('--verify')?'verify':'prepare';
  const problem=loadWorkflowOpenProblem(process.env),d=problem.deployment;
@@ -332,10 +347,10 @@ async function main(){
    commentUser=event.comment.user;
   }
   if(!Number.isSafeInteger(prNumber)||prNumber<1)throw Error('Valid PR number required for preflight');
-  let prFallback=null;
+  let pr=null;
   try{
-   const inspected=await inspectPreflightPR({github,problem,prNumber,requestedHead,commentUser});
-   prFallback=inspected.pr;
+   pr=await github.pr(prNumber);
+   const inspected=await inspectPreflightSnapshot(pr,{github,problem,prNumber,requestedHead,commentUser});
    if(await finishStaticPreflight({github,repository:d.repository,inspected,runUrl})){
     writeGitHubOutput({ready:'false',needs_lean:'false',needs_ratchet:'false'});
     return;
@@ -381,12 +396,7 @@ async function main(){
    await publishPreflightCheckRun(github,{headSha:inspected.pr.head.sha,status:'in_progress',title:'Running isolated 6-checker preflight (~2–5m)',summary:runningBody,detailsUrl:runUrl});
    writeGitHubOutput({ready:'true',needs_lean:'true',needs_ratchet:'false'});
   }catch(error){
-   const pr=prFallback||await github.pr(prNumber).catch(()=>null);
-   if(pr?.head?.sha){
-    const failBody=formatPreflightComment({pr,recordPath:'research/submissions/<slug>.json',status:'fail',error:error.message,runUrl});
-    await syncPreflightComment({github,prNumber,body:failBody}).catch(()=>{});
-    await publishPreflightCheckRun(github,{headSha:pr.head.sha,status:'completed',conclusion:'failure',title:'Preflight rejected before Lean run',summary:failBody,detailsUrl:runUrl});
-   }
+   await reportPreflightFailure({github,prNumber,pr,requestedHead,error,runUrl});
    writeGitHubOutput({ready:'false',needs_lean:'false',needs_ratchet:'false'});
    throw error;
   }
