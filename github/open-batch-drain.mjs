@@ -530,7 +530,12 @@ export async function drainOpenClaimPipeline({
  // ahead of an older ready signature. A bounded look behind it preserves signed order.
  async function nextStartable(flight,state,reads){
   const {held,started,skipCommentIds,skipResumableIds,rejectedStarts,sweepWaitLogged,log}=state;
-  const {github,readEvidence,intake,selectClaim,planBuild,claimKeys,preverifyPending,awaitingPreverify,sweepCanTake,listPulls,listComments}=reads;
+  const {github,readEvidence,intake,selectClaim,planBuild,claimKeys,preverifyPending,awaitingPreverify,sweepCanTake,listComments}=reads;
+  // One bounded scan can visit eight candidates. Fetch the queue listing once
+  // within it, including on a read-ahead miss. Keep live PR and result checks
+  // per candidate and discard the listing before any execution or rescan.
+  let listing;
+  const listPulls=(...args)=>listing??=(reads.listPulls??listOpenPullRequests)(...args);
   const sweepState=async selected=>{
    try{const answer=await sweepCanTake(selected);return answer===true?'open':answer==='running'?'running':null;}catch{return null;}
   };

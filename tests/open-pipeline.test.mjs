@@ -1080,6 +1080,23 @@ for(const readAhead of [false,true]){
  });
 }
 
+test('long job: the Docker lookahead lists PRs once per scan and refreshes after starting work',async()=>{
+ const w=longWorld([{},{},{}],{docker:['c1'],signed:{c1:10,c2:12,c3:8}});
+ let lists=0;
+ const client={request:async()=>{lists++;return [];}};
+ const scans=new Map();
+ const result=await drainOpenClaimPipeline({...w.options,selectClaim:async args=>{
+  await args.listPulls(client,'research',1);
+  scans.set(args.listPulls,1+(scans.get(args.listPulls)||0));
+  return w.options.selectClaim(args);
+ }});
+ assert.equal(result.stopReason,'needs-docker');
+ assert.equal(lists,scans.size);
+ assert.ok(lists>=2);
+ assert.equal([...scans.values()][0],3);
+ assert.deepEqual(w.order(),['start c3','merge c3']);
+});
+
 test('long job: closing a conflicting window unblocks earlier work behind an unavailable Docker claim',async()=>{
  const w=longWorld([{},{},{author:1}],{docker:['c2'],signed:{c1:0,c2:10,c3:5}});
  const result=await drainOpenClaimPipeline(w.options);
