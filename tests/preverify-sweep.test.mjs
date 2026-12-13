@@ -7,8 +7,8 @@ import os from 'node:os';
 import path from 'node:path';
 import {privateKeyToAccount} from 'viem/accounts';
 import {digest,message} from '../src/security.mjs';
-import {MAX_SWEEP_COMMENT_READS,MAX_SWEEP_FUNDING_CHECKS,SWEEP_TICK_MS,prepare,resolvePreverifyCandidate,sweepPreverifyCandidate,sweepSlot} from '../github/open-preverify.mjs';
-import {listPreverifiedIds,listPreverifyArtifactState,listPreverifyInFlight,preverifyArtifactName,preverifyPendingReader,preverifyStartedName,sweepMarkers,PREVERIFY_RUN_MAX_AGE_MS} from '../github/preverify-cache.mjs';
+import {MAX_SWEEP_COMMENT_READS,MAX_SWEEP_FUNDING_CHECKS,MAX_SWEEP_RETRY_CHECKS,SWEEP_TICK_MS,prepare,resolvePreverifyCandidate,sweepPreverifyCandidate,sweepSlot} from '../github/open-preverify.mjs';
+import {failedPreverifySweep,listPreverifiedIds,listPreverifyArtifactState,listPreverifyInFlight,preverifyArtifactName,preverifyPendingReader,preverifyStartedName,sweepMarkers,PREVERIFY_RUN_MAX_AGE_MS} from '../github/preverify-cache.mjs';
 
 const WALLET=privateKeyToAccount('0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d');
 const REPO='MuncleUscles/verified-ethereum';
@@ -60,7 +60,9 @@ async function queue(n,{head={},listedHead={},conflicting=[],draft=[]}={}){
  return {claims,github,calls};
 }
 
-const known=(verified=[],attempted=[])=>async()=>({verified:new Set(verified),attempted:new Set(attempted)});
+const known=(verified=[],attempted=[],retryable=[])=>async()=>({
+ verified:new Set(verified),attempted:new Set(attempted),retryable:new Set(retryable),
+});
 const sweep=(q,options={})=>sweepPreverifyCandidate({github:q.github,problem:problemFixture(),entries:[],readEvidence:async()=>null,
  intake:{has:async()=>true},state:known(),pending:async()=>false,mergeable:async()=>({ok:true}),now:()=>0,log:silent,...options});
 
@@ -182,13 +184,49 @@ test('unfunded claims at the head of the line do not block the claims behind the
  assert.deepEqual(order,[9001,9002,9003]);
 });
 
-test('a claim a sweep already took is not taken again while its marker lives',async()=>{
+test('a started marker without a confirmed failed sweep still prevents a repeat',async()=>{
  const q=await queue(3);
  const [c1]=q.claims;
  const asked=[];
  const picked=await sweep(q,{state:known([],[c1.id]),intake:{has:async claim=>{asked.push(claim.commentId);return true;}}});
  assert.equal(picked.candidate.commentId,9002);
  assert.deepEqual(asked,[9002],'the attempted claim costs no Studio read');
+});
+
+test('a confirmed failed sweep retries the exact claim through the normal live checks',async()=>{
+ const q=await queue(2),[first,second]=q.claims;
+ const retryChecks=[],fundingChecks=[];
+ const options={state:known([],[first.id],[first.id]),retry:async inputs=>{
+  retryChecks.push([inputs.id,inputs.branch]);return true;
+ },intake:{has:async candidate=>{fundingChecks.push(candidate.id);return true;}}};
+ assert.equal((await sweep(q,options)).candidate.id,first.id);
+ assert.deepEqual(retryChecks,[[first.id,'main']]);
+ assert.deepEqual(fundingChecks,[first.id]);
+ for(const pending of [true,null]){
+  retryChecks.length=0;fundingChecks.length=0;
+  const picked=await sweep(q,{...options,pending:async candidate=>candidate.id===first.id?pending:false});
+  assert.equal(picked.candidate.id,second.id);
+  assert.deepEqual(retryChecks,[]);
+  assert.deepEqual(fundingChecks,[second.id]);
+ }
+ assert.equal((await sweep(q,{...options,entries:[{id:first.id,status:'verifying'}]})).candidate.id,second.id);
+ assert.equal((await sweep(q,{...options,mergeable:async({claim})=>({ok:claim.pr!==first.pr})})).candidate.id,second.id);
+ assert.equal((await sweep(q,{...options,intake:{has:async candidate=>candidate.id!==first.id}})).candidate.id,second.id);
+});
+
+test('retry probes rotate and share the existing bound on funding reads',async()=>{
+ const q=await queue(MAX_SWEEP_FUNDING_CHECKS+6);
+ const attempted=q.claims.slice(0,4).map(candidate=>candidate.id);
+ const state=known([],attempted,attempted);
+ for(let tick=0;tick<2;tick++){
+  const retried=[],funded=[];
+  assert.equal(await sweep(q,{state,now:()=>tick*SWEEP_TICK_MS,
+   retry:async({id})=>{retried.push(id);return true;},
+   intake:{has:async candidate=>{funded.push(candidate.id);return false;}},
+  }),null);
+  assert.deepEqual(retried,q.claims.slice(tick*MAX_SWEEP_RETRY_CHECKS,(tick+1)*MAX_SWEEP_RETRY_CHECKS).map(candidate=>candidate.id));
+  assert.equal(funded.length,MAX_SWEEP_FUNDING_CHECKS);
+ }
 });
 
 test('a claim the worker would not select (base out of reach, slug taken) is not built',async()=>{
@@ -332,6 +370,47 @@ const NOW=Date.parse('2026-12-12T12:00:00Z');
 const run=(id,event,status,agoMs,title='Open research pre-verification')=>({id,event,status,display_title:title,
  created_at:new Date(NOW-agoMs).toISOString(),updated_at:new Date(NOW-agoMs).toISOString(),actor:{id:AUTHOR}});
 
+test('a fresh, exact marker permits one cooled retry from a failed protected sweep',async()=>{
+ const id='pr-1-abcdef123456-123456abcdef';
+ const start=minutes=>new Date(NOW-minutes*60_000).toISOString();
+ const marker={id:100,name:preverifyStartedName(id),expired:false,created_at:start(20),workflow_run:{id:123}};
+ const origin={...run(123,'schedule','completed',50*60_000),conclusion:'failure',updated_at:start(10),
+  path:'.github/workflows/preverify.yml',head_branch:'main',head_repository:{full_name:REPO},repository:{full_name:REPO}};
+ const probe=async({markers=[marker],total=markers.length,source=origin,results=[],error}={})=>{
+  const calls=[];
+  const github={repository:REPO,request:async url=>{
+   calls.push(url);
+   if(error===calls.length)throw Error('GitHub 502');
+   if(url.includes(marker.name))return {total_count:total,artifacts:markers};
+   if(url==='/actions/runs/123')return source;
+   if(url.includes(preverifyArtifactName(id)))return {total_count:results.length,artifacts:results};
+   assert.fail(`unexpected ${url}`);
+  }};
+  return {eligible:await failedPreverifySweep({github,id,branch:'main',now:NOW}),calls};
+ };
+ const eligible=await probe();
+ assert.equal(eligible.eligible,true);
+ assert.equal(eligible.calls.length,3,'only artifact metadata and one originating run are queried');
+ assert.equal((await probe({markers:[marker,marker]})).eligible,true,'duplicate artifact ids do not count as another attempt');
+ assert.equal((await probe({markers:[marker,{...marker,id:101}]})).eligible,false,'two distinct live markers exhaust the retry');
+ assert.equal((await probe({markers:[{...marker,created_at:start(18*60)}]})).eligible,false,'a lone retry marker is already old when the first can expire');
+ assert.equal((await probe({total:6})).eligible,false,'partial metadata cannot prove a single attempt');
+ assert.equal((await probe({markers:[{...marker,expired:true}]})).eligible,false);
+ const result={name:preverifyArtifactName(id),expired:false};
+ assert.equal((await probe({results:[result]})).eligible,false);
+ assert.equal((await probe({results:[{...result,expired:true}]})).eligible,true);
+ for(const conclusion of ['success','cancelled','neutral','action_required',null]){
+  assert.equal((await probe({source:{...origin,conclusion}})).eligible,false);
+ }
+ assert.equal((await probe({source:{...origin,conclusion:'timed_out',event:'workflow_run'}})).eligible,true);
+ for(const change of [{status:'in_progress'},{updated_at:start(3)},{head_branch:'dev'},
+  {head_repository:{full_name:'fork/verified-ethereum'}},{repository:{full_name:'elsewhere/repo'}},
+  {path:'.github/workflows/other.yml'},{event:'issue_comment'},{id:124}]){
+  assert.equal((await probe({source:{...origin,...change}})).eligible,false,JSON.stringify(change));
+ }
+ for(const error of [1,2,3])assert.equal((await probe({error})).eligible,false);
+});
+
 test('running sweep runs are listed by id whatever their age, because a tick can wait long for its slot',async()=>{
  const runs=[run(11,'schedule','in_progress',10*60_000),run(12,'schedule','pending',60_000),run(13,'schedule','queued',6*60_000),
   run(14,'schedule','completed',60_000),run(15,'schedule','in_progress',41*60_000),
@@ -388,6 +467,19 @@ test('the artifact list also says which claims a sweep already took',async()=>{
   {name:preverifyStartedName('pr-3-c'),expired:true}]})}});
  assert.deepEqual([...state.verified],['pr-1-a']);
  assert.deepEqual([...state.attempted],['pr-2-b']);
+});
+
+test('pagination repeats are counted once and distinct markers are never shortlisted',async()=>{
+ const age=minutes=>new Date(NOW-minutes*60_000).toISOString();
+ const marker=(id,claim,minutes=20)=>({id,name:preverifyStartedName(claim),created_at:age(minutes),expired:false});
+ const first=marker(1,'pr-first'),exhausted=marker(2,'pr-exhausted');
+ const pages=[
+  [first,exhausted,...Array.from({length:98},()=>null)],
+  [first,{...exhausted,id:3},marker(4,'pr-fresh'),marker(5,'pr-old',7*60)],
+ ];
+ const state=await listPreverifyArtifactState({now:NOW,github:{request:async url=>({artifacts:pages[Number(url.at(-1))-1]})}});
+ assert.deepEqual([...state.attempted],['pr-first','pr-exhausted','pr-fresh','pr-old']);
+ assert.deepEqual([...state.retryable],['pr-first','pr-fresh']);
 });
 
 test('every sweep tick says in one line what it took, or why it took nothing',async()=>{

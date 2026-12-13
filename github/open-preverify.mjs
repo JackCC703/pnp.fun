@@ -15,7 +15,7 @@ import {verifyOpenCheckout} from '../src/open-research.mjs';
 import {readEvidenceFile} from './evidence-file.mjs';
 import {openBuildPlan} from './open-build-plan.mjs';
 import {MAX_COMMENT_PAGES,MAX_OPEN_PR_PAGES,listOpenPullRequests,loadWorkflowOpenProblem,openIndexScope,positiveId,pullRequestComments,readOpenClaimComment,requestPages,requireClaimAuthor,withChainPolicyGrace} from './open-select.mjs';
-import {PREVERIFY_SWEEP_EVENTS,fetchVerifiedPreverifyArtifact,listPreverifyArtifactState,listPreverifyArtifacts,listPreverifyInFlight,preverifyPendingReader,signPreverifyRejection,sweepMarkers,PREVERIFY_FILE} from './preverify-cache.mjs';
+import {PREVERIFY_SWEEP_EVENTS,failedPreverifySweep,fetchVerifiedPreverifyArtifact,listPreverifyArtifactState,listPreverifyArtifacts,listPreverifyInFlight,preverifyPendingReader,signPreverifyRejection,sweepMarkers,PREVERIFY_FILE} from './preverify-cache.mjs';
 import {redactStudioSecrets,verifierRun} from './open-worker.mjs';
 import {clientFor} from './runtime.mjs';
 import {openClaimStillMergeable} from '../src/canonical-ancestor.mjs';
@@ -28,6 +28,7 @@ const DEFAULT_STARTED='/tmp/open-preverify-started/started.json';
 // A sweep asks Studio about at most this many unverified claims, so signed claims that
 // were never funded cannot make one tick expensive.
 export const MAX_SWEEP_FUNDING_CHECKS=20;
+export const MAX_SWEEP_RETRY_CHECKS=2;
 export const MAX_SWEEP_SLOTS=8;
 // Pull requests whose comments the queue listing did not carry cost one request each.
 export const MAX_SWEEP_COMMENT_READS=20;
@@ -43,6 +44,12 @@ export function sweepSlot(env={}){
  return {slot,slots:Math.min(slots,MAX_SWEEP_SLOTS)};
 }
 const oldest=(a,b)=>Date.parse(a.created_at)-Date.parse(b.created_at)||a.id-b.id;
+
+function sweepWindow(items,limit,tick){
+ const count=Math.min(items.length,limit);
+ const start=items.length>count?(tick*count)%items.length:0;
+ return Array.from({length:count},(_,index)=>items[(start+index)%items.length]);
+}
 // Any recorded outcome means the worker already owns this claim.
 const blocked=entry=>['invalid','expired','rejected','credited','dependency-audit-pending'].includes(entry.status);
 
@@ -68,12 +75,12 @@ async function readCandidate({github,problem,comment,commentId}){
  * run, an artifact past its retention) does not have to be built under the executor
  * lock. Slots split claims by comment id, so two slots never take the same one.
  *
- * A claim is taken once per marker lifetime (one day): a sweep that left no result is
- * not repeated, and the worker reports that claim on its own turn. A claim the worker
- * would not select (base too far behind, slug taken) is not taken either.
+ * One retry can follow a failed sweep when its marker is fresh and no result exists.
+ * A claim the worker would not select (base too far behind, slug taken) is not taken.
  *
  * The cost is bounded: the queue listing, one artifact page per 100 artifacts, one run
- * list, at most MAX_SWEEP_COMMENT_READS comment reads, then at most
+ * list, at most MAX_SWEEP_COMMENT_READS comment reads and MAX_SWEEP_RETRY_CHECKS
+ * retry probes, then at most
  * MAX_SWEEP_FUNDING_CHECKS Studio reads, three or four reads for each funded claim and
  * the confirmation of the one taken. When more unverified claims wait than one tick may
  * ask about, the window over them starts one step further each tick, so claims that
@@ -81,14 +88,15 @@ async function readCandidate({github,problem,comment,commentId}){
  */
 export async function sweepPreverifyCandidate({github,problem,entries,readEvidence,intake,slot=0,slots=1,
  state=listPreverifyArtifactState,pending=preverifyPendingReader({github,markers:async()=>new Set()}),
- mergeable=openClaimStillMergeable,now=Date.now,log=console}){
+ mergeable=openClaimStillMergeable,retry=failedPreverifySweep,now=Date.now,log=console}){
  const d=problem.deployment;
  if(!(slot<slots)){log.log(`Sweep: slot ${slot} is past the limit of ${slots}; nothing to do.`);return null;}
- const known=await state({github});
+ const observedAt=now();
+ const known=await state({github,now:observedAt});
  if(!known){log.log('Sweep: the artifact list could not be read; nothing selected this time.');return null;}
  const prs=await listOpenPullRequests(github,d.branch,MAX_OPEN_PR_PAGES);
  if(!prs)throw Error('Malformed PR queue');
- const waiting=[];
+ const waiting=[],attempted=[];
  let commentReads=0,skippedReads=0;
  for(const item of prs.sort(oldest)){
   // The listing already carries what a full read would refuse: closed, draft, conflicting or another base.
@@ -101,25 +109,30 @@ export async function sweepPreverifyCandidate({github,problem,entries,readEviden
    let parsed;
    try{parsed=await readOpenClaimComment({comment,problem,commentId:comment.id});}catch{continue;}
    if(parsed.commentId%slots!==slot)continue;
-   // A result, an earlier sweep or an index entry means this claim needs nothing here;
-   // a moved head means it can never run.
-   if(known.verified.has(parsed.id)||known.attempted.has(parsed.id)||entries.some(e=>e.id===parsed.id))continue;
+   // Results and worker-owned claims stay out of the sweep; a moved head cannot run.
+   if(known.verified.has(parsed.id)||entries.some(e=>e.id===parsed.id))continue;
    if(typeof item.head?.sha==='string'&&item.head.sha!==parsed.claim.head)continue;
-   waiting.push({item,comment,parsed});
+   const retrying=known.attempted.has(parsed.id);
+   if(retrying&&!known.retryable.has(parsed.id))continue;
+   (retrying?attempted:waiting).push({item,comment,parsed,retrying});
   }
  }
  if(skippedReads)log.log(`Sweep: ${skippedReads} pull requests were left out because their comments need a request each.`);
- const window=Math.min(waiting.length,MAX_SWEEP_FUNDING_CHECKS);
- const start=waiting.length>window?(Math.floor(now()/SWEEP_TICK_MS)*window)%waiting.length:0;
+ const tick=Math.floor(observedAt/SWEEP_TICK_MS);
+ const retryWindow=sweepWindow(attempted,MAX_SWEEP_RETRY_CHECKS,tick);
+ const window=[...retryWindow,...sweepWindow(waiting,MAX_SWEEP_FUNDING_CHECKS-retryWindow.length,tick)];
  let canonicalHead;
  // Why each claim asked about was left, so a tick that takes nothing says why in its log.
  const left=new Map();
  const leave=reason=>{left.set(reason,(left.get(reason)||0)+1);};
- for(let step=0;step<window;step++){
-  const {item,comment,parsed}=waiting[(start+step)%waiting.length];
+ for(const {item,comment,parsed,retrying} of window){
   // A run named for this claim or its pull request is already verifying it. Other sweep
   // slots take other comment ids, so their markers are not read here.
-  if(await pending(parsed)===true){leave('its own run is in flight');continue;}
+  const active=await pending(parsed);
+  if(active===true){leave('its own run is in flight');continue;}
+  if(retrying&&(active!==false||!await retry({github,id:parsed.id,branch:problem.descriptor.configBranch,now:observedAt}))){
+   leave('earlier sweep is not eligible for retry');continue;
+  }
   if(!await intake.has(parsed)){leave('not funded');continue;}
   const pr=await github.pr(item.number);
   if(!openOnClaim(pr,parsed.claim,d.branch)){leave('pull request not open on the signed head');continue;}
@@ -127,10 +140,11 @@ export async function sweepPreverifyCandidate({github,problem,entries,readEviden
   canonicalHead??=await github.branchHead(d.branch);
   if(!(await mergeable({github,claim:parsed.claim,pr,canonicalHead})).ok){leave('the worker would not select it');continue;}
   if(!await needsPreverify({github,problem,candidate:parsed,authorId:pr.user.id,entries,readEvidence})){leave('already attested or verified');continue;}
-  log.log(`Sweep: taking ${parsed.id} (claim comment ${parsed.commentId}), one of ${waiting.length} unverified claims.`);
+  if(retrying)log.log(`Sweep: retrying failed verification for ${parsed.id} (claim comment ${parsed.commentId}).`);
+  else log.log(`Sweep: taking ${parsed.id} (claim comment ${parsed.commentId}), one of ${waiting.length} unverified claims.`);
   return {candidate:parsed,authorId:pr.user.id,sweep:true};
  }
- if(waiting.length)log.log(`Sweep: asked about ${window} of ${waiting.length} unverified claims; none can be taken now (${[...left].map(([reason,count])=>`${count} ${reason}`).join(', ')}).`);
+ if(window.length)log.log(`Sweep: asked about ${window.length} of ${waiting.length+attempted.length} unverified claims; none can be taken now (${[...left].map(([reason,count])=>`${count} ${reason}`).join(', ')}).`);
  else log.log('Sweep: no claim is without a result, an earlier sweep or an index entry; nothing to do.');
  return null;
 }

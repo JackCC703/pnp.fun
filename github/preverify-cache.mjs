@@ -139,29 +139,80 @@ export async function listPreverifyArtifacts({github,id}){
  }catch{return [];}
 }
 
+const SWEEP_RETRY_COOLDOWN_MS=5*60_000;
+// Retry only in the first six hours of a one-day marker. If the first marker later
+// expires while the second is still live, the second is too old to permit a third run.
+const SWEEP_RETRY_MAX_AGE_MS=6*60*60_000;
+const freshSweepMarker=(created,now)=>Number.isFinite(created)&&
+ now-created>=SWEEP_RETRY_COOLDOWN_MS&&now-created<=SWEEP_RETRY_MAX_AGE_MS;
+
 /**
  * What the repository's artifact list says about pre-verification: `verified` holds the
  * contribution ids with a live result, `attempted` the ids a sweep already took (its
- * marker lives one day). One request per 100 artifacts instead of one per queued claim.
+ * marker lives one day), and `retryable` the ids with one apparently fresh marker.
+ * One request per 100 artifacts instead of one per queued claim.
  * Only a first filter for the sweep, which confirms its pick by name. Null when unreadable.
  */
-export async function listPreverifyArtifactState({github,maxPages=30}){
+export async function listPreverifyArtifactState({github,maxPages=30,now=Date.now()}){
  const verified=new Set(),attempted=new Set(),prefix=preverifyArtifactName(''),started=preverifyStartedName('');
+ const markers=new Map();
  try{
   for(let page=1;page<=maxPages;page++){
    const listed=await github.request(`/actions/artifacts?per_page=100&page=${page}`);
    if(!Array.isArray(listed?.artifacts))return null;
    for(const a of listed.artifacts){
     if(!a||typeof a.name!=='string'||a.expired===true||!a.name.startsWith(prefix))continue;
-    if(a.name.startsWith(started))attempted.add(a.name.slice(started.length));
-    else verified.add(a.name.slice(prefix.length));
+    if(!a.name.startsWith(started)){
+     verified.add(a.name.slice(prefix.length));
+     continue;
+    }
+    const id=a.name.slice(started.length),created=Date.parse(a.created_at),seen=markers.get(id);
+    attempted.add(id);
+    if(!Number.isSafeInteger(a.id)||a.id<=0||!freshSweepMarker(created,now)||
+     (seen!==undefined&&(seen?.id!==a.id||seen.created!==created)))markers.set(id,null);
+    else markers.set(id,{id:a.id,created});
    }
    if(listed.artifacts.length<100)break;
   }
-  return {verified,attempted};
+  const retryable=new Set([...markers].filter(([,marker])=>marker).map(([id])=>id));
+  return {verified,attempted,retryable};
  }catch{return null;}
 }
 export const listPreverifiedIds=async options=>(await listPreverifyArtifactState(options))?.verified??null;
+
+/** A single fresh marker from a trusted sweep that conclusively failed. No artifact body is read. */
+export async function failedPreverifySweep({github,id,branch,now=Date.now()}){
+ if(!github?.repository||!branch)return false;
+ try{
+  const name=preverifyStartedName(id);
+  const listed=await github.request(`/actions/artifacts?name=${encodeURIComponent(name)}&per_page=5`);
+  if(!Array.isArray(listed?.artifacts)||listed.total_count!==listed.artifacts.length||listed.artifacts.length>=5)return false;
+  const markers=new Map();
+  for(const marker of listed.artifacts){
+   if(marker?.name!==name||typeof marker.expired!=='boolean'||!Number.isSafeInteger(marker.id)||marker.id<=0)return false;
+   if(marker.expired)continue;
+   const runId=marker.workflow_run?.id,created=Date.parse(marker.created_at);
+   if(!Number.isSafeInteger(runId)||runId<=0||!Number.isFinite(created))return false;
+   const prior=markers.get(marker.id);
+   if(prior&&(prior.runId!==runId||prior.created!==created))return false;
+   markers.set(marker.id,{runId,created});
+  }
+  if(markers.size!==1)return false;
+  const [{runId,created}]=markers.values();
+  if(!freshSweepMarker(created,now))return false;
+  const run=await github.request(`/actions/runs/${runId}`);
+  const runCreated=Date.parse(run?.created_at),completed=Date.parse(run?.updated_at);
+  if(!(run?.id===runId&&run.repository?.full_name===github.repository&&
+   run.head_repository?.full_name===github.repository&&run.head_branch===branch&&
+   run.path===`.github/workflows/${PREVERIFY_WORKFLOW_FILE}`&&PREVERIFY_SWEEP_EVENTS.includes(run.event)&&
+   run.status==='completed'&&['failure','timed_out'].includes(run.conclusion)&&
+   runCreated<=created&&created<=completed&&now-completed>=SWEEP_RETRY_COOLDOWN_MS))return false;
+  const resultName=preverifyArtifactName(id);
+  const results=await github.request(`/actions/artifacts?name=${encodeURIComponent(resultName)}&per_page=5`);
+  return Array.isArray(results?.artifacts)&&results.total_count===results.artifacts.length&&
+   results.artifacts.length<5&&results.artifacts.every(artifact=>artifact?.name===resultName&&artifact.expired===true);
+ }catch{return false;}
+}
 
 export async function fetchVerifiedPreverifyArtifact({github,problem,candidate,authorId,token=process.env.GITHUB_TOKEN,fetchImpl=globalThis.fetch}){
  try{
