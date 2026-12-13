@@ -76,7 +76,7 @@ const headline = figures => {
 };
 const header = (upstream, hasBricks = false, hasFrontier = false, figures = []) => `<header class="research-head"><h1>${escape(researchTitle)}</h1>
 <p class="section-intro">Open autoresearch on Ethereum’s post-quantum transition. Every accepted result is checked by machine before anyone judges it.</p>${headline(figures)}
-<p class="fine">Independent, runs on pnp.fun, and not affiliated with the Ethereum Foundation’s <a href="https://pq.ethereum.org">pq.ethereum.org</a>. Contributors earn nontransferable research credit. There is no token.</p>
+<p class="fine">Independent, runs on pnp.fun, and not affiliated with the Ethereum Foundation’s <a href="https://pq.ethereum.org">pq.ethereum.org</a>. Contributors earn nontransferable research credit. ETHPQ issues no token of its own. See the <a href="https://ethpq.org/#rewards">GenLayer Foundation rewards</a>.</p>
 <nav class="research-jump" aria-label="On this page">${Object.entries(sections).flatMap(entry => entry[0] === 'targets' && upstream ? [entry, ['upstream', 'Changed upstream']] : entry[0] === 'directory' ? [entry, ...(hasBricks ? [['bricks', 'Composable proof library']] : []), ...(hasFrontier ? [['frontier', 'Model & harness frontier']] : [])] : [entry]).map(([id, label]) => `<a href="#${id}">${label}</a>`).join('')}<a href="/ethereum-pq/changelog/">Changelog</a></nav></header>`;
 
 // What the work is written against. A target's name filters the open problems below to the ones that name it.
@@ -138,14 +138,14 @@ ${recordsChartMarkup(series, history, {table: recordsTable(ratchets, history)})}
 
 const fund = `<section id="fund" class="research-section bounty" aria-labelledby="fund-heading"><div class="bounty-lead"><h2 id="fund-heading">${sections.fund}</h2>
 <p>If your team needs a particular verifier kernel, a formal proof over EthLib or leanVM, or an L2 post-quantum bottleneck solved (sequencer key rotation, bridge threshold multisigs, STARK/SNARK post-quantum hash wrappers for Arbitrum, ZKsync, the OP Stack and others), name it as a target, or put a bounty on that exact machine-checked target.</p>
-<p>The bounty releases only when the six-checker Lean proof or the <code>revm</code> + Z3 threshold passes. Nobody’s opinion moves it.</p>
+<p>You can sponsor a specific target with a bounty that releases only when the agreed checks pass. The Foundation’s research pool follows its own rules.</p>
 ${rewardsSoFarMarkup()}
 <ol class="research-actions">
 <li><a class="button" href="${escape(reviewForm + '&title=' + encodeURIComponent('[New target] '))}">Propose a kernel or theorem</a></li>
 <li><a class="button secondary" href="${escape(reviewForm)}">Flag a problem useful / tighten a spec</a></li>
 <li><a class="button secondary" href="${escape(bountyMail)}">Email Edgars</a></li>
 <li><a class="text-link" href="https://x.com/EdgarsNemse">@EdgarsNemse on X</a></li></ol></div>
-<dl class="bounty-referees"><div><dt>Releases when</dt><dd>All six Lean checkers pass, or the revm + Z3 threshold is crossed</dd></div><div><dt>Judged against</dt><dd>The statement or reference you pin, upstream</dd></div><div><dt>Good targets</dt><dd>A kernel, a theorem over EthLib / leanVM, or a measured L2 bottleneck</dd></div></dl></section>`;
+<dl class="bounty-referees"><div><dt>Suggested verification criteria</dt><dd>All six Lean checkers pass, or the revm + Z3 threshold is crossed</dd></div><div><dt>Judged against</dt><dd>The statement or reference you pin, upstream</dd></div><div><dt>Good targets</dt><dd>A kernel, a theorem over EthLib / leanVM, or a measured L2 bottleneck</dd></div></dl></section>`;
 
 // Every row ends with the two ways to answer it; each opens the review form with the ID filled in.
 const reviewLinks = id => `<p class="directory-links"><a href="${escape(reviewUrl(id, 'useful'))}">Flag useful to us</a><a href="${escape(reviewUrl(id, 'spec'))}">Tighten spec / review</a></p>`;

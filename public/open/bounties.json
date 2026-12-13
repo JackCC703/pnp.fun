@@ -2,12 +2,11 @@
   "schema": "pnp-ecosystem-bounties.v1",
   "version": "1.0.0",
   "programId": "ethereum-pq-wave3-bounties",
-  "title": "Ethereum Post-Quantum Verification & Optimization Bounty Program (Wave 3)",
+  "title": "Ethereum Post-Quantum Verification & Optimization Research Targets",
   "operator": {
     "organization": "pnp.fun",
     "handle": "MuncleUscles",
-    "initiativeUrl": "https://pnp.fun/ethereum-pq/",
-    "managementFeePct": 0
+    "initiativeUrl": "https://pnp.fun/ethereum-pq/"
   },
   "settlementMechanics": {
     "ledgerContract": "ResearchV6",
@@ -47,66 +46,9 @@
     "requireKernelCheckedDependencyProofUse": true,
     "publicChallengeWindowSeconds": 300
   },
-  "referencePoolSummary": {
-    "currency": "USD",
-    "totalReferencePoolUsd": 500000,
-    "challengeAllocationsUsd": {
-      "CHALLENGE-I-KECCAK": 100000,
-      "CHALLENGE-II-128BIT-EVM-VERIFIER": 175000,
-      "CHALLENGE-III-QROM-AND-SIG-PARETO": 115000,
-      "CHALLENGE-IV-EIP-CONFORMANCE-AND-PEERDAS": 110000
-    }
-  },
-  "coSponsorshipTiers": [
-    {
-      "tierId": "anchor-track-sponsor",
-      "name": "Anchor Track Co-Sponsor",
-      "minCommitmentUsd": 150000,
-      "recommendedCommitmentUsd": 200000,
-      "targetPartners": [
-        "Ethereum Foundation (leanEthereum / Post-Quantum Initiative)",
-        "Tier-1 L2 Rollup Foundations"
-      ],
-      "benefits": [
-        "Co-anchors an entire Grand Challenge track (I-IV)",
-        "Co-signs Policy v7/v8 upstream commit pins (ethereum/EthLib, leanEthereum/leanVM) and Blueprint milestone specs",
-        "Permanent institutional attribution across pnp.fun/ethereum-pq/, GitHub problem repositories, and PnpTrunk .olean releases"
-      ]
-    },
-    {
-      "tierId": "milestone-pool-cosponsor",
-      "name": "Milestone Blueprint Pool Co-Sponsor",
-      "minCommitmentUsd": 50000,
-      "recommendedCommitmentUsd": 75000,
-      "targetPartners": [
-        "L2 Rollups",
-        "Account-Abstraction & Smart-Wallet Teams",
-        "Institutional Multisig & Custody Providers"
-      ],
-      "benefits": [
-        "Escrows a targeted multi-node Blueprint subgraph (e.g., QROM security suite or EIP-8141/8504/8288/8479 protocol conformance)",
-        "Receives Apache-2.0 / CC0-1.0 upstream-ready Lean 4.36 + EVM deliverables checked across all 6 checkers"
-      ]
-    },
-    {
-      "tierId": "world-record-rung-sponsor",
-      "name": "World-Record Rung Sponsor",
-      "minCommitmentUsd": 15000,
-      "recommendedCommitmentUsd": 25000,
-      "targetPartners": [
-        "ZK / STARK Prover Labs",
-        "Post-Quantum Privacy Protocols",
-        "Cryptography & Hardware Optimization Teams"
-      ],
-      "benefits": [
-        "Sponsors a crisp quantitative world-record rung (e.g., <= 1.5M-gas >= 128-bit EIP-8288 verifier hitting B* <= 64, or <= 38,399-AND 24-round Keccak)",
-        "Zero payout risk: funds release exclusively if the exact 6-checker + revm threshold is crossed"
-      ]
-    }
-  ],
   "ratchets": {
     "status": "live",
-    "note": "Open for submissions on the pq-ratchets ResearchV6 ledger. Rungs earn native, nontransferable research points; no bounty allocation is attached. Epoch 3 (active-main upstream-pinned, require_source: true, enforce_spdx: MIT, max_codesize): ethfalcon-nttfw512-evm, ethfalcon-nttinv512-evm, ethfalcon-normalize512-evm and ethfalcon-core-evm (ZKNoxHQ/ETHFALCON@5d60fa17), ethdilithium-nttfw256-evm, ethdilithium-nttinv256-evm and ethdilithium-bitunpack-evm (ZKNoxHQ/ETHDILITHIUM@f9f4fe1d on active main), leanpcs-gf128-mulfield-coset8-evm and leanpcs-privacy-piop-sumcheck-evm (leanEthereum/leanPCS@38432076), and leansphincs-144bit-wotsc-leaf-evm (leanEthereum/leanVM@b813e679) accept rungs now alongside Epoch 2 staged keccak-f1600-24r-evm (current best 31,233 gas, PR #58) and Wave 4.1 max_codesize <= 2,048 B kernels (whir-johnson128-coset8-evm, shake256-keccak-perm-evm). Earlier n = 64 synthetic Epoch 1 targets and uncapped exp/packed-verifier Epoch 2 targets are retired (closed); keccak24 is closed (proved tight, PR #8).",
+    "note": "Open for submissions on the pq-ratchets ResearchV6 ledger. Credited rungs earn native, nontransferable research points. Rung thresholds carry no fixed prize. Epoch 3 (active-main upstream-pinned, require_source: true, enforce_spdx: MIT, max_codesize): ethfalcon-nttfw512-evm, ethfalcon-nttinv512-evm, ethfalcon-normalize512-evm and ethfalcon-core-evm (ZKNoxHQ/ETHFALCON@5d60fa17), ethdilithium-nttfw256-evm, ethdilithium-nttinv256-evm and ethdilithium-bitunpack-evm (ZKNoxHQ/ETHDILITHIUM@f9f4fe1d on active main), leanpcs-gf128-mulfield-coset8-evm and leanpcs-privacy-piop-sumcheck-evm (leanEthereum/leanPCS@38432076), and leansphincs-144bit-wotsc-leaf-evm (leanEthereum/leanVM@b813e679) accept rungs now alongside Epoch 2 staged keccak-f1600-24r-evm (current best 31,233 gas, PR #58) and Wave 4.1 max_codesize <= 2,048 B kernels (whir-johnson128-coset8-evm, shake256-keccak-perm-evm). Earlier n = 64 synthetic Epoch 1 targets and uncapped exp/packed-verifier Epoch 2 targets are retired (closed); keccak24 is closed (proved tight, PR #8).",
     "track": "pq-ratchets",
     "repository": "MuncleUscles/pq-ratchets",
     "policy": "v8",
@@ -566,7 +508,6 @@
       "repositories": [
         "MuncleUscles/keccak-proving"
       ],
-      "allocationUsd": 100000,
       "verifiedBaselines": {
         "keccak24RoundUpperGates": 38400,
         "keccak24RoundUpperRef": "MuncleUscles/keccak-proving#10",
@@ -602,13 +543,10 @@
             "Real-time L1 zkEVM provers",
             "MPC-in-the-head signatures"
           ],
-          "payoutModel": "threshold-plus-bounded-frontier-curve",
-          "allocationUsd": 40000,
           "metric": "and_gates",
           "direction": "minimize",
           "baselineValue": 38400,
           "firstBreakThreshold": 38399,
-          "firstBreakBonusUsd": 10000,
           "asymptoticTargetValue": 32000,
           "minStepDelta": 160
         },
@@ -631,28 +569,22 @@
             "GKR / STARK provers",
             "Circuit-complexity research"
           ],
-          "payoutModel": "discrete-rung-ladder",
-          "allocationUsd": 30000,
           "metric": "and_gates_lower_bound",
           "direction": "maximize",
           "baselineValue": 1606,
-          "antiCheeseNote": "Must introduce genuine algebraic rank, degree, or linear-invariance techniques; mechanical finite-subspace enlargement earns 0.",
+          "antiCheeseNote": "Must introduce genuine algebraic rank, degree, or linear-invariance techniques. Mechanical finite-subspace enlargement does not qualify.",
           "rungs": [
             {
-              "thresholdGates": 1650,
-              "payoutUsd": 6000
+              "thresholdGates": 1650
             },
             {
-              "thresholdGates": 1800,
-              "payoutUsd": 8000
+              "thresholdGates": 1800
             },
             {
-              "thresholdGates": 2400,
-              "payoutUsd": 8000
+              "thresholdGates": 2400
             },
             {
-              "thresholdGates": 3200,
-              "payoutUsd": 8000
+              "thresholdGates": 3200
             }
           ]
         },
@@ -674,8 +606,6 @@
             "Binary-field provers",
             "GKR / sumcheck provers"
           ],
-          "payoutModel": "bounded-interval-closure",
-          "allocationUsd": 15000,
           "metric": "poly_rmfe_32_width_gap",
           "currentLowerWidth": 51,
           "currentUpperWidth": 52,
@@ -706,8 +636,6 @@
             "Transcribe and bind the real verifier constants from pinned leanEthereum/leanVM@d3228718 with exact file/line citations.",
             "Mirror the Annex C definitions closely enough for leanVM maintainer sign-off."
           ],
-          "payoutModel": "blueprint-milestone",
-          "allocationUsd": 15000,
           "minimumSoundnessBits": 128
         },
         {
@@ -727,8 +655,6 @@
             "EF leanVM",
             "Binary-field GKR / sumcheck provers"
           ],
-          "payoutModel": "open-goal-unfunded",
-          "funding": "Open research goal; no allocation is attached.",
           "goalId": "GoalRmfe64_Upper114",
           "track": "keccak-proving"
         }
@@ -741,7 +667,6 @@
       "repositories": [
         "MuncleUscles/pq-evm-blueprints"
       ],
-      "allocationUsd": 175000,
       "verifiedBaselines": {
         "mca128": {
           "soundnessBits": 128.22,
@@ -799,32 +724,24 @@
             "EF leanVM / WHIR",
             "Rollup settlement contracts"
           ],
-          "payoutModel": "blueprint-dag-nodes",
-          "allocationUsd": 45000,
           "nodes": [
             {
-              "nodeId": "W3B.KoalaBearQuinticIrred",
-              "payoutUsd": 5000
+              "nodeId": "W3B.KoalaBearQuinticIrred"
             },
             {
-              "nodeId": "W3B.PackedU256ExtArith",
-              "payoutUsd": 8000
+              "nodeId": "W3B.PackedU256ExtArith"
             },
             {
-              "nodeId": "W3B.WhirFoldSoundness",
-              "payoutUsd": 10000
+              "nodeId": "W3B.WhirFoldSoundness"
             },
             {
-              "nodeId": "W3B.FiatShamirGrinding",
-              "payoutUsd": 6000
+              "nodeId": "W3B.FiatShamirGrinding"
             },
             {
-              "nodeId": "W3B.VerifierBytecodeRefinement",
-              "payoutUsd": 10000
+              "nodeId": "W3B.VerifierBytecodeRefinement"
             },
             {
-              "nodeId": "W3B.LeanStark8288RollupClaim",
-              "payoutUsd": 6000
+              "nodeId": "W3B.LeanStark8288RollupClaim"
             }
           ]
         },
@@ -847,8 +764,6 @@
             "Smart & ERC-4337 wallets",
             "Arbitrum / ZKsync / OP Stack settlement"
           ],
-          "payoutModel": "bounded-frontier-curve-with-rungs",
-          "allocationUsd": 85000,
           "metric": "evm_gas",
           "direction": "minimize",
           "minimumSoundnessBits": 128,
@@ -859,24 +774,20 @@
           "rungs": [
             {
               "maxTotalBlockGas": 4500000,
-              "sub25kCrossoverBatchSize": 180,
-              "payoutUsd": 15000
+              "sub25kCrossoverBatchSize": 180
             },
             {
               "maxTotalBlockGas": 3000000,
-              "sub25kCrossoverBatchSize": 120,
-              "payoutUsd": 20000
+              "sub25kCrossoverBatchSize": 120
             },
             {
               "maxTotalBlockGas": 1500000,
               "sub25kCrossoverBatchSize": 60,
-              "payoutUsd": 30000,
               "flagshipTargetBLe64": true
             },
             {
               "maxTotalBlockGas": 1000000,
-              "sub25kCrossoverBatchSize": 40,
-              "payoutUsd": 20000
+              "sub25kCrossoverBatchSize": 40
             }
           ]
         },
@@ -900,8 +811,6 @@
             "EF leanVM / WHIR",
             "Bridge & L1 verifiers"
           ],
-          "payoutModel": "bounded-frontier-curve-with-rungs",
-          "allocationUsd": 45000,
           "metric": "evm_gas",
           "direction": "minimize",
           "minimumSoundnessBits": 128,
@@ -912,18 +821,15 @@
           "rungs": [
             {
               "maxTotalBlockGas": 6000000,
-              "sub25kCrossoverBatchSize": 240,
-              "payoutUsd": 12000
+              "sub25kCrossoverBatchSize": 240
             },
             {
               "maxTotalBlockGas": 3000000,
-              "sub25kCrossoverBatchSize": 120,
-              "payoutUsd": 15000
+              "sub25kCrossoverBatchSize": 120
             },
             {
               "maxTotalBlockGas": 1500000,
               "sub25kCrossoverBatchSize": 60,
-              "payoutUsd": 18000,
               "flagshipTargetBLe64": true
             }
           ]
@@ -944,8 +850,6 @@
             "RAILGUN",
             "BN254-wrapped rollups"
           ],
-          "payoutModel": "open-goal-unfunded",
-          "funding": "Open research goal; no allocation is attached.",
           "goalId": "GoalW41_PostBn254PrivacyPool",
           "track": "pq-evm-blueprints",
           "metric": "evm_gas",
@@ -974,7 +878,6 @@
         "MuncleUscles/pq-evm-blueprints",
         "MuncleUscles/post-quantum-signatures"
       ],
-      "allocationUsd": 115000,
       "verifiedBaselines": {
         "ethLibSecurityModel": "Classical ROM / Random Permutation (ethereum/EthLib@212d502f)",
         "upstreamParameterRepo": "nconsigny/EVM-SPHINCs-Parameters@00d4244949b27dd5e419d988037f55918b8aa7a6",
@@ -1134,8 +1037,6 @@
             "leanEthereum consensus",
             "Validator clients"
           ],
-          "payoutModel": "blueprint-milestone",
-          "allocationUsd": 35000,
           "requiredLibraries": [
             "EthLib",
             "QuantumFoundations",
@@ -1163,8 +1064,6 @@
             "SPHINCS- (ethresear.ch/t/25165)",
             "Smart & hardware wallets"
           ],
-          "payoutModel": "blueprint-milestone",
-          "allocationUsd": 40000,
           "requiredLibraries": [
             "EthLib",
             "QuantumFoundations",
@@ -1192,8 +1091,6 @@
             "EIP-8504 leanSPHINCS frames",
             "Smart wallets"
           ],
-          "payoutModel": "pareto-frontier-or-impossibility-floor",
-          "allocationUsd": 40000,
           "metric": "sig_bytes",
           "coTargetMetrics": [
             "eip7623_total_gas",
@@ -1238,18 +1135,15 @@
           "rungs": [
             {
               "maxSigBytes": 3100,
-              "maxVerifierHashes": 420,
-              "payoutUsd": 10000
+              "maxVerifierHashes": 420
             },
             {
               "maxSigBytes": 2999,
-              "maxVerifierHashes": 380,
-              "payoutUsd": 15000
+              "maxVerifierHashes": 380
             },
             {
               "maxSigBytes": 2800,
-              "maxVerifierHashes": 350,
-              "payoutUsd": 15000
+              "maxVerifierHashes": 350
             }
           ]
         },
@@ -1272,8 +1166,6 @@
             "ERC-4337 wallets",
             "SPHINCS- / XMSS profiles"
           ],
-          "payoutModel": "open-goal-unfunded",
-          "funding": "Open research goal; no allocation is attached.",
           "goalId": "GoalW4_HardwareWalletEnvelope",
           "track": "post-quantum-signatures",
           "metric": "signing_hashes",
@@ -1313,8 +1205,6 @@
             "EF ots.golf / leanEthereum",
             "zkVM hash-signature verifiers"
           ],
-          "payoutModel": "open-goal-unfunded",
-          "funding": "Open research goal; no allocation is attached.",
           "goalId": "GoalOts_LowerGenerality1_91",
           "track": "keccak-proving"
         }
@@ -1328,7 +1218,6 @@
         "MuncleUscles/verified-ethereum",
         "MuncleUscles/pq-evm-blueprints"
       ],
-      "allocationUsd": 110000,
       "verifiedBaselines": {
         "normativeSphincsModule": "EthLib.Cryptography.Sphincs (ethereum/EthLib@212d502f, 515 Keccak-f[1600] perms)",
         "normativePeerDasModules": "EthLib.Consensus.DataAvailability.{Blob,Column,Custody,Sampling}",
@@ -1361,25 +1250,19 @@
             "ethereum/EthLib",
             "Smart wallets"
           ],
-          "payoutModel": "blueprint-dag-nodes",
-          "allocationUsd": 25000,
           "topTheorem": "EipAccountSpecs.forward_compat_8504_8288",
           "nodes": [
             {
-              "nodeId": "EIPAA.FrameIntrospectionSpec",
-              "payoutUsd": 6000
+              "nodeId": "EIPAA.FrameIntrospectionSpec"
             },
             {
-              "nodeId": "EIPAA.ZeroHashSigSubstitution",
-              "payoutUsd": 6500
+              "nodeId": "EIPAA.ZeroHashSigSubstitution"
             },
             {
-              "nodeId": "EIPAA.FocilFrameIsolation",
-              "payoutUsd": 5500
+              "nodeId": "EIPAA.FocilFrameIsolation"
             },
             {
-              "nodeId": "EIPAA.ForwardCompat8504To8288",
-              "payoutUsd": 7000
+              "nodeId": "EIPAA.ForwardCompat8504To8288"
             }
           ],
           "status": "closed",
@@ -1404,16 +1287,12 @@
             "EIP-7702 & EIP-8298",
             "Smart wallets"
           ],
-          "payoutModel": "blueprint-dag-nodes",
-          "allocationUsd": 15000,
           "nodes": [
             {
-              "nodeId": "EIPAA.SetCodeFromSemantics",
-              "payoutUsd": 7000
+              "nodeId": "EIPAA.SetCodeFromSemantics"
             },
             {
-              "nodeId": "EIPAA.IrreversibleEcdsaRetirement",
-              "payoutUsd": 8000
+              "nodeId": "EIPAA.IrreversibleEcdsaRetirement"
             }
           ],
           "status": "closed",
@@ -1438,25 +1317,19 @@
             "PeerDAS (EIP-8479)",
             "Consensus clients"
           ],
-          "payoutModel": "blueprint-dag-nodes",
-          "allocationUsd": 25000,
           "topTheorem": "PeerDasLeanDaSpecs.rollup_blob_opening_refines_spec",
           "nodes": [
             {
-              "nodeId": "DAS.KeccakColumnSpec",
-              "payoutUsd": 5000
+              "nodeId": "DAS.KeccakColumnSpec"
             },
             {
-              "nodeId": "DAS.ReedSolomonSamplingSound",
-              "payoutUsd": 6500
+              "nodeId": "DAS.ReedSolomonSamplingSound"
             },
             {
-              "nodeId": "DAS.LeanDa8288Folding",
-              "payoutUsd": 6000
+              "nodeId": "DAS.LeanDa8288Folding"
             },
             {
-              "nodeId": "DAS.RollupPointOpeningBridge",
-              "payoutUsd": 7500
+              "nodeId": "DAS.RollupPointOpeningBridge"
             }
           ]
         },
@@ -1480,8 +1353,6 @@
             "EIP-8288 aggregation",
             "Execution & consensus clients"
           ],
-          "payoutModel": "blueprint-milestone",
-          "allocationUsd": 15000,
           "blueprintNodes": [
             "EIPAA.GuestTo8288Bridge"
           ]
@@ -1502,29 +1373,22 @@
             "Based & shared sequencers",
             "Rollup governance voting"
           ],
-          "payoutModel": "blueprint-dag-nodes",
-          "allocationUsd": 15000,
           "topTheorem": "Wave3.RollupPq.stateless_pq_vrf_gas_bound",
           "nodes": [
             {
-              "nodeId": "W3D.L1PrevrandaoRollupBias",
-              "payoutUsd": 2500
+              "nodeId": "W3D.L1PrevrandaoRollupBias"
             },
             {
-              "nodeId": "W3D.HashOnionSeedRatchet",
-              "payoutUsd": 3500
+              "nodeId": "W3D.HashOnionSeedRatchet"
             },
             {
-              "nodeId": "W3D.WeightedRejectionSortition",
-              "payoutUsd": 2500
+              "nodeId": "W3D.WeightedRejectionSortition"
             },
             {
-              "nodeId": "W3D.StatelessPqVrfEvm",
-              "payoutUsd": 3500
+              "nodeId": "W3D.StatelessPqVrfEvm"
             },
             {
-              "nodeId": "W3D.QromCommitRevealVoting",
-              "payoutUsd": 3000
+              "nodeId": "W3D.QromCommitRevealVoting"
             }
           ]
         },
@@ -1546,17 +1410,13 @@
             "Hardware signers",
             "SPHINCS- Yul verifiers"
           ],
-          "payoutModel": "blueprint-dag-nodes",
-          "allocationUsd": 15000,
           "topTheorem": "Wave3.RollupPq.erc4337_hybrid_sunset_no_bypass",
           "nodes": [
             {
-              "nodeId": "W3D.SphincsMinus3204YulVerifier",
-              "payoutUsd": 8000
+              "nodeId": "W3D.SphincsMinus3204YulVerifier"
             },
             {
-              "nodeId": "W3D.Erc4337HybridSunsetAccount",
-              "payoutUsd": 7000
+              "nodeId": "W3D.Erc4337HybridSunsetAccount"
             }
           ]
         },
@@ -1584,8 +1444,6 @@
             "Post-quantum Gasper & fast confirmation",
             "leanXMSS validator & builder clients"
           ],
-          "payoutModel": "open-goal-unfunded",
-          "funding": "Open research goal; no allocation is attached.",
           "goalId": "EthLib5566_HonestBlockSignedPq",
           "track": "pq-evm-blueprints"
         },
@@ -1615,8 +1473,6 @@
             "EIP-8141 frame transactions & protocol verifiers",
             "EIP-8483 PQ registration predeploys"
           ],
-          "payoutModel": "open-goal-unfunded",
-          "funding": "Open research goal; no allocation is attached.",
           "goalId": "EthLib5604_ProtocolVerifierSecp256k1",
           "track": "pq-evm-blueprints",
           "priorityTag": "Recommended #1",
@@ -1649,8 +1505,6 @@
             "Pre-Hegota L1 & L2 smart accounts",
             "Safe & ERC-4337 signature validators"
           ],
-          "payoutModel": "open-goal-unfunded",
-          "funding": "Open research goal; no allocation is attached.",
           "goalId": "LeanSphincsEvm_M1_AdrsEncodingMutation",
           "track": "pq-evm-blueprints",
           "priorityTag": "Runner-up"

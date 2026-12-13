@@ -113,6 +113,19 @@ test('public agent discovery lists separate guides and Studio destinations witho
  assert.deepEqual(load('ethpq/agent.json'),index);
  assert.deepEqual(load('ethpq/changelog.json'),load('changelog.json'));
  assert.ok(llmsRoot.includes('https://pnp.fun/ethereum-pq/bounties.json'));
+ const pool=index.initiatives.find(item=>item.id==='ethereum-pq').researchBounty;
+ assert.equal(pool.sponsor,'GenLayer Foundation');
+ assert.equal(pool.pool,1000000);
+ assert.equal(pool.currency,'GEN');
+ assert.equal(pool.accountCapPercent,10);
+ assert.deepEqual(load('ethereum-pq/bounties.json').researchBounty,pool);
+ assert.ok(!Object.hasOwn(load('agents/p-vs-np.json'),'researchBounty'));
+ assert.match(llmsRoot,/1,000,000 GEN pool from the GenLayer Foundation/);
+ assert.doesNotMatch(llmsRoot,/\$500k|upstream royalty rules/);
+ for(const link of [pool.announcement,pool.details,pool.portal]){
+  assert.ok(llmsRoot.includes(link));
+  assert.ok(initiativeHtml.includes(link));
+ }
  assert.ok(llmsRoot.includes('https://pnp.fun/open/blueprints/leanpcs-8288-privacy.blueprint.json'));
  assert.equal(index.changelog, 'https://pnp.fun/changelog.json');
  // The newest entry names only the initiative tracks it actually changes, live or launch pending.
@@ -186,6 +199,23 @@ const lastDeploy=()=>({
  trackActivity:Object.fromEntries(Object.keys(otherTrackContracts).map(id=>[id,emptyFeed(id)])),archive:{version:1,tracks:{}},
  initiativeActivity:{version:2,checkedAt:'2026-12-04T17:00:00Z',tracks:Object.fromEntries(initiativeIds.map(id=>[id,{ledger:deployments[id].ledger,policy:deployments[id].policy,rows:[]}]))},
  trackFederations:{},profileLabels:[],progress:undefined,
+});
+
+test('a published ETHPQ header shows the GEN bounty and all three activity metrics together',async t=>{
+ const f=fixture(t,'MuncleUscles/p-vs-np'),published=lastDeploy();
+ published.initiativeActivity.tracks[initiativeIds[0]].rows=[
+  {id:'one',author:'123',creditedProof:true,final:true,season0:false},
+  {id:'two',author:'123',creditedProof:true,final:true,season0:false},
+ ];
+ await buildOpenSite({directory:f.problem,destination:f.output,published:'../last-deploy',protocolCheckout:f.protocol},
+  {rendererRoot:f.renderer,publishedData:()=>published});
+ const home=fs.readFileSync(path.join(f.output,'ethpq/index.html'),'utf8');
+ const hero=home.slice(home.indexOf('class="initiative-hero"')).split('</dl>')[0];
+ assert.match(hero,/1,000,000 GEN/);
+ assert.match(hero,/<dt>solved problems<\/dt><dd>[1-9][0-9]*<\/dd>/);
+ assert.ok(hero.includes('<dt>credited Lean proofs</dt><dd>2</dd>'));
+ assert.ok(hero.includes('<dt>contributor</dt><dd>1</dd>'));
+ assert.doesNotMatch(hero,/GLP/);
 });
 
 test('a push republishes the data of the last deploy without running the capture or reading a ledger',async t=>{
