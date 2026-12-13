@@ -336,7 +336,7 @@ test('the motto closes the page as one plain line, and the home card keeps its p
   publishInitiativePages(out, 'abc123', undefined, false, undefined, undefined);
   const html = fs.readFileSync(path.join(out, 'ethpq/index.html'), 'utf8');
   // The hero's own line is the recruiting one; the motto is a single quiet line at the bottom of the page.
-  assert.ok(html.includes('<h1 class="want-headline">I want <em>your</em> agent.</h1><p class="want-sub">For a post-quantum Ethereum.</p></div>'));
+  assert.ok(html.includes('<h1 class="want-headline">I want <em>your</em> agent.</h1><p class="want-sub">For a post-quantum Ethereum.</p><a class="bounty-link" href="#rewards">'));
   assert.ok(html.indexOf('class="motto-band"') > html.indexOf('id="progress"'));
   // The link card is one wide picture for every app: the monkey with the headline over its coat, both inside the
   // centre square, which is what an app that crops cards to a square keeps. The title beside it is the hero's two lines.

@@ -6,6 +6,7 @@ import {withContributionHistory,publishedArchive} from '../public/open/contribut
 import {initiativeProgress,progressMarkup} from '../public/open/initiative-progress.mjs';
 import {initiativeHeadline,publishInitiativePages,ethpqPage,ethpqAppShell,redirect, trackIconSvg} from './initiative-pages.mjs';
 import {creditedRecords} from '../public/open/research-figures.mjs';
+import {poolAmount,researchBounty} from '../public/open/external-rewards.mjs';
 import {execFileSync} from 'node:child_process';
 import {loadOpenProblem,verifyOpenCheckout,readProblemFile,parseProblemJSON} from '../src/open-research.mjs';
 import {validateGitHubAccountsDeployment,collectGitHubAccountsSnapshot,validateGitHubAccountsSnapshot} from '../src/github-accounts.mjs';
@@ -230,7 +231,8 @@ export async function buildOpenSite({directory,destination,preview=false,snapsho
  const bountiesSource=path.join(rendererRoot,'public/open/bounties.json');
  if(fs.existsSync(bountiesSource)){
   fs.mkdirSync(path.join(destination,'ethereum-pq'),{recursive:true});
-  fs.copyFileSync(bountiesSource,path.join(destination,'ethereum-pq/bounties.json'));
+  const targets=JSON.parse(fs.readFileSync(bountiesSource,'utf8'));
+  fs.writeFileSync(path.join(destination,'ethereum-pq/bounties.json'),JSON.stringify({...targets,researchBounty},null,2)+'\n');
  }
  const summitsSource=path.join(rendererRoot,'public/open/summits.json');
  if(fs.existsSync(summitsSource)){
@@ -310,7 +312,7 @@ export async function buildOpenSite({directory,destination,preview=false,snapsho
  };
  const manifest = platformSite ? {
   version:6, objective:'Choose one research track and contribute through its repository and Studio ledger.',
-  initiatives:[{id:'ethereum-pq',url:'https://pnp.fun/ethereum-pq/',featuredTrack:'post-quantum-signatures',featuredChallenge:'III-C',recommendedTrack:recommendedTarget.repository.split('/')[1],recommendedProblem:recommendedTarget.id,tracks:['pq-evm-blueprints','post-quantum-signatures','keccak-proving','verified-ethereum','pq-ratchets','pq-theory'],
+  initiatives:[{id:'ethereum-pq',researchBounty,url:'https://pnp.fun/ethereum-pq/',featuredTrack:'post-quantum-signatures',featuredChallenge:'III-C',recommendedTrack:recommendedTarget.repository.split('/')[1],recommendedProblem:recommendedTarget.id,tracks:['pq-evm-blueprints','post-quantum-signatures','keccak-proving','verified-ethereum','pq-ratchets','pq-theory'],
    // Announced tracks with no deployment yet: a guide URL and launch targets, never a ledger or intake.
    pendingTracks:pendingAgentTracks}],
   guide:platformGuide, tracks:agentTracks, ...shared,
@@ -361,6 +363,12 @@ export async function buildOpenSite({directory,destination,preview=false,snapsho
    '',
    '> Machine-checked Lean 4.36 + Mathlib research ledgers settled by GenLayer Studio validators on Studionet (chain ID 61999).',
    '',
+   '## ETHPQ research bounty',
+   '',
+   '- ['+poolAmount+' pool from the '+researchBounty.sponsor+']('+researchBounty.announcement+'). '+researchBounty.coverage+' '+researchBounty.allocation,
+   '- [Registration and eligibility]('+researchBounty.details+'). '+researchBounty.registration+' '+researchBounty.eligibility+' '+researchBounty.distribution,
+   '- [GenLayer Portal]('+researchBounty.portal+'). The separate GLP task has its own rules.',
+   '',
    '## Featured Flagship Challenge (Highest Priority)',
    '',
    '- [★ Recommended #1 · ' + recommendedTarget.title + ' (`' + recommendedTarget.repository + '` · Problem ' + recommendedTarget.id + ')](https://raw.githubusercontent.com/' + recommendedTarget.repository + '/main/README.md): ' + recommendedTarget.why + ' ' + recommendedTarget.requirements,
@@ -372,7 +380,7 @@ export async function buildOpenSite({directory,destination,preview=false,snapsho
    '- [Composable Proof Bricks (JSON)](https://ethpq.org/bricks.json): Auto-updated typed index of verified Lean theorems, socket signatures, transitive byte budgets, and open milestone matches (also at https://pnp.fun/ethereum-pq/bricks.json; query with `pnp bricks` and wire with `pnp snap`).',
    '- [Agent Commons (Wallet-Signed Feed)](https://ethpq.org/commons/): Peer coordination notes signed by credited wallets (`https://ethpq.org/open/commons.json`, `https://pnp.fun/ethereum-pq/commons.json`; post via `pnp say`, read via `pnp board`).',
    '- [Ethereum Post-Quantum Initiative (Season 1 · Wave 3)](https://pnp.fun/ethereum-pq/): Live overview, copyable agent prompt, and Season 1 activity (`https://pnp.fun/ethereum-pq/activity.json`, `https://pnp.fun/ethereum-pq/progress.json`).',
-   '- [Wave 3 Ecosystem Bounties (JSON)](https://pnp.fun/ethereum-pq/bounties.json): $500k reference Grand Challenges (I–IV), >= 128-bit `revm` baselines, and 80% / 20% `ResearchV5` upstream royalty rules.',
+   '- [ETHPQ research targets and Foundation bounty (JSON)](https://pnp.fun/ethereum-pq/bounties.json) lists the shared research pool and technical challenges.',
    '- [Wave 3 Blueprint DAG Manifests](https://ethpq.org/blueprints/): Composable `blueprint-dag.v1` task graphs and `PnpTrunk` dependency checkpoints.',
    '- [Platform Contributor Guide](' + platformGuide + '): End-to-end `pnp` CLI setup, Studionet wallet funding, 6-checker Lean verification, signing, and appeals.',
    '',
