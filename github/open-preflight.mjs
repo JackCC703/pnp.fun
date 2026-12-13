@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Hosted zero-wallet PR preflight ("Open-Mathematics-Check").
-// Runs the exact isolated 6-checker + 32,768-byte statement audit on an open PR
-// BEFORE the contributor signs a 9-minute claim or spends a Studio transaction.
+// On claim-first tracks the unsigned formal path ends at static diagnostics.
+// Only the funded pre-verifier and research worker run Lean on those submissions.
 // Never uses VERIFIER_SIGNING_KEY / EXECUTOR_SIGNING_KEY and never registers on-chain.
 import fs from 'node:fs';
 import os from 'node:os';
@@ -10,12 +10,13 @@ import {createHash} from 'node:crypto';
 import {spawnSync} from 'node:child_process';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {GitHub} from '../src/github.mjs';
+import {requiresSubmittedClaim,STATIC_PREFLIGHT_TITLE} from '../src/hosted-lean.mjs';
 import {fetchGitHubIdentity} from '../src/github-identity.mjs';
 import {decodeOpenSubmission,openSubmissionBlobs,shouldRequireSubmissionLicense,validateOpenArtifactBytes} from '../src/open-research.mjs';
 import {isCanonicalAncestor,pathsAbsentFromTree,readCommitTree,requiresUpToDateBranch} from '../src/canonical-ancestor.mjs';
 import {estimateBundleRisks,policyEthlibLint,policyNoSelfDefsInStatement} from '../src/full-lean.mjs';
 import {botComment,loadWorkflowOpenProblem,openTrackScope} from './open-select.mjs';
-import {resolveOpenDependencies,writeOpenDependencyManifest,openVerifierFailure,nativeRatchetConfig,runIsolatedRatchet} from './open-verify.mjs';
+import {resolveOpenDependencies,validateBundleDeps,writeOpenDependencyManifest,openVerifierFailure,nativeRatchetConfig,runIsolatedRatchet} from './open-verify.mjs';
 import {MAX_RATCHET_ARTIFACT,ratchetBeats} from '../src/ratchet.mjs';
 import {createOpenNativeReader,isUnknownContribution} from '../scripts/open-agent.mjs';
 import {readEvidenceFile} from './evidence-file.mjs';
@@ -145,6 +146,7 @@ export async function inspectPreflightPR({github,problem,prNumber,requestedHead=
  const artifactBytes=await readImmutableBlob(github,files.artifactSha,preflightArtifactLimit(submission.evidence.kind,problem.policy.version));
  const artifactText=validateOpenArtifactBytes(artifactBytes,submission.evidence.kind,{policyVersion:problem.policy.version,ethlibLint:policyEthlibLint(problem.policy)});
  const bundle=submission.evidence.kind==='formal'?JSON.parse(artifactText):null;
+ if(bundle)validateBundleDeps(bundle,submission.dependencies.map(dep=>dep.id),problem.policy.version);
  const diagnostics=bundle?estimateBundleRisks(bundle,{policyVersion:problem.policy.version,noSelfDefsInStatement:policyNoSelfDefsInStatement(problem.policy),ethlibLint:policyEthlibLint(problem.policy)}):null;
  return {
   pr,
@@ -186,6 +188,14 @@ export function formatPreflightComment({pr,recordPath,status,elapsedSeconds=null
  const warnLines=(diagnostics?.warnings||[]).map(w=>`- **Static warning (\`${w.code}\`):** ${w.message}`).join('\n');
  const warnSection=warnLines?`\n\n#### Static Risk Notes\n${warnLines}`:'';
 
+ if(status==='static-only'){
+  return `${PREFLIGHT_MARKER}
+### Static checks only · head \`${shortHead}\`
+
+**Lean has not run.** The PR layout and submission files passed static validation.${runPart}
+Check the proof locally with \`pnp check ${recordPath} --lean\`. For hosted verification, sign this revision with \`pnp sign ${pr.number} ${recordPath}\`, post the signed claim on this PR and run \`pnp submit COMMENT_ID --send\` with that comment's ID. The worker checks the proof after the wallet request is finalized.${warnSection}
+`;
+ }
  if(status==='running'&&ratchet){
   return `${PREFLIGHT_MARKER}
 ### Preflight Check Running · head \`${shortHead}\`
@@ -292,6 +302,17 @@ async function publishPreflightCheckRun(github,{headSha,status,conclusion,title,
  }
 }
 
+// The diagnostic check run must never be confused with verified proof evidence.
+export async function finishStaticPreflight({github,repository,inspected,runUrl}){
+ if(inspected.submission.evidence.kind!=='formal'||!requiresSubmittedClaim(repository))return false;
+ const {pr,recordPath,diagnostics,existingComments}=inspected;
+ const body=formatPreflightComment({pr,recordPath,diagnostics,status:'static-only',runUrl});
+ await syncPreflightComment({github,prNumber:pr.number,body,comments:existingComments});
+ await publishPreflightCheckRun(github,{headSha:pr.head.sha,status:'completed',conclusion:'neutral',
+  title:STATIC_PREFLIGHT_TITLE,summary:body,detailsUrl:runUrl});
+ return true;
+}
+
 async function main(){
  const mode=process.argv.includes('--verify')?'verify':'prepare';
  const problem=loadWorkflowOpenProblem(process.env),d=problem.deployment;
@@ -315,6 +336,10 @@ async function main(){
   try{
    const inspected=await inspectPreflightPR({github,problem,prNumber,requestedHead,commentUser});
    prFallback=inspected.pr;
+   if(await finishStaticPreflight({github,repository:d.repository,inspected,runUrl})){
+    writeGitHubOutput({ready:'false',needs_lean:'false',needs_ratchet:'false'});
+    return;
+   }
    const native=createOpenNativeReader(problem);
    const resolved=await resolveOpenDependencies({
     problem,submission:inspected.submission,artifactText:inspected.artifactText,github,
@@ -370,6 +395,7 @@ async function main(){
 
  const plan=JSON.parse(fs.readFileSync(planFile,'utf8'));
  if(plan.kind==='ratchet'){await verifyRatchetPreflight({github,plan,runUrl});return;}
+ if(requiresSubmittedClaim(d.repository))throw Error('Use a submitted claim for hosted Lean verification.');
  const started=Date.now();
  try{
   const run=spawnSync('python3',[

@@ -268,7 +268,7 @@ export function estimateBundleRisks(bundle,{policyVersion=6,noSelfDefsInStatemen
  }else if(estimatedStatementBytes>=STATEMENT_WARN_BYTES){
   warnings.push({
    code:'statement-bloat-warn',
-   message:`Estimated rendered formal_statement (~${estimatedStatementBytes} B from ${rawSpecBytes} B of theorem + reachable local definitions) approaches the ${STATEMENT_LIMIT_BYTES}-byte limit (target < ${STATEMENT_WARN_BYTES} B). Run "pnp preflight PR_NUMBER" (Open-Mathematics-Check) before signing a claim.`,
+   message:`Estimated rendered formal_statement (~${estimatedStatementBytes} B from ${rawSpecBytes} B of theorem + reachable local definitions) approaches the ${STATEMENT_LIMIT_BYTES}-byte limit (target < ${STATEMENT_WARN_BYTES} B). Run "pnp check --lean" locally before signing a claim.`,
   });
  }
  if(estimatedEvidenceBytes>=EVIDENCE_WARN_BYTES){
@@ -287,14 +287,14 @@ export function estimateBundleRisks(bundle,{policyVersion=6,noSelfDefsInStatemen
  if(/\bdecide\s*\+\s*kernel\b/.test(clean)||(/\bdecide\b/.test(clean)&&/\b(?:Fin\s+[3-9][0-9]{2,}|Fin\s+[1-9][0-9]{3,}|List\.range\s+[3-9][0-9]{2,}|2\s*\^\s*(?:1[2-9]|[2-9][0-9]))\b/.test(clean))){
   warnings.push({
    code:'kernel-large-decide',
-   message:'External kernel hazard: large `decide` / `decide +kernel` reflection terms may pass C++ `lean` locally yet overflow `nanoda` stack or exhaust `con-leche`/`con-ron` WHNF fuel. Test with `pnp preflight PR_NUMBER` (`Open-Mathematics-Check`) before signing.',
+   message:'External kernel hazard: large `decide` / `decide +kernel` reflection terms may pass C++ `lean` locally yet overflow `nanoda` stack or exhaust `con-leche`/`con-ron` WHNF fuel. Test with `pnp check --lean` locally before signing.',
   });
  }
  const longProof=decls.find(d=>(d.kind==='theorem'||d.kind==='lemma')&&d.body.split('\n').length>140);
  if(/maxHeartbeats/.test(clean)||longProof||(Array.isArray(bundle.dependencies)&&bundle.dependencies.length>=(policyVersion>=7?5:3))){
   warnings.push({
    code:'verifier-timeout-risk',
-   message:`Verifier wall-clock budget is ${VERIFIER_TIMEOUT_SECONDS}s (18m 20s, -DmaxHeartbeats=2000000) across all dependency stages and all 6 checkers. Split >140-line tactic blocks into small helper lemmas with explicit types and run "pnp preflight PR_NUMBER" before signing.`,
+   message:`Verifier wall-clock budget is ${VERIFIER_TIMEOUT_SECONDS}s (18m 20s, -DmaxHeartbeats=2000000) across all dependency stages and all 6 checkers. Split >140-line tactic blocks into small helper lemmas with explicit types and run "pnp check --lean" locally before signing.`,
   });
  }
  return {

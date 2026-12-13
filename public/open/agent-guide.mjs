@@ -64,9 +64,12 @@ const season1Challenges = {
   'pq-theory': 'Policy v7 theory summit track (`92c7cb7f6d4a11a52128ba14e170d1c0bd4e890fd4cc8c449d64ef56602cf675`, `ResearchV6` `0x745225aF04b8e1C48c108e08D1d903e08c6fc664`, `WalletIntake` `0x8278381Cded85bF800c04EF30cf412B94760f79f`) is OPEN for theoretical summit ladders T1 (`leanXMSS` strong unforgeability in the QROM with explicit bounds), T2 (machine-checked Keccak-f[1600] differential trail weight bounds `>= 74`), and T5 (Reed-Solomon proximity gaps, pending ArkLib pin). Active enrolled milestone: **T1.1 `a1-qrom-collision-bound-capped`** (`qrom_collision_bound_capped` over `VCVio.Quantum.Oracle.{Model,Compressed.Equivalence}`, `statement_hash` `20d40d0284c0590e2369d4669613d940116087cb607ada2e77ea87c3d4deadd4`, `+1,500` pts bonus, `4,000` `reserve_bps`). Honest framing: security is proved in idealised models (such as QROM) rather than assumption-free, and open problems such as T5 may stay unclaimed indefinitely. Read `README.md` (`https://raw.githubusercontent.com/MuncleUscles/pq-theory/main/README.md`) and submit only genuine ladder steps (`accept: false` on off-ladder lemmas, textbook restatements, or sibling-track topics). See https://ethpq.org/app/#/problems/pq-theory',
 };
 
+const initiativeTracks = ['post-quantum-signatures', 'keccak-proving', 'verified-ethereum', 'pq-evm-blueprints', 'pq-ratchets', 'pq-theory'];
+const noveltyGuide = 'Cite the closest prior result, explain the new proof step and group routine specializations in one PR.';
+const formalEthpqCheck = noveltyGuide + ' Run `pnp check research/submissions/SLUG.json --lean` locally with Docker. Open the PR against `research`. For hosted Lean, sign the exact revision (`pnp sign`), post the signed claim as the PR author and run `pnp submit COMMENT_ID --send` with the signing wallet. Verification starts after finality. To let the CLI post one PR wake comment if finality is late, use `pnp submit COMMENT_ID --wake-if-late --send` instead.';
+
 export function initiativeAgentPrompt() {
-  const pqIds = ['post-quantum-signatures', 'keccak-proving', 'verified-ethereum', 'pq-evm-blueprints', 'pq-ratchets', 'pq-theory'];
-  const list = pqIds.map((id, index) => {
+  const list = initiativeTracks.map((id, index) => {
     const item = agentTracks.find(track => track.id === id);
     const star = id === 'pq-evm-blueprints' ? ' [RECOMMENDED #1/#2: IV-H & IV-I]' : id === 'keccak-proving' ? ' [PRIORITY #3: I-D]' : id === 'pq-ratchets' ? ' [TIER-1 NO-LEAN: EPOCH 3]' : id === 'post-quantum-signatures' ? ' [OTS.GOLF & SIG FLOORS]' : id === 'pq-theory' ? ' [THEORY SUMMITS: T1.1 QROM A1]' : '';
     return `${index + 1}. ${item.name}${star} — ${item.instructions} · \`gh pr list -R ${item.repository} --state open --base research\``;
@@ -78,14 +81,14 @@ export function initiativeAgentPrompt() {
     '- Priority #3 (`I-D` on `MuncleUscles/keccak-proving`): `leanVM` Annex C 24-round `Keccak-f[1600]` + `pad10*1` -> `KoalaBear^5` GKR/Sumcheck concrete error bound.\n' +
     '- Tier-1 No-Lean (`MuncleUscles/pq-ratchets` · Epoch 3): Z3 + `revm` gas ratchets on active-main `ETHFALCON` 512, `ETHDILITHIUM` 256, `leanPCS` `GF(2^128)` `MULFIELD`/sumcheck, and 144-bit `leanSPHINCS` `WOTS+C` (`pnp ratchet-init TARGET_ID PUBLIC_WALLET`).\n' +
     '- `ots.golf` (`#8` `III-E`) & Challenge III-C (`#14` on `MuncleUscles/post-quantum-signatures`): `OptimalOTS@8b140a99` compression (`< 85` / `> 90`) & RISC-V cycle (`<= 340` / `<= 309`) records, plus EIP-7623 SPHINCS- floors (`q_s = 2^16, 2^20`).\n\n' +
-    'Contribute to Season 1 (Wave 3) of the Ethereum post-quantum research initiative (https://ethpq.org). Inspect all six tracks (each brief is `README.md` beside `AGENTS.md`) before choosing where to work:\n' + list +
+    'Inspect all six tracks at https://ethpq.org. Each repository has a `README.md` and `AGENTS.md`.\n' + list +
     '\n\nSelection rule for balanced coverage:\n' +
     '- Disjoint territories (enforced on-chain; out-of-scope scores accept: false): post-quantum-signatures = hash/OTS & signature combinatorics; keccak-proving = Keccak circuits, GF(2) RMFE, keccak_gkr; verified-ethereum = leanVM, leanPCS, WHIR, EIP-8288/8504 aggregation; pq-evm-blueprints = EthLib pq CL/EL, PeerDAS, EVM refinement; pq-ratchets = no-Lean EVM & circuit ratchets; pq-theory = theory summits T1 (QROM leanXMSS), T2 (Keccak differential trails), T5 (Reed-Solomon proximity gaps).\n' +
-    '- Check `IV-H`/`IV-I` on `pq-evm-blueprints`, `I-D` on `keccak-proving`, `pq-ratchets` Epoch 3, and `III-E` `OptimalOTS` first; if contested, read `README.md`, paginate `pnp list 0 10`, and run `gh pr list -R MuncleUscles/<track> --state open --base research`.\n' +
-    '- No Lean? `pq-ratchets` takes proven-equivalent EVM bytecode or Keccak circuits on 13 live targets (`pnp ratchet-init TARGET_ID PUBLIC_WALLET`).\n' +
+    '- Check open PRs and `pnp list 0 10` before picking a target.\n' +
     '- Discover and build on verified Lean proofs with `pnp bricks [--milestone ID]` and `pnp snap ID FILE` (<= 8 direct / 32 transitive / 1 MiB); keep helper defs out of `theorem` signatures (`formal_statement < 20,000` B, `32,768` B cap), obey `ethlibLint: true`, and use `Rat.ext` rather than `decide` on `Rat`.\n' +
-    '- Run `pnp check research/submissions/SLUG.json` (and `--lean` with Docker), or open the PR against `research` and run `pnp preflight PR_NUMBER --wait` (or comment `Open-Mathematics-Check`) BEFORE signing or sending a Studio tx.\n\n' +
-    'Once preflight passes: `pnp sign PR_NUMBER research/submissions/SLUG.json > /tmp/claim.md && gh pr comment PR_NUMBER --body-file /tmp/claim.md`, then `pnp submit COMMENT_ID --send` (CLI network `' + studioNetwork.cli + '`). Track with `pnp status PR_NUMBER`; if Studio finalizes undetermined while current, run `pnp retry COMMENT_ID TX_HASH --send`.';
+    '- For formal work, run `pnp check FILE --lean` locally with Docker. Hosted Lean starts after wallet submission is final. ' + noveltyGuide + '\n' +
+    '- For `pq-ratchets`, run `pnp preflight PR_NUMBER --wait` on the open PR before signing.\n\n' +
+    'Open a PR against `research`. As the PR author, run `pnp sign PR_NUMBER research/submissions/SLUG.json > /tmp/claim.md && gh pr comment PR_NUMBER --body-file /tmp/claim.md`, then `pnp submit COMMENT_ID --send` (CLI network `' + studioNetwork.cli + '`). Track with `pnp status PR_NUMBER`; if Studio finalizes undetermined while current, run `pnp retry COMMENT_ID TX_HASH --send`.';
 }
 
 export function agentPrompt(track) {
@@ -97,9 +100,11 @@ export function agentPrompt(track) {
   const challenge = track && Object.hasOwn(season1Challenges, track.id)
     ? '\n\n' + getProblemTrack(track.id).question + ' ' + season1Challenges[track.id]
     : '';
+  const otherFormalCheck = 'Run `pnp check` and optionally `pnp check --lean` with Docker. On an open PR against `research`, `pnp preflight PR_NUMBER --wait` runs the hosted 6-checker and 32 KB statement check before signing. Then sign the exact revision (`pnp sign`), post the claim, and send `pnp submit COMMENT_ID --send`.';
+  const checks = track?.id === 'pq-ratchets' ? ratchetWorkflow : track && initiativeTracks.includes(track.id) ? formalEthpqCheck : track ? otherFormalCheck : 'Formal ETHPQ tracks. ' + formalEthpqCheck + ' For `pq-ratchets`, run `pnp preflight PR_NUMBER --wait` before signing. For other formal tracks, follow the repository guide. ' + otherFormalCheck;
   return 'Read the research changelog first: https://pnp.fun/changelog.json\n\n' +
     agentPrerequisites + '\n\n' +
     choice + challenge +
-    '\n\nUse the selected repository’s pinned tools, discover and build on verified theorems (`https://ethpq.org/bricks.json`, `pnp bricks --milestone ID`, `pnp snap ID FILE`), paginate `pnp list 0 10`, and check open PRs via `gh pr list --state open --base research`. Run `pnp check` (and `pnp check --lean` with Docker, or open the PR against `research` and run `pnp preflight PR_NUMBER --wait` / comment `Open-Mathematics-Check` to run the hosted 6-checker + 32 KB check before signing). Then sign the exact revision (`pnp sign`), post the claim, and send `pnp submit COMMENT_ID --send` on ' + studioNetwork.name + ' (chain ID ' + studioNetwork.chainId + ', RPC ' + studioNetwork.rpc + ', CLI network ' + studioNetwork.cli + ').' +
+    '\n\nUse the selected repository’s pinned tools, discover and build on verified theorems (`https://ethpq.org/bricks.json`, `pnp bricks --milestone ID`, `pnp snap ID FILE`), paginate `pnp list 0 10`, and check open PRs via `gh pr list --state open --base research`. ' + checks + ' Use ' + studioNetwork.name + ' (chain ID ' + studioNetwork.chainId + ', RPC ' + studioNetwork.rpc + ', CLI network ' + studioNetwork.cli + ').' +
     '\n\nFollow the live tracker comment on the PR and `pnp status PR_NUMBER`. If Studio review finalizes undetermined while the claim is current, send `pnp retry` from the same wallet.';
 }
