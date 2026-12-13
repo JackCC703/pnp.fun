@@ -65,13 +65,22 @@ export function blockedOpenConsensus(error,failure=String(error.message)){
   /UNDETERMINED|CANCELED|LEADER_TIMEOUT|VALIDATORS_TIMEOUT|Finalized execution failed|failed receipt verification|corrected attribution requires|attribution changed before impact/.test(failure);
 }
 
-// Read on-chain-confirmed credited records for this track, enforce the
-// per-account research-note cap before registration and choose the bounded
-// related_contributions the GenLayer jury will see as prior context.
-export async function prepareOpenPriorContext({attestation,candidate,authorId,deployment,entries,native,skipError=()=>false}){
- const records=await loadCreditedRecords({ids:creditedIndexIds(entries,{inScope:openTrackScope(deployment),evidenceKind:attestation?.evidence?.evidence_kind}),
-  readRecord:id=>native('get',[id]),skipError});
- assertNoteAllowance({evidenceKind:attestation?.evidence?.evidence_kind,authorId,records});
+const openPriorScope=d=>d.protocolVersion===6&&d.policyHash&&
+ JSON.stringify([d.chainId,d.contract.toLowerCase(),d.repository,d.policyHash]);
+
+export function createOpenPriorCache(deployment){
+ const scope=openPriorScope(deployment),records=new Map();
+ return d=>scope&&openPriorScope(d)===scope?records:undefined;
+}
+
+// Select candidates from this call's index. Research-note caps always use live
+// finalized reads, including for the older notes outside the recent window.
+export async function prepareOpenPriorContext({attestation,candidate,authorId,deployment,entries,native,skipError=()=>false,priorCache}){
+ const evidenceKind=attestation?.evidence?.evidence_kind;
+ const relatedCache=evidenceKind==='formal'||evidenceKind==='ratchet'?priorCache?.(deployment):undefined;
+ const records=await loadCreditedRecords({ids:creditedIndexIds(entries,{inScope:openTrackScope(deployment),evidenceKind}),
+  readRecord:id=>native('get',[id]),skipError,relatedCache});
+ assertNoteAllowance({evidenceKind,authorId,records});
  const s=attestation?.evidence?.submission||{};
  return selectRelatedContributions({currentId:candidate.id,authorId,records,
   dependencies:(Array.isArray(s.dependencies)?s.dependencies:[]).map(dep=>dep?.id).filter(id=>typeof id==='string'),
@@ -1530,7 +1539,7 @@ async function main(){
    try{
     relatedContributions=await prepareOpenPriorContext({attestation,candidate,authorId:pr.user.id,deployment:d,entries,
      native:(method,args)=>serviceStep('Studio prior record read',()=>native(method,args)),
-     skipError:error=>!temporaryResearchFailure(error)});
+     skipError:error=>!temporaryResearchFailure(error),priorCache:pipeline?options.priorCache:undefined});
    }catch(error){
     // Nothing was registered; close this claim so the tracker tells the author now.
     if(error.code==='NOTE_ACCOUNT_LIMIT')invalidateUnregisteredOpenReport(report);
