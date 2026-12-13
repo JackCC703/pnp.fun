@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {privateKeyToAccount} from 'viem/accounts';
 import {GitHub} from '../src/github.mjs';
 import {digest,message} from '../src/security.mjs';
-import {GRAPHQL_PR_PAGE,MAX_OPEN_PR_PAGES,listOpenPullRequests,selectOpenClaim} from '../github/open-select.mjs';
+import {GRAPHQL_PR_PAGE,MAX_OPEN_PR_PAGES,listOpenPullRequests,openQueuePageLimit,selectOpenClaim} from '../github/open-select.mjs';
 import {resolvePreverifyCandidate} from '../github/open-preverify.mjs';
 import {notifySupersededOpenClaims} from '../github/open-worker.mjs';
 import {recoverResearchOperation,temporaryResearchFailure} from '../github/research-recovery.mjs';
@@ -47,15 +47,23 @@ async function signClaimComment({pr,commentId,head=HEAD,base=BASE,slug=`claim-${
  return {claim,body,createdAt:CREATED};
 }
 
-test('selectOpenClaim and resolvePreverifyCandidate scan 120 open PRs via 3 GraphQL queries with zero per-PR REST comment calls',async()=>{
+test('only the two large reviewed queues scan up to 1,000 pull requests',()=>{
+ assert.equal(openQueuePageLimit(REPO),10);
+ assert.equal(openQueuePageLimit('MuncleUscles/pq-evm-blueprints'),10);
+ assert.equal(openQueuePageLimit('MuncleUscles/pq-theory'),5);
+ assert.equal(openQueuePageLimit('Other/verified-ethereum'),5);
+});
+
+for(const [total,pr,pages] of [[120,115,3],[623,623,13]])
+test(`selection, sweep and offset find a funded claim on PR #${pr} of ${total} in ${pages} GraphQL pages each`,async()=>{
  const problem=problemFixture();
- const target=await signClaimComment({pr:115,commentId:90115});
+ const target=await signClaimComment({pr,commentId:90115});
  const restCalls=[],gqlPerScan=[];
  let gqlCalls=0;
 
- const nodes=Array.from({length:120},(_,idx)=>{
+ const nodes=Array.from({length:total},(_,idx)=>{
   const n=idx+1;
-  const comments=n===115?[{
+  const comments=n===pr?[{
    databaseId:90115,body:target.body,createdAt:target.createdAt,updatedAt:target.createdAt,
    author:{__typename:'User',databaseId:AUTHOR_ID},
   }]:[{
@@ -89,8 +97,8 @@ test('selectOpenClaim and resolvePreverifyCandidate scan 120 open PRs via 3 Grap
   const rel=url.replace(`https://api.github.com/repos/${REPO}`,'');
   restCalls.push(rel);
   if(rel==='/git/ref/heads/research')return new Response(JSON.stringify({object:{type:'commit',sha:BASE}}),{status:200});
-  if(rel==='/pulls/115')return new Response(JSON.stringify({
-   number:115,state:'open',merged:false,draft:false,mergeable:true,
+  if(rel==='/pulls/'+pr)return new Response(JSON.stringify({
+   number:pr,state:'open',merged:false,draft:false,mergeable:true,
    user:{id:AUTHOR_ID},head:{sha:HEAD},base:{ref:'research',sha:BASE,repo:{full_name:REPO}},
   }),{status:200});
   if(rel.startsWith('/actions/artifacts'))return new Response(JSON.stringify({total_count:0,artifacts:[]}),{status:200});
@@ -103,7 +111,7 @@ test('selectOpenClaim and resolvePreverifyCandidate scan 120 open PRs via 3 Grap
  });
  assert.equal(selected?.commentId,90115);
  assert.equal(GRAPHQL_PR_PAGE,50);
- assert.equal(gqlCalls,3,'120 open PRs + all comments fetched in 3 GraphQL pages of 50');
+ assert.equal(gqlCalls,pages);
  assert.equal(restCalls.filter(r=>r.includes('/comments')||r.startsWith('/pulls?')).length,0,'zero REST /pulls list or /comments scans');
 
  const preverify=await resolvePreverifyCandidate({
@@ -111,6 +119,12 @@ test('selectOpenClaim and resolvePreverifyCandidate scan 120 open PRs via 3 Grap
   readEvidence:async()=>null,intake:{has:async()=>true},
  });
  assert.equal(preverify?.candidate?.commentId,90115);
+ const swept=await resolvePreverifyCandidate({
+  github,problem,env:{},eventName:'schedule',readEvidence:async()=>null,intake:{has:async()=>true},
+  sweep:{pending:async()=>false,state:async()=>({verified:new Set(),attempted:new Set(),retryable:new Set()})},
+ });
+ assert.equal(swept?.candidate?.commentId,90115);
+ assert.deepEqual(gqlPerScan,[pages,pages,pages]);
  assert.equal(restCalls.filter(r=>r.includes('/comments')||r.startsWith('/pulls?')).length,0);
 });
 
@@ -330,6 +344,18 @@ test('the GraphQL listing stops at maxPages x 100 pull requests',async()=>{
  calls=0;
  assert.equal((await listOpenPullRequests(github,'research',1)).length,100);
  assert.equal(calls,2);
+ calls=0;
+ const warned=[],options={log:{warn:line=>warned.push(line)}};
+ const limit=openQueuePageLimit(REPO);
+ assert.equal((await listOpenPullRequests(github,'research',limit,options)).length,1000);
+ assert.equal(calls,20);
+ assert.match(warned.at(-1),/GraphQL scan reached the 1000 pull request limit/);
+ let restCalls=0;
+ const outage={...github,graphql:async()=>{throw Error('GitHub 403');},
+  request:async()=>{restCalls++;return Array.from({length:100},(_,i)=>({number:i+1}));}};
+ assert.equal((await listOpenPullRequests(outage,'research',limit,options)).length,500);
+ assert.equal(restCalls,5);
+ assert.match(warned.at(-1),/REST fallback limited to the oldest 500 pull requests/);
  // An empty page that still claims a next page cannot loop for ever.
  calls=0;
  const empty={...github,graphql:async()=>{calls++;return {repository:{pullRequests:{pageInfo:{hasNextPage:true,endCursor:'x'},nodes:[]}}};}};

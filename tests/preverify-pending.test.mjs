@@ -295,6 +295,20 @@ function harness({queue,docker=[],pending=[],afterPolls={}}={}){
  return {options,state,calls,clock};
 }
 
+test('one listing per held primary scan, refreshed after a stale head',async()=>{
+ const h=harness({queue:[claim(1,0),claim(2,2),claim(3,3)],docker:[1,2],pending:[1,2]});
+ let calls=0;
+ const github={request:async()=>[{number:++calls}]};
+ const seen=[];
+ await selectReadyClaim({...h.options,stale:async item=>item.commentId===1,
+  scan:async (exclude,listPulls)=>{
+   if(listPulls)seen.push((await listPulls(github,'research',1))[0].number);
+   return h.options.scan(exclude);
+  }});
+ assert.equal(calls,2);
+ assert.deepEqual(seen,[1,1,1,2,2]);
+});
+
 test('an empty first selection is returned unchanged and nothing is scanned',async()=>{
  const h=harness({queue:[]});
  const result=await selectReadyClaim(h.options);
