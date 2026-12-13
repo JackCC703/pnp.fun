@@ -28,6 +28,10 @@ export const positiveId=value=>Number.isSafeInteger(value)&&value>0;
 export const botComment=c=>typeof c?.body==='string'&&c?.user?.type==='Bot';
 const oldest=(a,b)=>Date.parse(a.created_at)-Date.parse(b.created_at)||a.id-b.id;
 export const MAX_OPEN_PR_PAGES=5,MAX_COMMENT_PAGES=3;
+// Both queues exceed 500 open PRs. Keep the oldest-first scan bounded at 1,000
+// there, leaving other tracks and the worker's separate notification pass alone.
+const largeQueues=new Set(['muncleuscles/verified-ethereum','muncleuscles/pq-evm-blueprints']);
+export const openQueuePageLimit=repository=>largeQueues.has(repository?.toLowerCase())?10:MAX_OPEN_PR_PAGES;
 const PAGE_SIZE=100;
 // Bounded REST pagination: keeps fetching while GitHub returns full pages.
 // Returns null when any page is malformed so callers keep their own fail-closed policy.
@@ -120,7 +124,10 @@ export async function listOpenPullRequests(github,branch,maxPages=MAX_OPEN_PR_PA
        _inlineComments:inline,
       });
      }
-     if(!conn.pageInfo?.hasNextPage||!conn.pageInfo.endCursor)break;
+     if(!conn.pageInfo?.hasNextPage)break;
+     if(fetched>=limit&&maxPages>MAX_OPEN_PR_PAGES)
+      log.warn(`::warning::Open PR queue: GraphQL scan reached the ${limit} pull request limit; newer pull requests remain unscanned.`);
+     if(!conn.pageInfo.endCursor)break;
      cursor=conn.pageInfo.endCursor;
     }
     return items;
@@ -133,7 +140,10 @@ export async function listOpenPullRequests(github,branch,maxPages=MAX_OPEN_PR_PA
    }
   }
  }
- return requestPages(github,`/pulls?state=open&base=${encodeURIComponent(branch)}&sort=created&direction=asc`,maxPages);
+ // REST needs a separate comment request per PR. Never double that cost during a GraphQL outage.
+ const restPages=Math.min(maxPages,MAX_OPEN_PR_PAGES);
+ if(restPages<maxPages)log.warn(`::warning::Open PR queue: REST fallback limited to the oldest ${restPages*PAGE_SIZE} pull requests.`);
+ return requestPages(github,`/pulls?state=open&base=${encodeURIComponent(branch)}&sort=created&direction=asc`,restPages);
 }
 
 export async function pullRequestComments(github,item,maxPages=MAX_COMMENT_PAGES){
@@ -528,7 +538,7 @@ export async function selectOpenClaim({github,problem,event={},eventName,readEvi
  const waiting=new Set(entries.filter(waitsForFinality).map(entry=>entry.commentId));
  const active=await firstResumable(resumable.filter(entry=>entry.status!=='credited'&&!waiting.has(entry.commentId)));
  if(active)return active;
- const prs=await listPulls(github,d.branch,MAX_OPEN_PR_PAGES);
+ const prs=await listPulls(github,d.branch,openQueuePageLimit(d.repository));
  if(!prs)throw Error('Malformed PR queue');
  for(const item of prs.sort(oldest)){
   // The list summary carries state/draft/base; only mergeable needs the full PR read,
@@ -850,8 +860,12 @@ export async function selectReadyClaim({selectFirst,scan,plan,pending,awaiting=a
   // One scan of the queue behind the held claim. Only earlier-signed claims can pass it,
   // and new comments are later by definition, so the wait below needs no rescan.
   const held=[selected],watch=[];
+  // Share only this pass's listing. The per-claim checks stay live, and a
+  // restart after a stale head gets a fresh listing, even if the wait was short.
+  let listing;
+  const listPulls=(...args)=>listing??=listOpenPullRequests(...args);
   for(let attempt=0;attempt<MAX_PREVERIFY_HOLDS;attempt++){
-   const next=await scan(new Set([...dropped,...held.map(item=>item.commentId)]));
+   const next=await scan(new Set([...dropped,...held.map(item=>item.commentId)]),listPulls);
    if(!next||!positiveId(next.commentId)||held.some(item=>item.commentId===next.commentId))break;
    if(releaseOnlyClaim(next)){
     log.log(`Selected release-only claim comment ${next.commentId} (${next.id}) meanwhile.`);
@@ -1017,7 +1031,7 @@ async function main(){
  const skipCommentIds=new Set(),skipResumableIds=new Set();
  const {selected,fallback,plan,passed,preceded}=await selectReadyClaim({
   selectFirst:selectQueued,
-  scan:excludeCommentIds=>selectOpenClaim({github,problem,eventName:'schedule',event:{},readEvidence,intake,pollIntake:false,
+  scan:(excludeCommentIds,listPulls)=>selectOpenClaim({github,problem,eventName:'schedule',event:{},readEvidence,intake,pollIntake:false,listPulls,
    excludeCommentIds,skipCommentIds,skipResumableIds}),
   plan:candidate=>selectedBuildPlan({github,problem,selected:candidate,readEvidence}),
   pending,

@@ -14,7 +14,7 @@ import {requiresSubmittedClaim} from '../src/hosted-lean.mjs';
 import {verifyOpenCheckout} from '../src/open-research.mjs';
 import {readEvidenceFile} from './evidence-file.mjs';
 import {openBuildPlan} from './open-build-plan.mjs';
-import {MAX_COMMENT_PAGES,MAX_OPEN_PR_PAGES,listOpenPullRequests,loadWorkflowOpenProblem,openIndexScope,positiveId,pullRequestComments,readOpenClaimComment,requestPages,requireClaimAuthor,withChainPolicyGrace} from './open-select.mjs';
+import {MAX_COMMENT_PAGES,openQueuePageLimit,listOpenPullRequests,loadWorkflowOpenProblem,openIndexScope,positiveId,pullRequestComments,readOpenClaimComment,requestPages,requireClaimAuthor,withChainPolicyGrace} from './open-select.mjs';
 import {PREVERIFY_SWEEP_EVENTS,failedPreverifySweep,fetchVerifiedPreverifyArtifact,listPreverifyArtifactState,listPreverifyArtifacts,listPreverifyInFlight,preverifyPendingReader,signPreverifyRejection,sweepMarkers,PREVERIFY_FILE} from './preverify-cache.mjs';
 import {redactStudioSecrets,verifierRun} from './open-worker.mjs';
 import {clientFor} from './runtime.mjs';
@@ -94,7 +94,7 @@ export async function sweepPreverifyCandidate({github,problem,entries,readEviden
  const observedAt=now();
  const known=await state({github,now:observedAt});
  if(!known){log.log('Sweep: the artifact list could not be read; nothing selected this time.');return null;}
- const prs=await listOpenPullRequests(github,d.branch,MAX_OPEN_PR_PAGES);
+ const prs=await listOpenPullRequests(github,d.branch,openQueuePageLimit(d.repository));
  if(!prs)throw Error('Malformed PR queue');
  const waiting=[],attempted=[];
  let commentReads=0,skippedReads=0;
@@ -216,7 +216,7 @@ export async function resolvePreverifyCandidate({github,problem,env=process.env,
  if(env.PREVERIFY_OFFSET===undefined||env.PREVERIFY_OFFSET==='')return null;
  if(!/^(0|[1-9][0-9]?)$/.test(env.PREVERIFY_OFFSET))return null;
  const offset=Number(env.PREVERIFY_OFFSET),eligible=[];
- const prs=await listOpenPullRequests(github,d.branch,MAX_OPEN_PR_PAGES);
+ const prs=await listOpenPullRequests(github,d.branch,openQueuePageLimit(d.repository));
  if(!prs)throw Error('Malformed PR queue');
  let scanned=0;
  for(const item of prs.sort(oldest)){
