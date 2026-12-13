@@ -433,7 +433,8 @@ export async function drainOpenClaimPipeline({
  // Claims started beside open windows only because their signed result is a rejection.
  const rejectedStarts=new Set();
  let busy=false,starting=true,halted=false,stopReason,lastScanAt=-Infinity,scannedFlight='';
- let memo;
+ let memo,dockerBlocker;
+ const beforeDocker=keys=>!dockerBlocker||signedBefore(keys,dockerBlocker);
  const dropMemo=()=>{memo?.drop();memo=undefined;};
  const waitingOnPreverify=()=>[...held.values()].filter(keys=>keys.preverifyPending).length;
  let preverifyIdledMs=0,idledMs=0,lastEndCheckAt=-Infinity,skipsSince=now(),allSkipsSince=now(),lastReconcileAt=now();
@@ -451,9 +452,9 @@ export async function drainOpenClaimPipeline({
   // A claim that is asked about again must not get the cached answer that skipped it.
   batchIntake?.forgetMissing?.();
  }
- const awaitingSweep=()=>[...held.values()].some(keys=>keys.awaitingSweep);
- // A claim whose pre-verification run is going right now, as the last scan saw it.
- const runGoing=()=>[...held.values()].some(keys=>keys.preverifyPending&&!keys.awaitingSweep&&!keys.behindHead);
+ const awaitingSweep=()=>[...held.values()].some(keys=>keys.awaitingSweep&&beforeDocker(keys));
+ // A claim whose pre-verification run is going right now and could pass the Docker barrier.
+ const runGoing=()=>[...held.values()].some(keys=>keys.preverifyPending&&!keys.awaitingSweep&&!keys.behindHead&&beforeDocker(keys));
  const sweepWaitLogged=new Set();
  // The long job's probes are advisory: one that fails, in any way, answers no.
  // 'open': the sweep can still take the claim. 'running': it has, and that run is going.
@@ -525,6 +526,8 @@ export async function drainOpenClaimPipeline({
  // Next FIFO claim that can start now. A claim that conflicts with an in-flight one is
  // held until the flight changes. A later claim may pass it only if it conflicts with
  // neither the flight nor any held claim, so claims that compete keep their queue order.
+ // Queue scans start by PR age, which can surface a newer signature needing Docker
+ // ahead of an older ready signature. A bounded look behind it preserves signed order.
  async function nextStartable(flight,state,reads){
   const {held,started,skipCommentIds,skipResumableIds,rejectedStarts,sweepWaitLogged,log}=state;
   const {github,readEvidence,intake,selectClaim,planBuild,claimKeys,preverifyPending,awaitingPreverify,sweepCanTake,listPulls,listComments}=reads;
@@ -543,20 +546,24 @@ export async function drainOpenClaimPipeline({
    state.holdsChanged();
    for(const [commentId,keys] of held)if(keys.preverifyPending||keys.behindPreverify)held.delete(commentId);
   }
-  // Conflict holds and pre-verification holds are bounded separately.
-  for(let conflictHolds=0;conflictHolds<MAX_HOLDS_PER_SCAN&&preverifyHolds().length<MAX_PREVERIFY_WAITING;){
+  let needsDocker;
+  const skippedDocker=new Set();
+  // Docker barriers are local to this scan, so fresh evidence can clear them on the next one.
+  for(let conflictHolds=0;conflictHolds<MAX_HOLDS_PER_SCAN&&preverifyHolds().length+skippedDocker.size<MAX_PREVERIFY_WAITING;){
    const selected=await selectClaim({github,problem,eventName:'schedule',event:{},readEvidence,intake,listPulls,listComments,
-    excludeCommentIds:new Set([...started,...flight.map(item=>item.commentId),...held.keys()]),skipCommentIds,skipResumableIds});
-   if(!selected)return null;
+    excludeCommentIds:new Set([...started,...flight.map(item=>item.commentId),...held.keys(),...skippedDocker]),skipCommentIds,skipResumableIds});
+   if(!selected||skippedDocker.has(selected.commentId))break;
    if(!positiveId(selected.commentId)||started.has(selected.commentId)){
     state.stop('already-processed');
     log.log(`Pipeline stops starting claims: comment ${selected.commentId} was already attempted in this pass.`);
     return null;
    }
+   const behindDocker=needsDocker&&!signedBefore(selected,needsDocker);
    // Run list before the plan: a run that ends in between has already uploaded its result.
    const running=await preverifyPending(selected);
    const plan=await planBuild({github,problem,selected,readEvidence});
    if(needsDockerPlan(plan)){
+    if(behindDocker){skippedDocker.add(selected.commentId);continue;}
     // Its Lean check is already running outside the lock: leave it and keep going.
     if(running===true){
      state.holdsChanged();
@@ -583,15 +590,16 @@ export async function drainOpenClaimPipeline({
       ...(behind?{behindHead:true}:sweep==='open'?{awaitingSweep:true}:{sweepRun:true})});
      continue;
     }
-    state.stop('needs-docker');
-    log.log(`Pipeline stops starting claims at FIFO claim ${selected.commentId} (${selected.id}): requires Docker verification; deferring to the next worker job.`);
-    return null;
+    if(!long)return {needsDocker:selected};
+    needsDocker=selected;
+    skippedDocker.add(selected.commentId);
+    continue;
    }
    // A release-only claim is one action that frees a slot: it opens no window and competes for nothing.
    if(releaseOnlyClaim(selected))return {selected};
    // A claim never passes an earlier-signed claim whose pre-verification is still running.
    const ahead=[...held.values()].find(item=>item.preverifyPending&&!signedBefore(selected,item));
-   if(!flight.length&&!ahead)return {selected};
+   if(!flight.length&&!ahead&&!behindDocker)return {selected};
    const keys=await claimKeys({github,problem,selected,readEvidence});
    // The verifier already signed a rejection for this claim. Refusing it is one short
    // step that registers nothing, so it waits for no window and holds back no later claim.
@@ -600,6 +608,7 @@ export async function drainOpenClaimPipeline({
     rejectedStarts.add(selected.commentId);
     return {selected};
    }
+   if(behindDocker){skippedDocker.add(selected.commentId);continue;}
    if(ahead){
     state.holdsChanged();
     held.set(selected.commentId,{...keys,behindPreverify:true});
@@ -611,10 +620,10 @@ export async function drainOpenClaimPipeline({
     pipelineConflict(keys,[...flightKeys,...[...held.values()].filter(item=>!item.preverifyPending)]);
    if(!reason)return {selected,keys};
    conflictHolds++;
-   held.set(selected.commentId,keys);
+   held.set(selected.commentId,{...keys,commentId:selected.commentId,createdAt:selected.createdAt});
    log.log(`Pipeline holds claim ${selected.commentId} (${selected.id}) while windows are open: ${reason}.`);
   }
-  return null;
+  return needsDocker?{needsDocker}:null;
  }
 
  // The foreground view only consumes entries from this step. The speculative view
@@ -762,7 +771,17 @@ export async function drainOpenClaimPipeline({
    const choice=await nextStartable(flight,scanState,cache?.active?memoReads(cache,false,cache.stepped):scanReads);
    dropMemo();
    lastScanAt=now();scannedFlight=signature;
-   if(choice){
+   dockerBlocker=choice?.needsDocker;
+   if(dockerBlocker){
+    // Revisit the barrier if a real verification or a due pass can unblock older work.
+    const canProgress=long&&(runGoing()||awaitingSweep()||(pending.length>0&&[...held.values()].some(keys=>
+     !keys.preverifyPending&&!keys.behindPreverify&&beforeDocker(keys))));
+    if(!canProgress){
+     scanState.stop('needs-docker');
+     log.log(`Pipeline stops starting claims at FIFO claim ${dockerBlocker.commentId} (${dockerBlocker.id}): requires Docker verification; deferring to the next worker job.`);
+    }
+   }
+   if(choice?.selected){
     const {selected,keys}=choice;
     started.add(selected.commentId);startedCount++;
     log.log(`Pipeline [${startedCount}/${maxClaims}]: starting claim comment ${selected.commentId} (${selected.id}) with ${pending.length} window(s) open.`);
@@ -795,7 +814,7 @@ export async function drainOpenClaimPipeline({
     await wait(pause);
     continue;
    }
-   if(long&&starting&&awaitingSweep())stopReason??='needs-docker';
+   if(long&&starting&&(dockerBlocker||awaitingSweep()))stopReason??='needs-docker';
    const waitingClaims=waitingOnPreverify();
    // A claim whose Lean check is still running outside the lock is waited for while the
    // budget allows a new claim, so the run that would have verified it does not leave it behind.

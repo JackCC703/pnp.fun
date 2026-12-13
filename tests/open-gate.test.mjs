@@ -24,6 +24,42 @@ test('a selectable triggering claim is used and the queue is not scanned',async(
  assert.deepEqual(s.calls,[{kind:'select',eventName:'issue_comment',pollIntake:true}]);
 });
 
+test('a fresh comment waking a long worker gives an earlier-signed queue head the primary build slot',async()=>{
+ const triggered={...claim(7),createdAt:'2026-12-13T16:40:00Z'};
+ for(const queued of [null,triggered,{...claim(8),createdAt:'2026-12-13T16:40:01Z'},claim(1),
+  {...claim(9),createdAt:'2026-12-13T16:39:59Z'}]){
+  const s=selectors({triggered,queued});
+  const result=await selectOpenClaimOrQueue({eventName:'issue_comment',event:{},preferOlder:true,
+   pollIntake:false,select:s.select,scan:s.scan});
+  assert.deepEqual(result,queued?.commentId===9?{selected:queued,fallback:true,preceded:7}:{selected:triggered,fallback:false});
+  assert.deepEqual(s.calls[1],{kind:'scan',eventName:'schedule',event:{},pollIntake:false});
+  assert.equal(s.calls.length,2);
+ }
+});
+
+test('only the additional queue preference scan is optional when a listing fails',async()=>{
+ const triggered={...claim(7),createdAt:'2026-12-13T16:40:00Z'};
+ const args={eventName:'issue_comment',event:{},preferOlder:true,pollIntake:false,
+  scan:async()=>{throw Error('listing failed');}};
+ assert.deepEqual(await selectOpenClaimOrQueue({...args,select:async()=>triggered}),{selected:triggered,fallback:false});
+ await assert.rejects(selectOpenClaimOrQueue({...args,select:async()=>null}),/listing failed/);
+});
+
+test('primary queue preference leaves manual selections, retries and recovery pinned',async()=>{
+ for(const [eventName,event,extra,saved] of [
+  ['workflow_dispatch',{inputs:{comment_id:'7'}}],['push',{}],['workflow_run',{}],['schedule',{}],
+  ['issue_comment',{comment:{body:'Open-Mathematics-Retry: 7 0x'+'b'.repeat(64)}}],
+  ['issue_comment',{}, {retryHash:'0x'+'a'.repeat(64)}],['issue_comment',{}, {recoveryOnly:true}],
+  ['issue_comment',{}, {},true],
+ ]){
+  const triggered={...claim(7),createdAt:'2026-12-13T16:40:00Z',...extra};
+  const result=await selectOpenClaimOrQueue({eventName,event,preferOlder:true,pollIntake:false,
+   select:async({readEvidence})=>{await readEvidence(`reports/${triggered.id}.json`);return triggered;},
+   readEvidence:async()=>saved?{}:null,scan:async()=>assert.fail('unexpected queue scan')});
+  assert.deepEqual(result,{selected:triggered,fallback:false});
+ }
+});
+
 test('a pinned trigger whose claim is gone falls back to the schedule scan without waiting on a wallet',async()=>{
  for(const [eventName,event] of [['issue_comment',{}],['workflow_run',{}],['push',{}],['workflow_dispatch',{inputs:{comment_id:'7'}}]]){
   const s=selectors({queued:claim(9)});

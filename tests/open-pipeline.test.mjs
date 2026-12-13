@@ -1069,6 +1069,69 @@ test('long job, needs-Docker head with sweepCanTake false or throwing: old behav
  }
 });
 
+for(const readAhead of [false,true]){
+ test(`long job: older signed work passes an unavailable Docker claim (read-ahead ${readAhead})`,async()=>{
+  const w=longWorld([{},{},{},{}],{docker:['c1'],signed:{c1:10,c2:12,c3:8,c4:10}});
+  const result=await drainOpenClaimPipeline({...w.options,readAhead,sweepCanTake:async()=>false,
+   executeClaim:async args=>{await new Promise(resolve=>setImmediate(resolve));return w.options.executeClaim(args);}});
+  assert.deepEqual(w.order(),['start c3','merge c3']);
+  assert.equal(result.stopReason,'needs-docker');
+  assert.deepEqual(result.processedIds,[102]);
+ });
+}
+
+test('long job: closing a conflicting window unblocks earlier work behind an unavailable Docker claim',async()=>{
+ const w=longWorld([{},{},{author:1}],{docker:['c2'],signed:{c1:0,c2:10,c3:5}});
+ const result=await drainOpenClaimPipeline(w.options);
+ assert.deepEqual(w.order(),['start c1','merge c1','start c3','merge c3']);
+ assert.equal(result.stopReason,'needs-docker');
+});
+
+test('long job: an earlier verification can unblock work but a later verification cannot delay the Docker handoff',async()=>{
+ const w=longWorld([{},{},{}],{docker:['c1','c2','c3'],pending:['c2','c3'],signed:{c1:10,c2:15,c3:5}});
+ const wait=w.options.wait;
+ w.options.wait=async ms=>{
+  await wait(ms);
+  if(w.now()>=4*MIN){w.state.pending.delete('c3');w.state.docker.delete('c3');}
+ };
+ w.options.awaitingPreverify=async item=>w.state.pending.has(item.id);
+ const result=await drainOpenClaimPipeline(w.options);
+ assert.deepEqual(w.order(),['start c3','merge c3']);
+ assert.ok(w.events[0][2]>=4*MIN);
+ assert.ok(w.now()<4*MIN+PIPELINE_LONG_IDLE_MS);
+ assert.equal(result.stopReason,'needs-docker');
+});
+
+test('long job: an unavailable Docker claim does not block release work or a signed rejection',async()=>{
+ const rejected={signedRejection:true,failStart:Error('Proof verifier rejected: invalid import')};
+ const w=longWorld([{},{releaseOnly:true,endsAtStart:'expired'},rejected,{}],{docker:['c1']});
+ const result=await drainOpenClaimPipeline(w.options);
+ assert.deepEqual(w.order(),['start c2','start c3']);
+ assert.deepEqual(w.expected,[[102,true]]);
+ assert.equal(result.stopReason,'needs-docker');
+});
+
+test('long job: foreground sees Docker evidence that arrived after a speculative scan',async()=>{
+ const w=longWorld([{},{},{}],{docker:['c1'],signed:{c1:10,c2:5,c3:15}});
+ const result=await drainOpenClaimPipeline({...w.options,readAhead:true,
+  executeClaim:async args=>{
+   await new Promise(resolve=>setImmediate(resolve));
+   if(args.commentId===101)w.state.docker.delete('c1');
+   return w.options.executeClaim(args);
+  }});
+ assert.deepEqual(w.order(),['start c2','start c1','start c3','merge c2','merge c1','merge c3']);
+ assert.equal(result.stopReason,'queue-empty');
+});
+
+test('long job: the unavailable Docker lookahead stays within the verification hold limit',async()=>{
+ const w=longWorld(Array.from({length:15},()=>({})),{docker:['c1']});
+ const result=await drainOpenClaimPipeline(w.options);
+ assert.deepEqual(w.order(),[]);
+ assert.equal(w.log.filter(line=>line.startsWith('plan:')).length,8);
+ assert.equal(w.now(),0);
+ assert.equal(result.stopReason,'needs-docker');
+});
+
 test('long job, needs-Docker head after a started claim: the open window is still merged, then the job ends needs-docker without idling',async()=>{
  const w=longWorld([{},{}],{docker:['c2'],signed:{c1:0,c2:5}});
  w.options.sweepCanTake=async()=>false;
