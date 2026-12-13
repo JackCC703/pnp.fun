@@ -37,14 +37,14 @@ const attestationDomain='Open Mathematics open research attestation v5\n';
 const formalBundle=()=>({version:1,definitions:[],statement:'∀ n : Nat, n = n',proof:'by\n  intro n\n  rfl',dependencies:[]});
 
 // The signed claim and verifier attestation of a formal fixture (as in open-worker.test.mjs).
-async function fixture(large){
+async function fixture(large,signedPolicy){
  const policy={version:5,problem:'p-vs-np',repository:'Owner/problem',branch:'research',
   objective:'Explore useful work on either side of the P versus NP research problem.',
   toolchain:'lean4:4.19.0',allowed_axioms:['propext','Quot.sound'],admission:'open',
   notes:'Research notes are reviewed arguments and have no kernel proof status.'};
  if(large)Object.assign(policy,{version:6,toolchain:FULL_LEAN.toolchain,allowed_axioms:FULL_LEAN.axioms,
   mathlib:{repository:'leanprover-community/mathlib4',commit:FULL_LEAN.mathlibCommit},checker:FULL_LEAN.checker});
- const policyHash=digest(json(policy));
+ const policyHash=signedPolicy??digest(json(policy));
  const deployment={protocolVersion:5,problem:policy.problem,repository:policy.repository,branch:policy.branch,chainId:61999,
   contract:address('9'),origin:'https://example.test',verifier:verifier.address,executor:address('2'),
   windowSeconds:300,minimumGitHubAccountAgeDays:30,legacyLedgers:[],policyHash};
@@ -111,8 +111,8 @@ const REJECTION='statement already reserved or credited';
 
 // A ResearchV6 world: a claim whose saved report already holds the verifier attestation and
 // its evidence bytes, and no `register` stage, so the pass goes straight to registration.
-async function acceptedWorld({large=false}={}){
- const f=await fixture(large),{problem:base,claim,candidate,attestation}=f;
+async function acceptedWorld({large=false,signedPolicy}={}){
+ const f=await fixture(large,signedPolicy),{problem:base,claim,candidate,attestation}=f;
  // The worker checks that it runs from the track's pinned commit of the contract source.
  const temp=fs.mkdtempSync(path.join(os.tmpdir(),'open-accepted-')),root=path.join(temp,'protocol');
  fs.mkdirSync(path.join(root,'contracts'),{recursive:true});
@@ -294,8 +294,8 @@ const reads=(events,method,status)=>events.filter(event=>event===`read:${method}
 const finalizedReads=events=>events.filter(event=>/^read:.*:FINALIZED$/.test(event));
 
 // The first pass of test 1: register and review ACCEPTED, never FINALIZED, then the window is deferred.
-async function acceptedPass(t){
- const w=await acceptedWorld();t.after(w.cleanup);
+async function acceptedPass(t,options){
+ const w=await acceptedWorld(options);t.after(w.cleanup);
  w.script('register',['PENDING','ACCEPTED']);
  w.script('adjudicate',['PENDING','ACCEPTED']);
  const outcome=await w.run();
@@ -378,6 +378,85 @@ test('3. a resumed pass with the window still open stores both FINALIZED receipt
  assert.equal(Object.hasOwn(report,'recordAcceptedOnly'),false);
  assert.equal(report.status,'provisional');
  assert.equal(report.mergeCommit,undefined);
+});
+
+const rotations=[
+ ['4c12f3a1927907dc5b7c2f3e2a118f92573a3ccdfa3b9efb8fea01a349547e50','70093dfc64fbd3586dc6f61b60e143eb2f8cde52a6041531ad22af8082c18d90'],
+ ['77580ddfcdad10983a0187bbc05913dd7728cb05bf148fc46fa6c280e8c1b08b','dc6cc95455727b481bfeec9c98fd4eda9dd5b797de2e347e6db824aea6cc6e04'],
+];
+
+async function rotatedPass(t,[before,after]=rotations[0]){
+ const {w}=await acceptedPass(t,{signedPolicy:before});
+ w.script('register',['FINALIZED'],{now:true});
+ w.script('adjudicate',['FINALIZED'],{now:true});
+ w.problem.deployment.priorPolicyHashes=[before];
+ w.problem.policy={...w.problem.policy,objective:'Require supported entry points and valid parameters for defect reports.'};
+ w.problem.deployment.policyHash=w.problem.policyHash=after;
+ return w;
+}
+
+for(const rotation of rotations)test('resume registered proof after objective rotation '+rotation[1].slice(0,8),async t=>{
+ const w=await rotatedPass(t,rotation);
+ const original=structuredClone(w.saved());
+ const outcome=await w.run();
+ assert.equal(outcome.error,undefined,outcome.failure);
+ assert.equal(outcome.status,'provisional');
+ assert.equal(outcome.windowDeferred,true);
+ assert.deepEqual(w.saved().attestation,original.attestation);
+ assert.equal(w.saved().evidenceJSON,original.evidenceJSON);
+ assert.equal(w.saved().transactions.register.hash,REGISTER);
+ assert.equal(w.saved().transactions['adjudicate-r0'].hash,REVIEW);
+ const events=w.since();
+ assert.equal(reads(events,'register','FINALIZED'),1);
+ assert.ok(events.indexOf('read:register:FINALIZED')<events.indexOf('native:get:provisional'));
+ assert.deepEqual(events.filter(e=>e.startsWith('write:')),[]);
+});
+
+test('objective rotation preserves the finality gate and credits the same verdict once',async t=>{
+ const w=await rotatedPass(t);
+ w.tx('adjudicate').deadline=Math.floor(Date.now()/1000)-5;
+ const result=await w.run({env:{OPEN_WORKER_SHORT_RECEIPTS:'on'}});
+ assert.equal(result.status,'credited',result.failure);
+ const events=w.since();
+ assert.ok(events.indexOf('read:adjudicate:FINALIZED')>=0);
+ assert.ok(events.indexOf('read:adjudicate:FINALIZED')<events.indexOf('merge:decision'));
+ assert.deepEqual(events.filter(e=>e.startsWith('write:')),['write:confirm_merge']);
+ assert.equal(w.saved().transactions['adjudicate-r0'].hash,REVIEW);
+ assert.equal(w.saved().prCreditedPoints,'400');
+});
+
+test('a failed registration never resumes on the strength of a historical proof',async t=>{
+ const w=await rotatedPass(t);
+ w.state.fail.register=true;
+ await w.run();
+ assert.equal(w.saved().status,'rejected');
+ assert.deepEqual(w.since().filter(e=>e.startsWith('write:')),[]);
+});
+
+test('a retained historical policy alone cannot resume a proof under unrelated rules',async t=>{
+ const w=await rotatedPass(t,[rotations[0][0],hash('8')]);
+ const outcome=await w.run();
+ assert.match(outcome.error,/Formal verifier result policy mismatch/);
+ assert.deepEqual(w.since().filter(e=>e.startsWith('write:')),[]);
+});
+
+test('an old preverification cannot start a registration even within grace',async t=>{
+ const [before,after]=rotations[0];
+ const w=await acceptedWorld({signedPolicy:before});t.after(w.cleanup);
+ w.problem.gracePolicy=before;
+ w.problem.deployment.priorPolicyHashes=[before];
+ w.problem.deployment.policyHash=w.problem.policyHash=after;
+ assert.match((await w.run()).error,/Formal verifier result policy mismatch/);
+ assert.deepEqual(w.since().filter(e=>e.startsWith('write:')),[]);
+});
+
+test('an objective-only rotation cannot use a different native evidence digest',async t=>{
+ const w=await rotatedPass(t);
+ const native=w.clients.native;
+ w.clients.native=async(...args)=>({...await native(...args),digest:hash('0')});
+ const outcome=await w.run();
+ assert.match(outcome.error,/Native record differs/);
+ assert.deepEqual(w.since().filter(e=>e.startsWith('write:')),[]);
 });
 
 test('a resumed claim reuses its posted evidence and tracker, and restores a superseded check',async t=>{

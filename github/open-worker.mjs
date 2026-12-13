@@ -83,6 +83,14 @@ function cachedRelatedContributions(cached){
  catch{return undefined;}
 }
 
+// Only the merit objective changed in verified-ethereum#1038 and
+// pq-evm-blueprints#1159. A registered proof retains its signed policy identity.
+// Retained policy history alone does not establish equivalent proof rules.
+const objectiveOnlyPredecessor=new Map([
+ ['70093dfc64fbd3586dc6f61b60e143eb2f8cde52a6041531ad22af8082c18d90','4c12f3a1927907dc5b7c2f3e2a118f92573a3ccdfa3b9efb8fea01a349547e50'],
+ ['dc6cc95455727b481bfeec9c98fd4eda9dd5b797de2e347e6db824aea6cc6e04','77580ddfcdad10983a0187bbc05913dd7728cb05bf148fc46fa6c280e8c1b08b'],
+]);
+
 export async function openEvidenceJSON({attestation,problem,candidate,authorId,cached,relatedContributions=[]}){
  const {claim,id,commentId,createdAt}=candidate;
  const {evidence:e,submission:s}=await verifyOpenAttestation(attestation,{problem,claim,authorId,commentId,createdAt});
@@ -1505,6 +1513,17 @@ async function main(){
  async function processPrimary(){
   const attestation=report.attestation||await serviceStep('isolated proof verification',freshClaim);
   report.evidenceKind=attestation.evidence?.evidence_kind||report.evidenceKind;
+  const previous=objectiveOnlyPredecessor.get(problem.policyHash);
+  const historicProof=d.protocolVersion===6&&!candidate.recoveryOnly&&previous!==undefined&&
+   d.priorPolicyHashes?.includes(previous)&&attestation.evidence?.policy===previous&&
+   attestation.evidence.evidence_kind==='formal'&&typeof report.evidenceJSON==='string'&&
+   /^0x[0-9a-f]{64}$/.test(report.transactions.register?.hash);
+  if(historicProof){
+   // A saved journal alone cannot authorize recovery. Require the exact final
+   // call and native record before checking the original signed proof below.
+   if(!await confirmRecoveredRegistration())throw Error('Historical proof requires a finalized registration');
+   requireOpenRecord(await native('get',[id]),report.evidenceJSON,{protocolVersion:d.protocolVersion});
+  }
   let relatedContributions=[];
   if(report.evidenceJSON===undefined&&!candidate.recoveryOnly){
    const entries=(await getFile('index.json'))?.data?.entries||[];
@@ -1519,7 +1538,12 @@ async function main(){
    }
   }
   if(releaseOnly)savedRegisteredEvidence({report,candidate,deployment:d});
-  else report.evidenceJSON=await openEvidenceJSON({attestation,problem,candidate,authorId:pr.user.id,cached:report.evidenceJSON,relatedContributions});
+  else{
+   // Override only the expected signed identity, never the active verifier
+   // rules, merit objective, wallet intake, or claim registration policy.
+   const proofProblem=historicProof?{...problem,policyHash:previous}:problem;
+   report.evidenceJSON=await openEvidenceJSON({attestation,problem:proofProblem,candidate,authorId:pr.user.id,cached:report.evidenceJSON,relatedContributions});
+  }
   report.attestation=attestation;
   evidenceValidated=true;
   if(candidate.recoveryOnly){
@@ -1560,7 +1584,7 @@ async function main(){
   if(!Object.hasOwn(report.transactions,'register')){
    await bindOpenRegistration({github,report,candidate,problem,expire:expireIfStale,save});
   }
-  await tx('register',verifier,'register',[report.evidenceJSON],!walletSubmitted);
+  if(!historicProof)await tx('register',verifier,'register',[report.evidenceJSON],!walletSubmitted);
   let record=await recordState();
   if(requestedRetry&&(!['submitted','challenged'].includes(record.status)||
    Number(record.adjudication_started_round)!==Number(record.round)||
