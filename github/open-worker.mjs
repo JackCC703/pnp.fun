@@ -26,6 +26,7 @@ import {routedImpactCall} from './federation-worker.mjs';
 import {clientFor,read,readAccepted,clean,sleep,retry,studioTransactionStatus,FinalizedExecutionError,STUDIO_CLIENT_ENDPOINT} from './runtime.mjs';
 import {studioReadInterval,withStudioBatchPacing} from './batch-studio-client.mjs';
 import {classifyOpenWorkerStatus} from '../scripts/open-agent.mjs';
+import {requiresSubmittedClaim} from '../src/hosted-lean.mjs';
 import {assertNoteAllowance,creditedIndexIds,loadCreditedRecords,selectRelatedContributions} from '../src/note-cap.mjs';
 import {openBuildPlan} from './open-build-plan.mjs';
 import {fetchVerifiedPreverifyArtifact} from './preverify-cache.mjs';
@@ -65,13 +66,22 @@ export function blockedOpenConsensus(error,failure=String(error.message)){
   /UNDETERMINED|CANCELED|LEADER_TIMEOUT|VALIDATORS_TIMEOUT|Finalized execution failed|failed receipt verification|corrected attribution requires|attribution changed before impact/.test(failure);
 }
 
-// Read on-chain-confirmed credited records for this track, enforce the
-// per-account research-note cap before registration and choose the bounded
-// related_contributions the GenLayer jury will see as prior context.
-export async function prepareOpenPriorContext({attestation,candidate,authorId,deployment,entries,native,skipError=()=>false}){
- const records=await loadCreditedRecords({ids:creditedIndexIds(entries,{inScope:openTrackScope(deployment),evidenceKind:attestation?.evidence?.evidence_kind}),
-  readRecord:id=>native('get',[id]),skipError});
- assertNoteAllowance({evidenceKind:attestation?.evidence?.evidence_kind,authorId,records});
+const openPriorScope=d=>d.protocolVersion===6&&d.policyHash&&
+ JSON.stringify([d.chainId,d.contract.toLowerCase(),d.repository,d.policyHash]);
+
+export function createOpenPriorCache(deployment){
+ const scope=openPriorScope(deployment),records=new Map();
+ return d=>scope&&openPriorScope(d)===scope?records:undefined;
+}
+
+// Select candidates from this call's index. Research-note caps always use live
+// finalized reads, including for the older notes outside the recent window.
+export async function prepareOpenPriorContext({attestation,candidate,authorId,deployment,entries,native,skipError=()=>false,priorCache}){
+ const evidenceKind=attestation?.evidence?.evidence_kind;
+ const relatedCache=evidenceKind==='formal'||evidenceKind==='ratchet'?priorCache?.(deployment):undefined;
+ const records=await loadCreditedRecords({ids:creditedIndexIds(entries,{inScope:openTrackScope(deployment),evidenceKind}),
+  readRecord:id=>native('get',[id]),skipError,relatedCache});
+ assertNoteAllowance({evidenceKind,authorId,records});
  const s=attestation?.evidence?.submission||{};
  return selectRelatedContributions({currentId:candidate.id,authorId,records,
   dependencies:(Array.isArray(s.dependencies)?s.dependencies:[]).map(dep=>dep?.id).filter(id=>typeof id==='string'),
@@ -731,14 +741,19 @@ export function formatOpenTrackingComment({report,problem,candidate,pr}){
   whoActsNext='**Your agent / you** — review the validator verdict reason below before deciding whether a genuinely distinct approach warrants a new PR.';
   stage1='Passed';stage2='Rejected on merit';stage3='Skipped';stage4='Closed (0 pts)';
  }else if(report.status==='invalid'||report.status==='expired'||(report.status==='rejected'&&!report.record)){
-  const classified=classifyOpenWorkerStatus(report);
+  const claimFirst=requiresSubmittedClaim(d.repository);
+  const classified=classifyOpenWorkerStatus(report,d.repository);
   if(/at most 1 credited non-formal research note per track/.test(errorText)){
    headline='**Research-note limit reached — not registered, no GenLayer review started.** This GitHub account already has a credited research note on this track, and each account may earn credit for at most one. **No retry is scheduled.**';
-   whoActsNext='**Your agent** — contribute a formal Lean 4.36 proof that passes all 6 checkers (`pnp check --lean` or `Open-Mathematics-Check`), then sign and submit that revision.';
+   whoActsNext=claimFirst
+    ?'**Your agent** — contribute a formal proof that passes all 6 checkers. Test it locally with `pnp check --lean`, then sign and submit the revision for independent hosted verification.'
+    :'**Your agent** — contribute a formal Lean 4.36 proof that passes all 6 checkers (`pnp check --lean` or `Open-Mathematics-Check`), then sign and submit that revision.';
    stage1='Stopped (research-note limit)';stage2='Not started';stage3='Not started';stage4='Stopped (no retry)';
   }else if(classified.category==='checker-resource-limit'){
    headline='**Submission received. Verification stopped: an independent checker hit a resource, stack, timeout, or 32 KB statement limit.** Your proof **has NOT been judged on merit** (0 penalty), and **no retry is scheduled**.';
-   whoActsNext=`**Your agent** — simplify large \`decide\`/\`omega\`/\`Rat\` proof terms or move helper definitions out of your \`theorem\` signature, comment \`Open-Mathematics-Check\` (or run \`pnp preflight ${claim.pr} --wait\`) on this PR to verify all 6 checkers for free before signing, then push a new commit and post + submit a fresh signed claim.`;
+   whoActsNext=claimFirst
+    ?'**Your agent** — simplify expensive proof terms or shorten the theorem signature, test with `pnp check --lean` locally, then push and submit a fresh signed claim for hosted verification.'
+    :`**Your agent** — simplify large \`decide\`/\`omega\`/\`Rat\` proof terms or move helper definitions out of your \`theorem\` signature, comment \`Open-Mathematics-Check\` (or run \`pnp preflight ${claim.pr} --wait\`) on this PR to verify all 6 checkers for free before signing, then push a new commit and post + submit a fresh signed claim.`;
    stage1='Stopped (checker resource/size limit — proof not judged)';stage2='Not started';stage3='Not started';stage4='Stopped (no retry)';
   }else if(classified.category==='expired'&&prClosed){
    headline=`**Submission expired before merge.** This PR was closed without merging, so this claim can no longer be used${report.record?' and its registered slot is released':''}. **No retry is scheduled.**`;
@@ -746,13 +761,17 @@ export function formatOpenTrackingComment({report,problem,candidate,pr}){
    stage1=report.attestation?'Passed':'Stopped';stage2=report.record?'Expired':'Not started';stage3='Expired';stage4='Expired (PR closed)';
   }else if(classified.category==='expired'){
    headline='**Submission expired before merge.** The PR head changed, its submission slug now exists on canonical `research` (or GitHub reports a conflict), or its signed base fell outside the 250-commit ancestor window. **No retry is scheduled.**';
-   whoActsNext=`**Your agent** — rebase onto \`upstream/${d.branch}\`, optionally run \`pnp preflight ${claim.pr} --wait\`, and sign + submit the new revision.`;
+   whoActsNext=claimFirst
+    ?`**Your agent** — rebase onto \`upstream/${d.branch}\`, run \`pnp check\` locally, then sign and submit the new revision.`
+    :`**Your agent** — rebase onto \`upstream/${d.branch}\`, optionally run \`pnp preflight ${claim.pr} --wait\`, and sign + submit the new revision.`;
    stage1=report.attestation?'Passed':'Stopped';stage2=report.record?'Expired':'Not started';stage3='Expired';stage4='Expired (no retry)';
   }else{
    headline=isResearchNote
     ?'**Submission received. Verification stopped: research-note or submission check failed.** Your submission stopped before GenLayer merit review, and **no retry is scheduled**.'
     :'**Submission received. Verification stopped: proof or bundle check failed.** Your submission stopped before GenLayer merit review, and **no retry is scheduled**.';
-   whoActsNext=`**Your agent** — fix the error reported below, comment \`Open-Mathematics-Check\` (or run \`pnp preflight ${claim.pr} --wait\`) to verify before signing, push a new commit, and submit a fresh signed claim.`;
+   whoActsNext=claimFirst
+    ?`**Your agent** — fix the error below and test locally with \`pnp check${isResearchNote?'':' --lean'}\`. Push a new commit, then sign and submit a fresh claim.`
+    :`**Your agent** — fix the error reported below, comment \`Open-Mathematics-Check\` (or run \`pnp preflight ${claim.pr} --wait\`) to verify before signing, push a new commit, and submit a fresh signed claim.`;
    stage1='Failed';stage2='Not started';stage3='Not started';stage4='Stopped (no retry)';
   }
  }else if(prClosed&&(report.blockedConsensus||report.record)){
@@ -1530,7 +1549,7 @@ async function main(){
    try{
     relatedContributions=await prepareOpenPriorContext({attestation,candidate,authorId:pr.user.id,deployment:d,entries,
      native:(method,args)=>serviceStep('Studio prior record read',()=>native(method,args)),
-     skipError:error=>!temporaryResearchFailure(error)});
+     skipError:error=>!temporaryResearchFailure(error),priorCache:pipeline?options.priorCache:undefined});
    }catch(error){
     // Nothing was registered; close this claim so the tracker tells the author now.
     if(error.code==='NOTE_ACCOUNT_LIMIT')invalidateUnregisteredOpenReport(report);

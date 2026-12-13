@@ -10,6 +10,7 @@ export const NOTE_ALLOWED_KINDS=['counterexample','failed-approach','research-no
 export const RELATED_CONTRIBUTION_LIMIT=16; // research_v5.py register() ceiling
 export const SAME_AUTHOR_RELATED_LIMIT=10;
 export const CREDITED_INDEX_SCAN_LIMIT=12; // research_v5.py already loads credited_order[-50:] on chain
+const RELATED_RECORD_CACHE_LIMIT=2*CREDITED_INDEX_SCAN_LIMIT;
 export const CREDITED_READ_CONCURRENCY=6; // credited records read at the same time
 export const NOTE_LIMIT_WARNING='Research notes are diagnostic only (kind counterexample, failed-approach, or research-note proving an enrolled target or pinned upstream spec impossible, tight, or unsound), capped at 1 credited note per GitHub account per track (30-point cap on ResearchV6). Submit positive lemmas, algorithms, and optimizations as 6-checker Lean proofs or equivalence-checked ratchet artifacts.';
 export const noteAccountLimitMessage=priorNoteId=>
@@ -56,7 +57,8 @@ export function creditedIndexIds(entries,{inScope=()=>true,limit=CREDITED_INDEX_
 
 // Confirm each candidate on chain. `skipError` decides which read failures are
 // safe to ignore (for example an unknown id); everything else propagates.
-export async function loadCreditedRecords({ids,readRecord,skipError=()=>false}){
+// Only related selection with a finalized reader may supply `relatedCache`.
+export async function loadCreditedRecords({ids,readRecord,skipError=()=>false,relatedCache}){
  // Stop assigning ids on the first fatal error. Let earlier reads finish so
  // that the caller still gets the earliest failing id in input order.
  const records=new Array(ids.length);
@@ -64,13 +66,20 @@ export async function loadCreditedRecords({ids,readRecord,skipError=()=>false}){
  await Promise.all(Array.from({length:Math.min(CREDITED_READ_CONCURRENCY,ids.length)},async()=>{
   while(!failure&&next<ids.length){
    const index=next++;
+   const id=ids[index],cached=relatedCache?.get(id);
+   if(cached){records[index]=cached;continue;}
    let value;
-   try{value=await readRecord(ids[index]);}
+   try{value=await readRecord(id);}
    catch(error){
     if(!skipError(error)&&(!failure||index<failure.index))failure={index,error};
     continue;
    }
-   records[index]=relatedRecordFromNative(ids[index],value);
+   const record=relatedRecordFromNative(id,value);
+   records[index]=record;
+   if(relatedCache&&record?.github_author_id&&['formal','ratchet','research-note'].includes(record.evidence_kind)){
+    if(relatedCache.size>=RELATED_RECORD_CACHE_LIMIT)relatedCache.delete(relatedCache.keys().next().value);
+    relatedCache.set(id,Object.freeze(record));
+   }
   }
  }));
  if(failure)throw failure.error;

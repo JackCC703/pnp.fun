@@ -115,7 +115,7 @@ function parseBundle(artifactText,policyVersion=6){
  return bundle;
 }
 
-function validateBundleDeps(bundle,expectedIds,policyVersion=6){
+export function validateBundleDeps(bundle,expectedIds,policyVersion=6){
  const maxDirect=policyVersion>=7&&bundle.version===2?8:4;
  ensure(bundle.dependencies.length<=maxDirect&&bundle.dependencies.every(item=>
   object(item)&&Object.keys(item).length===2&&typeof item.id==='string'&&ID.test(item.id)&&

@@ -17,7 +17,8 @@ import {
  verifyOpenAttestation,writeOpenDependencyManifest,
 } from '../github/open-verify.mjs';
 import {FinalizedExecutionError,clean} from "../github/runtime.mjs";
-import {prepareOpenPriorContext,settleOpenImpact,verifierRun,prepareWalletWork,blockedOpenConsensus,openEvidenceJSON,requireOpenRecord,expireUnregisteredOpenReport,openClaimFailureOutcome,adjudicateOpenRecord,recoverStaleOpenRegistration,bindOpenRegistration,
+import {drainClaimExecutor} from '../github/open-batch-drain.mjs';
+import {createOpenPriorCache,prepareOpenPriorContext,settleOpenImpact,verifierRun,prepareWalletWork,blockedOpenConsensus,openEvidenceJSON,requireOpenRecord,expireUnregisteredOpenReport,openClaimFailureOutcome,adjudicateOpenRecord,recoverStaleOpenRegistration,bindOpenRegistration,
  savedRegisteredEvidence,releaseOnlyForFencedClaim,dispatchedCommentId,recordOpenFailure,openIndexEntry,executeOpenClaim,
  syncOpenTrackingComment,writeOpenReport,evidenceWriteConflict,forgetOpenIndexWrites,drainElapsedCreditedImpacts} from '../github/open-worker.mjs';
 import {serializeEvidenceFile} from '../github/evidence-file.mjs';
@@ -871,6 +872,117 @@ test('the worker refuses a second credited research note from the same GitHub ac
  // Formal submissions by the same author remain unlimited.
  const formal=await fixture();
  assert.deepEqual(await prepareOpenPriorContext({attestation:formal.attestation,candidate:formal.candidate,authorId:AUTHOR,deployment:d,entries,native}),[A,noteId]);
+});
+
+const priorDeployment={protocolVersion:6,repository:'Owner/problem',chainId:61999,contract:address('9'),policyHash:hash('d')};
+const priorEntries=(start,d=priorDeployment)=>Array.from({length:12},(_,i)=>indexEntry(d,`prior-${start+i}`));
+const priorAttestation=kind=>({evidence:{evidence_kind:kind,submission:{title:'Reusable bounded components'}}});
+
+test('a pipeline drain reuses overlapping priors in current index order and starts cold on a new drain',async()=>{
+ const first=priorEntries(1),next=[priorEntries(13)[0],...first.slice(0,11)];
+ const scans=[first,next,next],uncachedReads=[],cachedReads=[];
+ const load=(entries,reads,priorCache)=>prepareOpenPriorContext({deployment:priorDeployment,entries,priorCache,
+  attestation:priorAttestation('formal'),candidate:{id:'next'},authorId:AUTHOR,
+  native:async(method,[id])=>{assert.equal(method,'get');reads.push(id);return creditedNative(id);}});
+ const executor=()=>drainClaimExecutor({pipeline:true,problem:{deployment:priorDeployment}},({commentId,priorCache})=>
+  load(scans[commentId-1],cachedReads,priorCache));
+ const execute=executor();
+ for(const [i,entries] of scans.entries()){
+  assert.deepEqual(await execute({commentId:i+1}),await load(entries,uncachedReads));
+ }
+ assert.equal(uncachedReads.length,36);
+ assert.deepEqual(cachedReads,[...first.map(e=>e.id),next[0].id]);
+ assert.deepEqual(await executor()({commentId:2}),next.map(e=>e.id));
+ assert.deepEqual(cachedReads.slice(13),next.map(e=>e.id));
+});
+
+test('compact V6 headers select the same related IDs with and without cached projections',async()=>{
+ const deployment=priorDeployment,priorCache=createOpenPriorCache(deployment),entries=priorEntries(1).slice(0,3);
+ const ids=entries.map(e=>e.id),reads=[];
+ const native=async(_,[id])=>{
+  reads.push(id);
+  const author=id===ids[0]?99:AUTHOR;
+  return {status:'credited',digest:hash('c'),evidence_digest:hash('c'),
+   evidence:{id,github_author_id:String(author),evidence_kind:'formal',kind:'lemma'},
+   prior_card:{id,claim:'Reusable bounded components',formal_statement:'∀ n : Nat, n = n',evidence_kind:'formal'}};
+ };
+ const load=cache=>prepareOpenPriorContext({deployment,entries,native,priorCache:cache,
+  attestation:priorAttestation('formal'),candidate:{id:'next'},authorId:AUTHOR});
+ // The current selector uses the compact evidence header, where only the same author matches.
+ assert.deepEqual(await load(),ids.slice(1));
+ assert.deepEqual(await load(priorCache),ids.slice(1));
+ assert.deepEqual(await load(priorCache),ids.slice(1));
+ assert.deepEqual(reads,[...ids,...ids]);
+});
+
+test('the prior cache belongs to one chain, ledger, repository and policy and retains only two windows',async()=>{
+ const priorCache=createOpenPriorCache(priorDeployment),first=priorEntries(1);
+ const reads=[];
+ const load=(deployment,entries)=>prepareOpenPriorContext({deployment,entries,priorCache,
+  attestation:priorAttestation('ratchet'),candidate:{id:'next'},authorId:AUTHOR,
+  native:async(_,[id])=>{reads.push(id);return creditedNative(id);}});
+ await load(priorDeployment,first);
+ for(const changes of [{chainId:1},{contract:address('8')},{repository:'Other/problem'},{policyHash:hash('e')},{protocolVersion:5}]){
+  const deployment={...priorDeployment,...changes};
+  reads.length=0;
+  assert.deepEqual(await load(deployment,priorEntries(1,deployment)),first.map(e=>e.id));
+  assert.deepEqual(reads,first.map(e=>e.id));
+ }
+ reads.length=0;
+ await load({...priorDeployment},first);
+ assert.deepEqual(reads,[]);
+ await load(priorDeployment,priorEntries(13));
+ await load(priorDeployment,priorEntries(25));
+ const stored=priorCache(priorDeployment);
+ assert.equal(stored.size,24);
+ const projection=stored.get('prior-25');
+ assert.ok(Object.isFrozen(projection));
+ assert.deepEqual(Object.keys(projection),['id','status','github_author_id','evidence_kind','title','claim','research_direction']);
+ reads.length=0;
+ await load(priorDeployment,first);
+ assert.deepEqual(reads,first.map(e=>e.id));
+});
+
+test('a warm prior cache still reads every capped note candidate from finalized state',async()=>{
+ const d=priorDeployment,priorCache=createOpenPriorCache(d),entries=priorEntries(1);
+ entries[0].evidenceKind='research-note';
+ const oldNote=indexEntry(d,'older-note',{evidenceKind:'research-note'});
+ const reads=[];
+ const native=async(_,[id])=>{
+  reads.push(id);
+  if(id===entries[0].id)return creditedNative(id,{kind:'research-note',author:99});
+  return id===oldNote.id?creditedNative(id,{kind:'research-note'}):creditedNative(id);
+ };
+ const load=(kind,read=native)=>prepareOpenPriorContext({deployment:d,entries:[...entries,oldNote],priorCache,
+  attestation:priorAttestation(kind),candidate:{id:'next'},authorId:AUTHOR,native:read});
+ await load('formal');
+ reads.length=0;
+ await assert.rejects(load('research-note'),error=>error.code==='NOTE_ACCOUNT_LIMIT'&&error.priorNoteId===oldNote.id);
+ assert.deepEqual(reads,[...entries.map(e=>e.id),oldNote.id]);
+ const outage=Error('Studio unavailable');
+ await assert.rejects(load('research-note',async(method,args)=>{
+  if(args[0]===entries[0].id)throw outage;
+  return native(method,args);
+ }),error=>error===outage);
+});
+
+test('failed reads and invalid or provisional priors are eligible for a fresh read next time',async()=>{
+ const d=priorDeployment,priorCache=createOpenPriorCache(d),entries=priorEntries(1).slice(0,6);
+ const ids=entries.map(e=>e.id),seen=[];
+ const fatal=Error('Studio unavailable'),unknown=Error('unknown contribution');
+ const load=native=>prepareOpenPriorContext({deployment:d,entries,priorCache,
+  attestation:priorAttestation('formal'),candidate:{id:'next'},authorId:AUTHOR,native,skipError:error=>error===unknown});
+ await assert.rejects(load(async(_,[id])=>{
+  if(id===ids[0])throw unknown;
+  if(id===ids[1])return {...creditedNative(id),status:'provisional'};
+  if(id===ids[2])return creditedNative('other-id');
+  if(id===ids[3])return creditedNative(id,{kind:null,author:0});
+  if(id===ids[4])throw fatal;
+  return creditedNative(id);
+ }),error=>error===fatal);
+ assert.deepEqual(await load(async(_,[id])=>{seen.push(id);return creditedNative(id);}),ids);
+ assert.deepEqual(seen,ids.slice(0,5));
+ assert.deepEqual(await load(async()=>assert.fail('expected a cached prior')),ids);
 });
 
 // Ancestor-snapshot merges (keccak-proving#202): a credited dependency merged as

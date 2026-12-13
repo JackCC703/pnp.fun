@@ -1,4 +1,5 @@
 // Generate literal, reviewed cross-repository pins. Never select a PR ref.
+import {requiresSubmittedClaim} from '../src/hosted-lean.mjs';
 import fs from 'node:fs';import path from 'node:path';import {isCommit} from '../src/problem.mjs';
 const [directory,protocolCommit]=process.argv.slice(2);if(!directory||!isCommit(protocolCommit))throw Error('Usage: render-open-workflows.mjs PROBLEM_DIR PROTOCOL_SHA');
 const descriptor=JSON.parse(fs.readFileSync(path.join(directory,'.open-math/open.json'),'utf8'));
@@ -239,6 +240,25 @@ const PREFLIGHT_RUN_DIGIT=`(${DIGITS.slice(0,9).map(d=>`endsWith(format('{0}', g
 // whole. The same condition picks the workflow's sweep group and lets the job run.
 const PREVERIFY_SWEEP_TICK=`(github.event_name == 'schedule' && !contains(fromJSON('["0","off","false"]'), format('{0}', vars.OPEN_PREVERIFY_SWEEP))) ||
       (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'skipped' && !contains(fromJSON('["0","off","false","schedule"]'), format('{0}', vars.OPEN_PREVERIFY_SWEEP)))`;
+// Remove the unsigned Lean steps from the literal workflow as well as the runtime path.
+const claimFirst=requiresSubmittedClaim(descriptor.repository);
+const preflightLean=claimFirst?'':`${freeDisk("steps.prepare.outputs.ready == 'true' && steps.prepare.outputs.needs_lean == 'true'")}      - name: Build or pull pinned isolated Lean image
+        if: steps.prepare.outputs.ready == 'true' && steps.prepare.outputs.needs_lean == 'true'
+        run: bash ${buildScript}${buildEnv}
+`;
+const preflightRatchet=v8?`      - name: Build or pull pinned isolated ratchet checker image
+        if: steps.prepare.outputs.ready == 'true' && steps.prepare.outputs.needs_ratchet == 'true'
+        run: bash github/build-ratchet-v1.sh${ratchetEnv}
+`:'';
+const preflightKind=claimFirst?'ratchet':v8?'Lean or ratchet':'6-kernel and 32 KB statement';
+const preflightCondition=claimFirst?"steps.prepare.outputs.needs_ratchet == 'true'":v8?
+ "(steps.prepare.outputs.needs_lean == 'true' || steps.prepare.outputs.needs_ratchet == 'true')":"steps.prepare.outputs.needs_lean == 'true'";
+const preflightVerify=claimFirst&&!v8?'':`      - name: Run isolated ${preflightKind} preflight
+        if: steps.prepare.outputs.ready == 'true' && ${preflightCondition}
+        run: node github/open-preflight.mjs --verify
+        env:
+          GITHUB_TOKEN: \${{ github.token }}
+`;
 const preflight=`name: Open research preflight
 run-name: \${{ github.event.issue.title && format('Preflight · {0}', github.event.issue.title) || 'Open research preflight' }}
 on:
@@ -280,7 +300,7 @@ jobs:
       cancel-in-progress: false
       queue: max
     runs-on: ubuntu-24.04
-    timeout-minutes: ${v7?55:35}
+    timeout-minutes: ${claimFirst&&!v8?10:v7?55:35}
     defaults:
       run:
         working-directory: protocol
@@ -288,26 +308,13 @@ jobs:
       OPEN_MATH_PROBLEM_DIR: \${{ github.workspace }}/problem
       OPEN_MATH_VERIFIER_DIR: \${{ github.workspace }}/protocol
     steps:
-${checkouts}      - name: Validate PR, rate limit, and artifact inputs before starting Docker
+${checkouts}      - name: ${claimFirst?'Check PR format and static diagnostics':'Validate PR, rate limit, and artifact inputs before starting Docker'}
         id: prepare
         run: node github/open-preflight.mjs --prepare
         env:
           GITHUB_TOKEN: \${{ github.token }}
           PR_NUMBER: \${{ inputs.pr_number || '' }}
-${freeDisk("steps.prepare.outputs.ready == 'true' && steps.prepare.outputs.needs_lean == 'true'")}      - name: Build or pull pinned isolated Lean image
-        if: steps.prepare.outputs.ready == 'true' && steps.prepare.outputs.needs_lean == 'true'
-        run: bash ${buildScript}${buildEnv}
-${v8?`      - name: Build or pull pinned isolated ratchet checker image
-        if: steps.prepare.outputs.ready == 'true' && steps.prepare.outputs.needs_ratchet == 'true'
-        run: bash github/build-ratchet-v1.sh${ratchetEnv}
-      - name: Run isolated Lean or ratchet preflight
-        if: steps.prepare.outputs.ready == 'true' && (steps.prepare.outputs.needs_lean == 'true' || steps.prepare.outputs.needs_ratchet == 'true')
-`:`      - name: Run isolated 6-kernel and 32 KB statement preflight
-        if: steps.prepare.outputs.ready == 'true' && steps.prepare.outputs.needs_lean == 'true'
-`}        run: node github/open-preflight.mjs --verify
-        env:
-          GITHUB_TOKEN: \${{ github.token }}
-`;
+${preflightLean}${preflightRatchet}${preflightVerify}`;
 // Pre-verification publishes a signed artifact that the research worker consumes.
 const preverify=`name: Open research pre-verification
 run-name: \${{ github.event.issue.number && format('Open research pre-verification PR {0}', github.event.issue.number) || inputs.comment_id && format('Open research pre-verification comment {0}', inputs.comment_id) || 'Open research pre-verification' }}

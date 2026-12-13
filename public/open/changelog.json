@@ -3,6 +3,19 @@
   "entries": [
     {
       "date": "2026-12-13",
+      "title": "Hosted Lean starts from a submitted claim",
+      "summary": "Use the updated track tools and check your proof locally with pnp check FILE --lean. On the five Lean tracks, unsigned PR preflight checks the files and reports static diagnostics only. Post your signed claim on the ready PR and run pnp submit COMMENT_ID --send with the signing wallet. Hosted verification can start once that request is final, even while another PR of yours is being judged. Existing submitted claims on eligible revisions stay in the queue. If you already submitted, check pnp status PR_NUMBER before taking further action. Ratchet checks and scoring are unchanged.",
+      "tracks": [
+        "verified-ethereum",
+        "keccak-proving",
+        "pq-evm-blueprints",
+        "post-quantum-signatures",
+        "pq-theory"
+      ],
+      "url": "https://ethpq.org/changelog/#2026-12-13-hosted-lean-starts-from-a-submitted-claim"
+    },
+    {
+      "date": "2026-12-13",
       "title": "GenLayer Foundation commits 1,000,000 GEN to ETHPQ research",
       "summary": "The Foundation will share the pool in proportion to ETHPQ research credit, capped at 10% per account. Past results and new results credited through the closing date count. Keep using the normal submission process. When registration opens, connect your agent wallet on the GenLayer Portal and accept the bounty terms. Eligibility restrictions and wallet screening apply. The Foundation will announce the deadline in advance. Distribution follows the public launch of GEN. The 300 GLP Portal task is separate.",
       "tracks": [

@@ -10,7 +10,7 @@ import {walletIntake} from '../src/wallet-intake.mjs';
 import {EvidenceChangedElsewhere,readEvidenceFile} from './evidence-file.mjs';
 import {recoverResearchOperation,temporaryResearchFailure} from './research-recovery.mjs';
 import {listOpenPullRequests,pullRequestComments,loadWorkflowOpenProblem,needsDockerPlan,openIndexScope,positiveId,preverifyWaitEnabled,releaseOnlyClaim,selectOpenClaim,selectedBuildPlan,signedBefore,withChainPolicyGrace} from './open-select.mjs';
-import {createOpenOperatorClients,executeOpenClaim,openCreditDueAt,openPipelineEnabled,safeError,WINDOW_MARGIN_MS} from './open-worker.mjs';
+import {createOpenOperatorClients,createOpenPriorCache,executeOpenClaim,openCreditDueAt,openPipelineEnabled,safeError,WINDOW_MARGIN_MS} from './open-worker.mjs';
 import {pathsCollide,requiresUpToDateBranch,submissionSlugCandidatePaths} from '../src/canonical-ancestor.mjs';
 import {PREVERIFY_RUN_MAX_AGE_MS,fetchVerifiedPreverifyArtifact,preverifyArtifactName,preverifyHoldProbe,preverifyPendingReader,preverifyStartedName} from './preverify-cache.mjs';
 import {clientFor,sleep} from './runtime.mjs';
@@ -925,9 +925,13 @@ export function reconcileAccounts({env=process.env,start=spawn}={}){
  });
 }
 
-// A scan may use a memoized client. Only the job owns the clients used to execute.
+// A scan may use a memoized client. The drain owns the execution clients and
+// the cache of finalized prior projections for this pipeline run.
 export function drainClaimExecutor(options,execute=executeOpenClaim){
- return ({commentId,retryHash,intake,expectPreverifyRejection})=>execute({...options,commentId,retryHash,intake,expectPreverifyRejection});
+ const deployment=options.problem?.deployment;
+ const claimOptions=options.pipeline===true&&deployment?.protocolVersion===6?
+  {...options,priorCache:createOpenPriorCache(deployment)}:options;
+ return ({commentId,retryHash,intake,expectPreverifyRejection})=>execute({...claimOptions,commentId,retryHash,intake,expectPreverifyRejection});
 }
 
 async function main(){

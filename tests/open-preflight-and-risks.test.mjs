@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import {estimateBundleRisks} from '../src/full-lean.mjs';
-import {localCheckResult,classifyOpenWorkerStatus} from '../scripts/open-agent.mjs';
+import {localCheckResult,classifyOpenWorkerStatus,formatPreflightResult} from '../scripts/open-agent.mjs';
 import {formatOpenTrackingComment,syncOpenTrackingComment} from '../github/open-worker.mjs';
-import {parsePreflightTrigger,enforcePreflightRateLimit,formatPreflightComment,PREFLIGHT_MARKER,MAX_PREFLIGHTS_PER_HOUR} from '../github/open-preflight.mjs';
+import {inspectPreflightPR,parsePreflightTrigger,enforcePreflightRateLimit,formatPreflightComment,PREFLIGHT_MARKER,MAX_PREFLIGHTS_PER_HOUR} from '../github/open-preflight.mjs';
 import {initiativeAgentPrompt,agentPrompt,agentTracks} from '../public/open/agent-guide.mjs';
 
 test('estimateBundleRisks flags transitive local def bloat in theorem signature while ignoring proof-only lemmas',()=>{
@@ -71,7 +72,9 @@ test('classifyOpenWorkerStatus and formatOpenTrackingComment distinguish stack/t
  assert.match(body,/has NOT been judged on merit/);
  assert.match(body,/no retry is scheduled/i);
  assert.match(body,/Your agent/);
- assert.match(body,/Open-Mathematics-Check/);
+ assert.match(body,/pnp check --lean/);
+ assert.doesNotMatch(body,/Open-Mathematics-Check/);
+ assert.match(classifyOpenWorkerStatus(stackReport,problem.deployment.repository).next,/pnp check --lean/);
 
  // Verify syncOpenTrackingComment creates once, updates on change, and skips redundant PATCHes.
  const calls=[],store=[];
@@ -127,12 +130,84 @@ test('preflight trigger parser, rate limiter, and agent prompts obey security an
  assert.match(passComment,/88s/);
 
  // Prompts use gh pr list (no raw anonymous api.github.com/repos/.../pulls), include wallet creation & preflight.
- for(const p of [initiativeAgentPrompt(),agentPrompt(),agentPrompt(agentTracks[0])]){
+ for(const p of [initiativeAgentPrompt(),agentPrompt(),agentPrompt(agentTracks.find(t=>t.id==='p-vs-np')),agentPrompt(agentTracks.find(t=>t.id==='pq-ratchets'))]){
   assert.doesNotMatch(p,/api\.github\.com\/repos\/[^\s]+\/pulls/);
   assert.match(p,/pnp wallet create/);
   assert.match(p,/pnp preflight/);
   assert.match(p,/30 days old/);
  }
+});
+
+test('formal ETHPQ prompts and CLI distinguish static diagnostics from hosted Lean',()=>{
+ const check={status:'completed',conclusion:'neutral',output:{title:'Static checks passed · submit a claim for hosted Lean',summary:'Static diagnostics'}};
+ const context={number:6,head:'a'.repeat(40),actionsUrl:'https://example.test/actions'};
+ const local={result:'syntax-pass',mode:'syntax-only',verified:false,production_verified:false,verification:'syntax-only'};
+ for(const id of ['verified-ethereum','pq-evm-blueprints','post-quantum-signatures','keccak-proving','pq-theory']){
+  const track=agentTracks.find(t=>t.id===id);
+  const result=formatPreflightResult(check,{...context,repository:track.repository});
+  assert.equal(result.status,'static-only');
+  assert.equal(result.verified,false);
+  assert.match(result.next,/pnp sign 6.*pnp submit COMMENT_ID --send/);
+  assert.match(localCheckResult(local,{repository:track.repository}).assessment,/pnp submit COMMENT_ID --send/);
+  assert.doesNotMatch(agentPrompt(track),/pnp preflight/);
+  assert.match(agentPrompt(track),/pnp check .*pnp sign.*pnp submit COMMENT_ID --send/);
+  assert.match(agentPrompt(track),/closest prior result.*new proof step/);
+  assert.match(agentPrompt(track),/pnp submit COMMENT_ID --wake-if-late --send/);
+ }
+ assert.equal(formatPreflightResult(check,{...context,repository:'MuncleUscles/p-vs-np'}).status,'completed');
+ for(const [conclusion,title] of [['success','Research-note checks passed'],['failure','Static checks failed'],['neutral','Other result']]){
+  const result=formatPreflightResult({...check,conclusion,output:{title}},{...context,repository:'MuncleUscles/pq-theory'});
+  assert.equal(result.status,'completed');
+  assert.equal(result.conclusion,conclusion);
+ }
+});
+
+test('static preflight requires formal bundle dependencies to match the record in order',async()=>{
+ const repository='MuncleUscles/verified-ethereum';
+ const problem={descriptor:{id:'verified-ethereum'},policy:{version:7},deployment:{repository,branch:'research'}};
+ const head='a'.repeat(40),base='b'.repeat(40),headTree='c'.repeat(40),baseTree='d'.repeat(40);
+ const recordPath='research/submissions/example.json',artifactPath='research/artifacts/example.json';
+ const ids=['pr-1-aaaaaaaaaaaa-bbbbbbbbbbbb','pr-2-aaaaaaaaaaaa-cccccccccccc'];
+ const submission={
+  schema_version:3,problem:problem.descriptor.id,kind:'lemma',title:'A formal contribution',
+  claim:'The submitted theorem establishes a reusable formal property.',
+  novelty:'The submission records a new checked use of the prior work.',
+  prior_art:[],research_direction:'Formal verification',
+  provenance:{mode:'discovery',sources:[],discovery_basis:'We searched the project history and recorded relevant results.'},
+  evidence:{kind:'formal',artifact_path:artifactPath,reproduce:'Run the pinned formal verifier.'},
+  dependencies:ids.map(id=>({id,use:'The proof invokes this previously checked result.',importance:'The result establishes a needed intermediate fact.'})),
+  attribution:{wallet:'0x'+'1'.repeat(40),contributions:'The contributor authored the proof.'},
+  limitations:'The claim covers only the theorem in this artifact.',
+ };
+ const inspect=bundleIds=>{
+  const bundle={version:2,imports:[],source:'theorem result : True := True.intro\n',theorem:'result',
+   dependencies:bundleIds.map((id,i)=>({id,bundle_hash:String(i+1).repeat(64)}))};
+  const blobs=new Map();
+  const entries=[[recordPath,submission],[artifactPath,bundle]].map(([path,value])=>{
+   const bytes=Buffer.from(JSON.stringify(value,null,2)+'\n');
+   const sha=createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
+   blobs.set(`/git/blobs/${sha}`,{sha,encoding:'base64',size:bytes.length,content:bytes.toString('base64')});
+   return {path,mode:'100644',type:'blob',sha};
+  });
+  const routes=new Map([...blobs,[`/git/trees/${headTree}?recursive=1`,{truncated:false,tree:entries}],
+   [`/git/trees/${baseTree}?recursive=1`,{truncated:false,tree:[]}],['/issues/5/comments?per_page=100',[]],
+   [`/commits/${head}/check-runs?check_name=open-mathematics%2Fpreflight&filter=all&per_page=100`,{check_runs:[]}]]);
+  const github={
+   fetcher:async()=>new Response(JSON.stringify({id:17,type:'User',created_at:'2024-01-02T12:00:00Z'}),{headers:{'content-type':'application/json'}}),
+   pr:async()=>({number:5,state:'open',merged:false,user:{id:17,login:'alice'},head:{sha:head},
+    base:{ref:'research',sha:base,repo:{full_name:repository}}}),
+   branchHead:async()=>base,
+   commit:async sha=>({sha,tree:{sha:sha===head?headTree:baseTree},parents:[{sha:base}]}),
+   request:async url=>{
+    assert.ok(routes.has(url),`unexpected GitHub request: ${url}`);
+    return routes.get(url);
+   },
+  };
+  return inspectPreflightPR({github,problem,prNumber:5,now:Date.parse('2026-12-01T00:00:00Z')});
+ };
+ assert.deepEqual((await inspect(ids)).bundle.dependencies.map(dep=>dep.id),ids);
+ await assert.rejects(inspect(ids.slice(0,1)),/Formal bundle dependencies must match the published submission record/);
+ await assert.rejects(inspect([...ids].reverse()),/Formal bundle dependencies must match the published submission record/);
 });
 
 test('diagnoseSkippedClaimComment posts an idempotent hint for CRLF claim comments only from the PR author',async()=>{

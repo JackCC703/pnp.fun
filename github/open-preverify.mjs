@@ -10,11 +10,12 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {GitHub} from '../src/github.mjs';
 import {walletIntake} from '../src/wallet-intake.mjs';
+import {requiresSubmittedClaim} from '../src/hosted-lean.mjs';
 import {verifyOpenCheckout} from '../src/open-research.mjs';
 import {readEvidenceFile} from './evidence-file.mjs';
 import {openBuildPlan} from './open-build-plan.mjs';
 import {MAX_COMMENT_PAGES,MAX_OPEN_PR_PAGES,listOpenPullRequests,loadWorkflowOpenProblem,openIndexScope,positiveId,pullRequestComments,readOpenClaimComment,requestPages,requireClaimAuthor,withChainPolicyGrace} from './open-select.mjs';
-import {PREVERIFY_SWEEP_EVENTS,fetchVerifiedPreverifyArtifact,listPreverifyArtifactState,listPreverifyArtifacts,preverifyPendingReader,signPreverifyRejection,PREVERIFY_FILE} from './preverify-cache.mjs';
+import {PREVERIFY_SWEEP_EVENTS,fetchVerifiedPreverifyArtifact,listPreverifyArtifactState,listPreverifyArtifacts,listPreverifyInFlight,preverifyPendingReader,signPreverifyRejection,sweepMarkers,PREVERIFY_FILE} from './preverify-cache.mjs';
 import {redactStudioSecrets,verifierRun} from './open-worker.mjs';
 import {clientFor} from './runtime.mjs';
 import {openClaimStillMergeable} from '../src/canonical-ancestor.mjs';
@@ -174,10 +175,29 @@ export async function resolvePreverifyCandidate({github,problem,env=process.env,
   const {candidate,pr}=found;
   if(poll&&event.issue?.number!==candidate.claim.pr)return null;
   if(!await needsPreverify({github,problem,candidate,authorId:pr.user.id,entries,readEvidence}))return null;
-  let ready=await intake.has(candidate);
+  let ready=await intake.has(candidate),waited=false;
   // The contributor may broadcast just after posting the signed comment.
-  for(let attempt=0;poll&&!ready&&attempt<4;attempt++){await wait(20000);ready=await intake.has(candidate);}
-  return ready?{candidate,authorId:pr.user.id}:null;
+  for(let attempt=0;poll&&!ready&&attempt<4;attempt++){
+   waited=true;
+   await wait(20000);
+   ready=await intake.has(candidate);
+  }
+  if(!ready)return null;
+  if(requiresSubmittedClaim(d.repository)){
+   // A contributor can push or close the PR while the wallet request is finalizing.
+   // Use the worker's ancestor rules so unrelated research merges remain eligible.
+   const current=waited?await github.pr(candidate.claim.pr):pr;
+   if(!openOnClaim(current,candidate.claim,d.branch)||current.user?.id!==pr.user.id||
+      !(await openClaimStillMergeable({github,claim:candidate.claim,pr:current})).ok)return null;
+   // Per-PR concurrency serializes comments, but a delayed wake can overlap a sweep.
+   // Ignore our own comment run while looking for an active sweep marker.
+   if(poll&&event.comment.id!==candidate.commentId){
+    const active=await listPreverifyInFlight({github});
+    if(active.comments.has(candidate.commentId)||
+       (await sweepMarkers({github,runs:active.sweeps})).has(candidate.id))return null;
+   }
+  }
+  return {candidate,authorId:pr.user.id};
  }
  if(env.PREVERIFY_OFFSET===undefined||env.PREVERIFY_OFFSET==='')return null;
  if(!/^(0|[1-9][0-9]?)$/.test(env.PREVERIFY_OFFSET))return null;

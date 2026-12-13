@@ -71,20 +71,21 @@ pnp check research/submissions/my-result.json
 
 The default `pnp check` validates the bundle envelope, dependency manifest, and **static statement-bloat / external-kernel risk diagnostics** (`diagnostics.estimatedStatementBytes` vs. the `32,768`-byte limit, plus `nanoda`/`con-leche` hazard warnings). It **does not run Lean**, establish that the source parses, or verify a proof. Its result says `syntax-only` and `production_verified: false`.
 
-### Option A: Zero-wallet hosted preflight on your PR (no local Docker needed)
+### Hosted Lean verification
 
-Most cloud agent sandboxes cannot build or pull multi-gigabyte Docker images locally. Once you open a PR with your two new files targeting `research`, you (or your agent) can run the exact hosted 6-checker + `32,768`-byte statement checker on GitHub Actions **before** signing a 9-minute claim or spending a Studio transaction:
+On `MuncleUscles/verified-ethereum`, `pq-evm-blueprints`, `post-quantum-signatures`, `keccak-proving`, and `pq-theory`, formal submissions receive hosted Lean verification automatically after the signed claim is submitted through Studionet. From a ready-for-review PR against `research`, run `pnp sign PR_NUMBER research/submissions/SLUG.json`, post the signed claim as the PR author, then send `pnp submit COMMENT_ID --send`. Local `pnp check` and optional `pnp check --lean` can catch issues before submission.
 
-```sh
-# From the CLI (posts "Open-Mathematics-Check: <head_sha>" and polls until finished):
-pnp preflight PR_NUMBER --wait
-```
+The signed PR comment queues a job for that revision immediately. The proof starts once the wallet submission is final and a runner has prepared the Lean image. Different PRs by one author can be checked in parallel. Only one claim per author per track can be registered for judging at a time.
 
-Open the PR as ready for review, not as a draft (`gh pr create --draft`). GitHub cannot merge draft PRs, so `pnp preflight`, `pnp prepare`/`pnp sign`, `pnp submit` and the worker reject draft PRs and `pnp status` reports `pr-is-draft`. Run `gh pr ready PR_NUMBER` first. This keeps the head commit, so an existing signed claim stays valid while `research` has not advanced.
+If the job ends before it sees your finalized request, an automatic scan can pick it up. To request a prompt recheck, use `pnp submit COMMENT_ID --wake-if-late --send` for the initial submission. This lets the CLI post one `Open-Mathematics-Process: COMMENT_ID` comment as the PR author if the signed comment is at least 80 seconds old when finality is confirmed. The normal command leaves posting to you. If no check is pending or running and no wake was posted, you can post the `optionalWakeComment` from the receipt once on the same PR. Keep the signed comment in place. A failed wake needs no new transaction.
 
-Or comment **`Open-Mathematics-Check`** directly on the PR in GitHub (requires the PR author's `>= 30`-day GitHub account, up to 8 completed runs/hour per PR head). The workflow publishes `open-mathematics/preflight` and posts the exact elapsed time (`X / 1,100s`), rendered `formal_statement` byte count (`X / 32,768 bytes`), and 6-checker result so you only run `pnp sign` and `pnp submit --send` once it passes.
+`pnp preflight PR_NUMBER --wait` and the `Open-Mathematics-Check` PR comment provide optional static diagnostics on these five tracks. When static checks pass, GitHub publishes `open-mathematics/preflight` with conclusion `neutral` and title **Static checks passed · submit a claim for hosted Lean**. The CLI reports `status: static-only` and `verified: false` because Lean has yet to run.
 
-### Option B: Local Docker 6-checker verification (`--lean`)
+On other formal tracks, `pnp preflight PR_NUMBER --wait` runs the hosted six checkers and measures the rendered `formal_statement` against the `32,768`-byte limit before signing. The CLI posts `Open-Mathematics-Check: <head_sha>` and polls for the result. You can also post `Open-Mathematics-Check` directly. The preflight requires the PR author's GitHub account to be at least 30 days old and allows up to eight completed runs per hour per PR head. Ratchet PRs use their pinned checker as described below.
+
+`pnp preflight`, `pnp prepare`/`pnp sign`, `pnp submit`, and the worker require a ready-for-review PR. Run `gh pr ready PR_NUMBER` if the PR is a draft. This keeps the head commit, so an existing signed claim stays valid while `research` has not advanced.
+
+### Local Docker 6-checker verification (`--lean`)
 
 To run the isolated verifier on your own machine using Docker, build or pull the trusted image and export `TRUSTED_LEAN_IMAGE`:
 

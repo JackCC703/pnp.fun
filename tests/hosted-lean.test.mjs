@@ -1,0 +1,68 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import {requiresSubmittedClaim,STATIC_PREFLIGHT_TITLE} from '../src/hosted-lean.mjs';
+import {finishStaticPreflight} from '../github/open-preflight.mjs';
+
+const tracks=['keccak-proving','pq-evm-blueprints','post-quantum-signatures','verified-ethereum','pq-theory'];
+const repo=name=>'MuncleUscles/'+name;
+const head='a'.repeat(40);
+function render(t,repository,version=7){
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'submitted-lean-'));
+ t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+ fs.mkdirSync(path.join(dir,'.open-math'));
+ const descriptor={schemaVersion:5,repository,policy:{path:'.open-math/open-policy.json'},
+  protocol:{repository:repo('pnp.fun'),commit:head}};
+ fs.writeFileSync(path.join(dir,'.open-math/open.json'),JSON.stringify(descriptor));
+ fs.writeFileSync(path.join(dir,descriptor.policy.path),JSON.stringify({version,repository}));
+ execFileSync(process.execPath,['scripts/render-open-workflows.mjs',dir,head]);
+ return file=>fs.readFileSync(path.join(dir,'.github/workflows',file+'.yml'),'utf8');
+}
+test('formal preflight gives a neutral static result without any verification claim',async()=>{
+ const requests=[];
+ const github={async request(path,{body}){requests.push({path,body});return {id:123};}};
+ const inspected={submission:{evidence:{kind:'formal'}},pr:{number:73,head:{sha:head}},
+  recordPath:'research/submissions/demo.json',existingComments:[],
+  diagnostics:{warnings:[{code:'size',message:'Check length.'}]}};
+ assert.equal(await finishStaticPreflight({github,repository:repo('pq-theory'),inspected}),true);
+ assert.deepEqual(requests.map(r=>r.path),['/issues/73/comments','/check-runs']);
+ const check=requests[1].body;
+ assert.equal(check.conclusion,'neutral');
+ assert.equal(check.head_sha,head);
+ assert.equal(check.status,'completed');
+ assert.equal(check.output.title,STATIC_PREFLIGHT_TITLE);
+ assert.equal(check.output.summary,requests[0].body.body);
+ assert.match(check.output.summary,/Lean has not run/);
+ assert.match(check.output.summary,/Check length/);
+ assert.match(check.output.summary,/pnp submit COMMENT_ID --send/);
+ assert.doesNotMatch(check.output.summary,/Preflight Passed|6-checker verification:.*Passed/);
+});
+test('unsigned diagnostics leave research notes, ratchets and other repositories unchanged',async()=>{
+ for(const [repository,kind] of [[repo('pq-theory'),'research-note'],[repo('pq-theory'),'ratchet'],[repo('pq-ratchets'),'ratchet'],[repo('p-vs-np'),'formal'],['other/pq-theory','formal']]){
+  assert.equal(await finishStaticPreflight({repository,inspected:{submission:{evidence:{kind}}}}),false);
+ }
+ assert.equal(requiresSubmittedClaim('muncleuscles/PQ-THEORY'),true);
+ assert.equal(requiresSubmittedClaim(undefined),false);
+});
+test('the five Lean workflows have no unsigned proof step on comments or dispatch, and keep both funded paths',t=>{
+ for(const track of tracks){
+  const read=render(t,repo(track));
+  const unsigned=read('preflight');
+  assert.match(unsigned,/workflow_dispatch:/);
+  assert.match(unsigned,/issue_comment:/);
+  assert.match(unsigned,/node github\/open-preflight.mjs --prepare/);
+  assert.doesNotMatch(unsigned,/--verify|build-full-lean|needs_lean|Free runner disk space|SIGNING_KEY/);
+  for(const name of ['research','preverify'])assert.match(read(name),/build-full-lean-v7\.sh/);
+  assert.match(read('preverify'),/node github\/open-preverify.mjs --verify/);
+ }
+});
+test('a mixed checker can preflight its ratchet, and other Lean tracks keep their prior workflow',t=>{
+ const mixed=render(t,repo('pq-theory'),8)('preflight');
+ assert.match(mixed,/build-ratchet-v1\.sh/);
+ assert.match(mixed,/open-preflight.mjs --verify/);
+ assert.doesNotMatch(mixed,/build-full-lean|needs_lean/);
+ assert.match(render(t,repo('p-vs-np'))('preflight'),/build-full-lean-v7\.sh/);
+});

@@ -64,6 +64,72 @@ const known=(verified=[],attempted=[])=>async()=>({verified:new Set(verified),at
 const sweep=(q,options={})=>sweepPreverifyCandidate({github:q.github,problem:problemFixture(),entries:[],readEvidence:async()=>null,
  intake:{has:async()=>true},state:known(),pending:async()=>false,mergeable:async()=>({ok:true}),now:()=>0,log:silent,...options});
 
+// Exercise the issue_comment path separately from a sweep. Every PR in queue() has
+// the same author, and each signed comment has its own wallet submission.
+function commentTrigger(q,claim,{submitted,wait,body=claim.body}){
+ const {pr,commentId}=claim;
+ const github={...q.github,request:async url=>{
+  if(url==='/issues/comments/'+commentId)return {id:commentId,body:claim.body,user:{id:AUTHOR},
+   issue_url:'https://api.github.com/repos/'+REPO+'/issues/'+pr,created_at:CREATED,updated_at:CREATED};
+  return q.github.request(url);
+ }};
+ return resolvePreverifyCandidate({github,problem:problemFixture(),env:{},eventName:'issue_comment',
+  event:{action:'created',issue:{pull_request:{},number:pr},comment:{id:body===claim.body?commentId:commentId+100,body}},
+  readEvidence:async()=>null,intake:{has:submitted},wait});
+}
+
+test('two submitted PRs from one author are each eligible on their own comment without waiting for review',async()=>{
+ const q=await queue(2);
+ const selected=await Promise.all(q.claims.map(claim=>commentTrigger(q,claim,{
+  submitted:async candidate=>candidate.commentId===claim.commentId&&candidate.claim.pr===claim.pr,
+  wait:async()=>assert.fail('an already submitted claim should not sleep'),
+ })));
+ assert.deepEqual(selected.map(x=>[x.authorId,x.candidate.commentId]),[[AUTHOR,9001],[AUTHOR,9002]]);
+ assert.equal(q.calls.graphql,0,'direct requests bypass the sweep');
+});
+
+test('a late wallet submission can wake the original claim directly after the comment poll ends',async()=>{
+ const q=await queue(1),[claim]=q.claims;
+ const waits=[];
+ const first=await commentTrigger(q,claim,{submitted:async()=>false,wait:async ms=>waits.push(ms)});
+ assert.equal(first,null,'a signature alone cannot request a proof');
+ assert.deepEqual(waits,[20000,20000,20000,20000]);
+ const second=await commentTrigger(q,claim,{body:'Open-Mathematics-Process: '+claim.commentId,
+  submitted:async candidate=>candidate.commentId===claim.commentId,
+  wait:async()=>assert.fail('no delay after finality')});
+ assert.equal(second.candidate.commentId,claim.commentId);
+ assert.equal(second.authorId,AUTHOR);
+ assert.equal(q.calls.graphql,0);
+});
+
+test('a late intake rechecks the head before a build and refuses a superseded signed base',async()=>{
+ const q=await queue(1),[claim]=q.claims;
+ const pr=await q.github.pr(1);
+ let reads=0;
+ q.github.pr=async()=>++reads===1?pr:{...pr,head:{sha:'f'.repeat(40)}};
+ let finalized=false;
+ assert.equal(await commentTrigger(q,claim,{submitted:async()=>finalized,wait:async()=>{finalized=true;}}),null);
+ assert.equal(reads,2);
+ q.github.pr=async()=>pr;
+ q.github.branchHead=async()=>'f'.repeat(40);
+ const request=q.github.request;
+ q.github.request=url=>{if(url.startsWith('/compare/'))throw Error('GitHub 404');return request(url);};
+ assert.equal(await commentTrigger(q,claim,{submitted:async()=>true}),null);
+});
+
+test('a late wake leaves an active sweep to finish that exact claim',async()=>{
+ const q=await queue(1),[claim]=q.claims;
+ const request=q.github.request;
+ q.github.request=async url=>{
+  if(url==='/actions/workflows/preverify.yml/runs?per_page=100')return {workflow_runs:[
+   {id:123,status:'in_progress',display_title:'Open research pre-verification',event:'schedule'}]};
+  if(url==='/actions/runs/123/artifacts?per_page=100')return {artifacts:[
+   {name:preverifyStartedName(claim.id),created_at:new Date().toISOString()}]};
+  return request(url);
+ };
+ assert.equal(await commentTrigger(q,claim,{body:'Open-Mathematics-Process: '+claim.commentId,submitted:async()=>true}),null);
+});
+
 test('the sweep takes the oldest funded claim that has no result, no run and no index entry',async()=>{
  const q=await queue(6,{head:{4:'e'.repeat(40)},conflicting:[5]});
  const [c1,c2,c3]=q.claims;
