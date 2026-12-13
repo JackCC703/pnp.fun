@@ -1,5 +1,5 @@
 {
-  "transcribed": "2026-12-10",
+  "transcribed": "2026-12-13",
   "source": "Goal tables in each track's README. Every settled entry names the pull request that settled it; the site links it to the credited ledger record when it has one loaded, otherwise to the pull request.",
   "tracks": [
     {
@@ -1260,6 +1260,391 @@
       "short": "On the same inputs, the PQ draw of a payload timeliness committee is the cut prefix of the Heze committee.",
       "upstream": "https://github.com/ethereum/EthLib/pull/5916",
       "changed": "https://github.com/ethereum/EthLib/commit/95397a5f705b2cd277ad5d7a06dae98bba88d3c1"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 382,
+      "short": "The P-256 protocol verifier accepts low-s signatures produced by signing.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/5804",
+      "changed": "https://github.com/ethereum/EthLib/commit/4b5ea9107b552686fa6e416f832e7809f5d0a7f1"
+    },
+    {
+      "track": "verified-ethereum",
+      "pr": 373,
+      "short": "EIP-8530 VRF leaves and reveals bind the proposer’s epoch mix up to a hash collision.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/5805",
+      "changed": "https://github.com/ethereum/EthLib/commit/2db51458f9ac618c5cf361fbbbd333b4b27bf58b"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 477,
+      "short": "A frame transaction made only of proof frames never succeeds because no frame approves payment.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/5855",
+      "changed": "https://github.com/ethereum/EthLib/commit/59ad1d2db35fe14f6d2fd0497dd79f5f96deabe4"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 543,
+      "short": "Payload timeliness committee lookup carries cleanly through the PQ fork upgrade.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/5902",
+      "changed": "https://github.com/ethereum/EthLib/commit/4dac8472b5b6e96727e0c836d307dbf45687c733"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 586,
+      "short": "An occupied validator PQ key hands over cleanly after its holder refreshes.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/5903",
+      "changed": "https://github.com/ethereum/EthLib/commit/ba9668e1597c80202f9a9f0ac5f3f17705be4276"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 591,
+      "short": "The secp256k1 protocol verifier recovers canonical low-s signatures and matches the frame claim.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/5911",
+      "changed": "https://github.com/ethereum/EthLib/commit/cef8735a5c47bf3a0ab71534740d0626bbc118c5"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 594,
+      "short": "The frame signature hash binds elided fields, claims, and proof sizes.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/5915",
+      "changed": "https://github.com/ethereum/EthLib/commit/011192d5afd55be1907ee3c641ed4e82405d678a"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 703,
+      "short": "Completed wire receipts bind directly to execution block outputs.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/6019",
+      "changed": "https://github.com/ethereum/EthLib/commit/cbed99bda34e731b32e6fc71328a405df9b27c52"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 671,
+      "short": "Consensus balance mutators obey exact round-trip, saturation, and commutativity laws.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/6022",
+      "changed": "https://github.com/ethereum/EthLib/commit/79e33c6060e56d7d3e4c8c6b9d281b38527bb66c"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 699,
+      "short": "Consolidation request processing has exact success, error-precedence, and conservation conditions.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/6023",
+      "changed": "https://github.com/ethereum/EthLib/commit/41eb542a5ebfce0678932aef350606b4f17eb474"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 706,
+      "short": "Partial withdrawal request processing preserves the activation floor and bounds balance drain.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/6024",
+      "changed": "https://github.com/ethereum/EthLib/commit/b9cf9c42a7d7079d00c79a61f3110705ca762dc4"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 708,
+      "short": "Two occupied builder registrations cannot swap data in two admitted EIP-8483 requests.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/6025",
+      "changed": "https://github.com/ethereum/EthLib/commit/1394b51057cb5030d31f231a172d00fb791db173"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 713,
+      "short": "Two endpoint tips determine the entire funded EIP-8141 frame settlement curve.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/6026",
+      "changed": "https://github.com/ethereum/EthLib/commit/86ce3d3b1319ce3d6164a37d1bdb57b6ee851b41"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 716,
+      "short": "Withdrawal processing has exact success and mismatch conditions and conserves total debits.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/6027",
+      "changed": "https://github.com/ethereum/EthLib/commit/26c0eb4794269750d2b370c4e79551316a32d205"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 717,
+      "short": "TLOAD and TSTORE satisfy exact step normal forms, write-then-read round-trip, and key isolation.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/6028",
+      "changed": "https://github.com/ethereum/EthLib/commit/7809a36599f8047ae0b1cba554d9843f52ad8227"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 711,
+      "short": "Multipart execution receipt admission on eth/70–72 holds iff the final prefix passes.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/6038",
+      "changed": "https://github.com/ethereum/EthLib/commit/0dc296d46775d602f6901c989539d6284692bbcf"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 718,
+      "short": "LOG0 through LOG4 satisfy exact stack-operand, gas, static-call, and aligned payload rules.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/6047",
+      "changed": "https://github.com/ethereum/EthLib/commit/619bc631e52d358c35d5c9cc457ed061d3a85ea2"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 728,
+      "short": "Glamsterdam block gas accounting tracks header excess, refund independence, and shortfall exactly.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/6048",
+      "changed": "https://github.com/ethereum/EthLib/commit/7445da22b18630959c640319d3f73c016d8046c0"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 729,
+      "short": "EIP-8205 validator deposit binding across preregistration expiry obeys an exact timing rule.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/6049",
+      "changed": "https://github.com/ethereum/EthLib/commit/7d7bf73743384b57bdff32640fda1b620e04aed3"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 731,
+      "short": "Replaying a successful sync aggregate repeats rewards exactly and grows strictly when positive.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/6050",
+      "changed": "https://github.com/ethereum/EthLib/commit/80f9441d9a94a18f3535de9aa91de1021f7a48e1"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 735,
+      "short": "Aligned 32-byte CALLDATALOAD reads bind inputs at the exact ceil(n/32) word threshold.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/6051",
+      "changed": "https://github.com/ethereum/EthLib/commit/c10f64790b880568ab1b23bba0811709ae097e32"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 720,
+      "short": "An honest PQ payload reveal is admitted after one fresh block import.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/6064",
+      "changed": "https://github.com/ethereum/EthLib/commit/4e2bed830822d952b47f79e54899162b15ea31e6"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 737,
+      "short": "CALLDATACOPY or CODECOPY followed by KECCAK256 hashes the zero-padded source window with no second expansion.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/6074",
+      "changed": "https://github.com/ethereum/EthLib/commit/12c0a3f2c7f0f8ec6acee5ac765fa5b418634f33"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 766,
+      "short": "PeerDAS custody search succeeds at an exact fuel threshold and characterizes out-of-fuel failures.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/6075",
+      "changed": "https://github.com/ethereum/EthLib/commit/df5cf957d6021d48c6976447df1bd83cfb0578b4"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 779,
+      "short": "Electra registry updates classify validators into five exact outcomes with exact counts.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/6076",
+      "changed": "https://github.com/ethereum/EthLib/commit/a80ae02d5a7aabd5c468c3cddd1420ca500725d7"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 781,
+      "short": "Deposit processing consumes one index per deposit in order and rules out double credit.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/6084",
+      "changed": "https://github.com/ethereum/EthLib/commit/4fdce8b1f8c40f5d85a13668560a96faa1b32156"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 799,
+      "short": "Altair sequential penalties forgive peak prefix drawdown while pre-Altair pools only final shortfall.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/6085",
+      "changed": "https://github.com/ethereum/EthLib/commit/6bc26b29a9dbacc9c5e17f7d86e2da29be09bfb4"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 769,
+      "short": "Replaying a sync committee update reaches a fixed point in at most two steps.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/6106",
+      "changed": "https://github.com/ethereum/EthLib/commit/436cf89a13c7e155db3a7a3b25f278274051742f"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 813,
+      "short": "A failed ASSERT restores the validation checkpoint while keeping prior approved SENDER frames.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/6107",
+      "changed": "https://github.com/ethereum/EthLib/commit/ec943cf66bb1765326c030de58180b8aa91628d7"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 819,
+      "short": "PeerDAS matrix row assembly reconstructs rows deterministically from independent column chunks.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/6108",
+      "changed": "https://github.com/ethereum/EthLib/commit/9d791180666e5ea103b802c68910e4692d0fa275"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 763,
+      "short": "PeerDAS custody scan resumption and wraparound preserve exact column coverage.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/6134",
+      "changed": "https://github.com/ethereum/EthLib/commit/c1804e23ba3d79b6d36478723f83e5e440710713"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 776,
+      "short": "Eth1 vote replay preserves majority outcomes once a candidate crosses threshold.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/6135",
+      "changed": "https://github.com/ethereum/EthLib/commit/2639d2081fd3fbd439461a7e7f8da9e03a32ed21"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 822,
+      "short": "Typed transaction hashes are domain-separated across transaction types.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/6136",
+      "changed": "https://github.com/ethereum/EthLib/commit/d55fbe9466a1c4fa36db8a7e84d79c9ac3805f8c"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 831,
+      "short": "Builder registry placement appends new entries deterministically at the expected index.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/6166",
+      "changed": "https://github.com/ethereum/EthLib/commit/2632bc8d1cf796cf8594ef31a2869102e359ae19"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 905,
+      "short": "Replaying a parent payload payment step obeys exact idempotence and settlement rules.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/6167",
+      "changed": "https://github.com/ethereum/EthLib/commit/1a0fd0ec8961a0dc656e1a487124cf53cad3f017"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 913,
+      "short": "Keyed nonce validation accepts and rejects frame transactions under exact key-order conditions.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/6168",
+      "changed": "https://github.com/ethereum/EthLib/commit/d5bc82c846507d7d15ca7a65b1d521c45c1f11a9"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 829,
+      "short": "External bid builder checks execute in exact precedence order.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/6173",
+      "changed": "https://github.com/ethereum/EthLib/commit/48189119618dd46a4a77542f32e8b9229de8214f"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 837,
+      "short": "Applying a stack exchange twice restores the original EVM stack.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/6174",
+      "changed": "https://github.com/ethereum/EthLib/commit/ebe4462a6da2281a9a2853c1cf41aa48d2673dc0"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 903,
+      "short": "Consensus slot calculations characterize exact behavior at and after 64-bit saturation.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/6175",
+      "changed": "https://github.com/ethereum/EthLib/commit/348311bdbb0874f05cf2edf941b9d59967af6b1d"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 802,
+      "short": "Previous-epoch FFG signer balance is bounded by total stake minus exiting stake.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/6180",
+      "changed": "https://github.com/ethereum/EthLib/commit/5ddcc3d1d78e4c25d909dd6e1173f6ece97da73e"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 832,
+      "short": "Consolidation and exit churn calculations have exact outcome and cap characterizations.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/6181",
+      "changed": "https://github.com/ethereum/EthLib/commit/5c7797cad8a0f603ac784d25f17d9fec4b418192"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 839,
+      "short": "Frame transaction validation is characterized completely by its validated prefix.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/6182",
+      "changed": "https://github.com/ethereum/EthLib/commit/1ba762888a66eda028de2317d8b290bd0d29ae9d"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 844,
+      "short": "SELFDESTRUCT error checks execute in exact precedence order.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/6188",
+      "changed": "https://github.com/ethereum/EthLib/commit/38d985432d5d927c9968fbcacb97e48874d379bd"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 856,
+      "short": "Frame fee settlement quantifies excess over settlement caps exactly.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/6189",
+      "changed": "https://github.com/ethereum/EthLib/commit/434717536c3310413bdb3ec7859cfa0ad4df29f5"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 931,
+      "short": "Two PeerDAS node assignments share exact custody columns and redundancy counts.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/6190",
+      "changed": "https://github.com/ethereum/EthLib/commit/0ad03ae8f73c506e5fc84b8b6120e82ff202fdf9"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 914,
+      "short": "State gas subsidizes execution refunds past the 1/5 cap down to the calldata floor.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/6193",
+      "changed": "https://github.com/ethereum/EthLib/commit/efd85cc91d7a92a89e7e558fe53de6464b512212"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 920,
+      "short": "Live storage slot ownership is preserved across EIP-8141 SSTORE steps.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/6194",
+      "changed": "https://github.com/ethereum/EthLib/commit/ad96c1512ae3cf8c2830669e78b1117f7237769c"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 929,
+      "short": "Pending builder payments clear after two epoch steps and expose an exact zero-quorum batch on the third.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/6195",
+      "changed": "https://github.com/ethereum/EthLib/commit/fe1c154cc238083fc413194b6973e21cb3bf2eff"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 798,
+      "short": "Warm storage writes incur exact net gas after refund adjustments.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/6211",
+      "changed": "https://github.com/ethereum/EthLib/commit/4372c1a0245f849608f27cdd9b77c7c25e1bcde1"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 921,
+      "short": "Parent payload availability reads remain exact after any successful parent payload step.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/6212",
+      "changed": "https://github.com/ethereum/EthLib/commit/9706096b5bfe913ea66b31b89007714dba18a6e8"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 945,
+      "short": "After one successful proposer lookahead step, every replay succeeds and preserves the last-epoch proposers.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/6213",
+      "changed": "https://github.com/ethereum/EthLib/commit/33ad02f988cd3ade18077e24609eb23f4d2b9c6c"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 954,
+      "short": "The next block gas limit overflows 64 bits at an exact threshold.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/6226",
+      "changed": "https://github.com/ethereum/EthLib/commit/ee1b4e6e39b48351225f957b712c4e8fe397321c"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 955,
+      "short": "Deposit-tree snapshot root calculation fails exactly on capacity, extra, or missing roots.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/6227",
+      "changed": "https://github.com/ethereum/EthLib/commit/19bd281081fdca128ef2f9cae0b91ae077004257"
+    },
+    {
+      "track": "pq-evm-blueprints",
+      "pr": 964,
+      "short": "The EIP-7623 calldata floor binds under an exact linear inequality pre- and post-Glamsterdam.",
+      "upstream": "https://github.com/ethereum/EthLib/pull/6228",
+      "changed": "https://github.com/ethereum/EthLib/commit/8529ce48d313759ee9513a03375a8015b2a97f4d"
+    },
+    {
+      "track": "pq-ratchets",
+      "pr": 92,
+      "short": "A reproducible Keccak-f[1600] and batched SHAKE256 EVM helper cuts verification cost by 98k–120k gas.",
+      "upstream": "https://github.com/ZKNoxHQ/ETHDILITHIUM/pull/44",
+      "changed": "https://github.com/ZKNoxHQ/ETHDILITHIUM/commit/fc7d9f628663190cf6557df5cafb2a61ec7baff8"
     }
   ],
   "watching": [

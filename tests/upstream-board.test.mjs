@@ -40,9 +40,9 @@ test('on published data every result changed upstream has an author, and the fir
   const results = goals.tracks.flatMap(track => track.goals.filter(goal => goal.changed && goal.pr).map(goal => ({track: track.id, pr: goal.pr})))
     .concat(goals.ported.map(item => ({track: item.track, pr: item.pr})));
   const board = upstreamBoard(results, resultAuthors(map.nodes));
-  assert.equal(board.results, 46);
-  assert.equal(board.credited, 46);
-  assert.equal(board.rows.length, 14);
-  assert.deepEqual(board.rows[0], {rank:1, github:'using-system', results:11});
-  assert.deepEqual(leadingPlaces(board).map(row => row.rank), [1, 2, 2, 4, 4]);
+  assert.equal(board.results, 101);
+  assert.equal(board.credited, 101);
+  assert.equal(board.rows.length, 36);
+  assert.deepEqual(board.rows[0], {rank:1, github:'using-system', results:15});
+  assert.deepEqual(leadingPlaces(board).map(row => row.rank), [1, 2, 3, 4, 5, 5, 5]);
 });
