@@ -152,23 +152,45 @@ export function acceptedOpenProtocolCommits(problem){
  return [problem.descriptor.protocol.commit,...(problem.descriptor.protocol.previousCommits||[])];
 }
 
+// Version 2 is specific to these two ledger and policy pairs. A new
+// deployment or policy rotation must not inherit these exceptions.
+const retiredClaimLedgers=new Map([
+ ['verified-ethereum',{contract:'0x10092E065eA4cdbc29Be45Fc832E987b12192899',
+  policyHash:'70093dfc64fbd3586dc6f61b60e143eb2f8cde52a6041531ad22af8082c18d90'}],
+ ['pq-evm-blueprints',{contract:'0xa066dD0c424FEc9dA22B9309dBabd57228d5114c',
+  policyHash:'dc6cc95455727b481bfeec9c98fd4eda9dd5b797de2e347e6db824aea6cc6e04'}],
+]);
+function retiredClaimScope(problem,data){
+ const d=problem.deployment;
+ if(d.protocolVersion!==6||problem.policy.version!==7||d.chainId!==61999||d.repository!=='MuncleUscles/'+d.problem||
+    data.repository!==d.repository||data.chainId!==d.chainId||data.contract!==d.contract)return false;
+ if(data.version===1)return d.problem==='verified-ethereum';
+ const ledger=retiredClaimLedgers.get(d.problem);
+ return data.version===2&&ledger&&ledger.contract===d.contract&&ledger.policyHash===problem.policyHash&&
+  data.policyHash===problem.policyHash&&d.policyHash===problem.policyHash;
+}
+const retiredCommit=(data,row)=>data.version===1?data.protocolCommit:row.protocolCommit;
+
 // Optional data in the trusted main checkout. Never extend the general pin
 // list, including for CLI signing, or read an exception from the PR branch.
-function validateRetiredClaims(problem,data){
- const d=problem.deployment;
- need(d.protocolVersion===6&&problem.policy.version===7&&d.problem==='verified-ethereum'&&
-  d.repository==='MuncleUscles/verified-ethereum'&&d.chainId===61999&&
-  exact(data,['version','repository','chainId','contract','protocolCommit','claims'])&&data.version===1&&
-  data.repository===d.repository&&data.chainId===d.chainId&&data.contract===d.contract&&
-  isCommit(data.protocolCommit)&&!acceptedOpenProtocolCommits(problem).includes(data.protocolCommit)&&
+export function validateRetiredClaims(problem,data){
+ const v1=data?.version===1;
+ need(exact(data,['version','repository','chainId','contract',v1?'protocolCommit':'policyHash','claims'])&&
+  retiredClaimScope(problem,data)&&
   Array.isArray(data.claims)&&data.claims.length>=1&&data.claims.length<=8,'invalid retired claim scope');
- const ids=new Set(),digests=new Set();
+ const ids=new Set(),digests=new Set(),pins=new Set(),active=acceptedOpenProtocolCommits(problem);
+ const fields=['claimDigest','commentId','createdAt','authorId'];
+ if(!v1)fields.push('protocolCommit');
  for(const row of data.claims){
-  need(exact(row,['claimDigest','commentId','createdAt','authorId'])&&isHash(row.claimDigest)&&
+  need(exact(row,fields)&&isHash(row.claimDigest)&&
    [row.commentId,row.authorId].every(n=>Number.isSafeInteger(n)&&n>0)&&
    typeof row.createdAt==='string'&&/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(row.createdAt)&&
    Number.isFinite(Date.parse(row.createdAt))&&new Date(row.createdAt).toISOString()===row.createdAt.slice(0,-1)+'.000Z'&&
    !ids.has(row.commentId)&&!digests.has(row.claimDigest),'invalid or duplicate retired claim');
+  const pin=retiredCommit(data,row);
+  need(isCommit(pin)&&!active.includes(pin),'invalid retired claim pin');
+  pins.add(pin);
+  need(pins.size<=2,'too many retired claim pins');
   ids.add(row.commentId);
   digests.add(row.claimDigest);
  }
@@ -176,12 +198,11 @@ function validateRetiredClaims(problem,data){
 
 export function acceptedOpenClaimPin(problem,claim,{commentId,createdAt,authorId}={}){
  if(acceptedOpenProtocolCommits(problem).includes(claim.protocol_commit))return true;
- const data=problem.retiredClaims,d=problem.deployment;
- return Boolean(data&&claim.protocol_commit===data.protocolCommit&&claim.policy===problem.policyHash&&
-  claim.repository===data.repository&&d.repository===data.repository&&claim.chainId===data.chainId&&
-  d.chainId===data.chainId&&claim.contract===data.contract&&d.contract===data.contract&&
+ const data=problem.retiredClaims;
+ return Boolean(data&&retiredClaimScope(problem,data)&&claim.policy===problem.policyHash&&
+  claim.repository===data.repository&&claim.chainId===data.chainId&&claim.contract===data.contract&&
   data.claims.some(row=>row.commentId===commentId&&row.createdAt===createdAt&&row.authorId===authorId&&
-   row.claimDigest===digest(claim)));
+   retiredCommit(data,row)===claim.protocol_commit&&row.claimDigest===digest(claim)));
 }
 
 const GRACE_UNTIL=/^(0|[1-9][0-9]*)$/;

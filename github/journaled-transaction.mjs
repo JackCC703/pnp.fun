@@ -38,7 +38,7 @@ function sameIntent(saved, expected) {
 export async function journaledTransaction({
   client, address, sender, method, args, independent = false, transactions, stage, save, recoverOnly = false,
   staleIntentAt, now = Date.now, wait, notBefore, timing, acceptAccepted = false, receiptForm, deferPendingRegistration = false,
-  trackPendingMerge = false, deferPendingMerge = false,
+  trackPendingMerge = false, deferPendingMerge = false, writer,
 }) {
   if (typeof address !== 'string' || !ADDRESS.test(address) ||
       typeof sender !== 'string' || !ADDRESS.test(sender) ||
@@ -224,31 +224,50 @@ export async function journaledTransaction({
         }
         mark('intentSavedAt');
       }
-      let hash;
-      const call = { address, functionName: method, args: stableArgs, leaderOnly: false };
-      try {
-        if (client.writeContractWithIntent) {
-          // The local Studio signer invokes this after fee, gas and nonce reads.
-          hash = await client.writeContractWithIntent(call, saveBeforeSigning);
-        } else {
-          await saveBeforeSigning();
-          hash = await client.writeContract(call);
+      async function broadcast(reserve) {
+        let hash;
+        const call = { address, functionName: method, args: stableArgs, leaderOnly: false };
+        try {
+          if (client.writeContractWithIntent) {
+            // Hold the writer across nonce lookup, durable intent, broadcast and durable hash.
+            hash = await client.writeContractWithIntent(call, async meta => {
+              reserve?.(meta?.nonce);
+              const fresh = !entry;
+              await saveBeforeSigning(meta);
+              if (writer?.stopped) {
+                // The SDK has not signed. Undo only this new intent. An older
+                // replacement journal must survive until it is reconciled.
+                if (fresh) {
+                  delete transactions[stage];
+                  entry = undefined;
+                  await save();
+                }
+                throw Object.assign(Error('Worker stopped before signing the saved intent'), {fatal:true});
+              }
+            });
+          } else {
+            if (reserve) throw Error('Concurrent signer must journal its nonce before signing');
+            await saveBeforeSigning();
+            hash = await client.writeContract(call);
+          }
+        } catch (error) {
+          const transportFailure = studioEnvelopeFailure(error);
+          if (transportFailure) {
+            remember({ transportFailure });
+            await save();
+          }
+          throw error;
         }
-      } catch (error) {
-        const transportFailure = studioEnvelopeFailure(error);
-        if (transportFailure) {
-          remember({ transportFailure });
-          await save();
+        if (typeof hash !== 'string' || !HASH.test(hash)) {
+          throw Error(`Broadcast for journal stage ${stage} did not return a valid transaction hash`);
         }
-        throw error;
+        mark('broadcastAt');
+        remember({ hash });
+        await save();
+        mark('sentAt');
       }
-      if (typeof hash !== 'string' || !HASH.test(hash)) {
-        throw Error(`Broadcast for journal stage ${stage} did not return a valid transaction hash`);
-      }
-      mark('broadcastAt');
-      remember({ hash });
-      await save();
-      mark('sentAt');
+      if (writer) await writer.broadcast(sender, broadcast);
+      else await broadcast();
     }
 
     // The journal stores copies of receipts, so resume verifies the native transaction again.

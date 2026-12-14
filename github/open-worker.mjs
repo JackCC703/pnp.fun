@@ -481,7 +481,7 @@ function ownsOpenMerge(report,approved,pr){
  * therefore never merged into the canonical branch.
  */
 export async function runOpenV6Decision({id,report,claim,native,tx,recordState,waitWindow,github,expireIfStale,mergeAccepted,reconcileImpact,
- initialRecord,deferWindow=false,resumeMerge=false,now=Date.now,beforeAdjudicate,settle}){
+ initialRecord,deferWindow=false,resumeMerge=false,now=Date.now,beforeAdjudicate,settle,startOnly=false}){
  const witness=report.evidenceJSON;
  let record=initialRecord??await recordState();
  // `settle` is set when this pass may hold results that Studio has ACCEPTED and not yet
@@ -502,10 +502,11 @@ export async function runOpenV6Decision({id,report,claim,native,tx,recordState,w
   // window runs. A later pass under the same lock resumes here and merges or finalizes;
   // the contract accepts confirm_merge and finalize at any time after the deadline.
   const remainingMs=Number(record.deadline)*1000+WINDOW_MARGIN_MS-now();
-  if(deferWindow===true&&Number.isFinite(remainingMs)&&remainingMs>WINDOW_DEFER_MIN_MS)
+  if(deferWindow===true&&Number.isFinite(remainingMs)&&(startOnly||remainingMs>WINDOW_DEFER_MIN_MS))
    return {record,rejected:false,deferred:false,windowDeferred:true};
   if(settle&&await settle())record=await recordState();
  }
+ if(startOnly)throw Error('Concurrent start requires a provisional review. Resume with the settlement worker.');
  if(record.status==='provisional'){
   await waitWindow(record);
   record=await recordState();
@@ -613,8 +614,10 @@ const execVerifier=promisify(execFile);
  * otherwise run the pinned verifier. A cached ratchet attestation is re-checked
  * against the live frontier because another rung may have merged meanwhile.
  */
-export async function preverifiedOrRun({problem,candidate,authorId,github,native,evidenceKind,run,fetchPreverify=fetchVerifiedPreverifyArtifact,env=process.env,expectRejection=false}){
+export async function preverifiedOrRun({problem,candidate,authorId,github,native,evidenceKind,run,fetchPreverify=fetchVerifiedPreverifyArtifact,env=process.env,expectRejection=false,expectedProof}){
  const cached=await fetchPreverify({github,problem,candidate,authorId});
+ if(expectedProof!==undefined&&(cached?.ok!==true||!cached.attestation?.evidence||digest(cached.attestation.evidence)!==expectedProof))
+  throw Object.assign(Error('Concurrent proof changed after selection. Resume with fresh evidence.'),{code:'RESEARCH_NETWORK'});
  // The pipeline started this claim beside open windows, without a conflict check, because
  // its signed result was a rejection. If that is no longer what the cache says, leave the
  // claim for a later pass instead of verifying or registering it now.
@@ -1339,6 +1342,9 @@ async function main(){
  // GitHub still holds it, else a fresh read. A refused write (another tool wrote the index
  // since) drops that base, reads afresh, applies this change again and retries once.
  async function updateIndex(apply){
+  return options.writer?options.writer.evidence(()=>commitIndex(apply)):commitIndex(apply);
+ }
+ async function commitIndex(apply){
   const key=typeof github.repository==='string'&&github.repository?github.repository+'#evidence':null;
   for(let retried=false;;retried=true){
    const last=key&&openIndexWrites.get(key);
@@ -1360,6 +1366,12 @@ async function main(){
  }
  const reportPath=`reports/${id}.json`;
  const savedReport=(await loadReport(reportPath))?.data;
+ const reservation=options.parallelStart;
+ if(reservation&&(!options.writer||options.pipeline!==true||d.protocolVersion!==6||rawRetryHash||candidate.recoveryOnly||
+    savedReport||reservation.id!==id||reservation.commentId!==commentId||reservation.createdAt!==createdAt||
+    reservation.author!==pr.user.id||reservation.wallet!==claim.wallet?.toLowerCase()||
+    !/^[a-f0-9]{64}$/.test(reservation.proof)))
+  throw Error('Concurrent claim reservation changed. Reselect under the executor lock.');
  // The substitute carries the same id, comment time and signed envelope as the comment's claim.
  candidate=await releaseOnlyForFencedClaim({candidate,report:savedReport,retryHash:rawRetryHash,explicit:dispatchedCommentId(env)===commentId,
   selectRelease:()=>selectOpenRecoveryClaim({github,problem,commentId,readEvidence:async file=>(await getFile(file))?.data})});
@@ -1464,7 +1476,7 @@ async function main(){
   const early=!final&&(earlyMerge||accepted.early(method));
   try{
    const result=await transact({
-    client,address:d.contract,sender:client===verifier?d.verifier:d.executor,method,args,
+    client,address:d.contract,sender:client===verifier?d.verifier:d.executor,method,args,writer:options.writer,
     independent:['adjudicate','review_impact'].includes(method),recoverOnly,transactions:report.transactions,stage,save:saveTransaction,receiptForm,
     retryHash:method==='adjudicate'&&!recoverOnly?requestedRetry:undefined,staleIntentAt:priorUpdatedAt,
     deferPendingRegistration:method==='register'&&Boolean(report.registrationPendingSince),
@@ -1606,7 +1618,7 @@ async function main(){
   // expireIfStale verifies ancestry and path uniqueness; GitHub's PR base may already show a newer canonical head.
   if(await expireIfStale(pr)||pr.merged!==false)throw Error('PR changed; rebase and sign a new claim');
   return preverifiedOrRun({problem,candidate,authorId:pr.user.id,github,native,env,expectRejection:options.expectPreverifyRejection===true,
-   evidenceKind:report.evidenceKind,run:()=>verifierRun(problem,candidate,protocolRoot,env)});
+   expectedProof:reservation?.proof,evidenceKind:report.evidenceKind,run:()=>verifierRun(problem,candidate,protocolRoot,env)});
  }
  async function processPrimary(){
   const attestation=report.attestation||await serviceStep('isolated proof verification',freshClaim);
@@ -1702,6 +1714,7 @@ async function main(){
     return executeDecision({id,chain,github,evidenceCheck:'open-mathematics/evidence',journal:mergeJournal});
    };
    const outcome=await runOpenV6Decision({id,report,claim,native,tx:executorTx,initialRecord:record,recordState,waitWindow,github,expireIfStale,mergeAccepted,
+    startOnly:Boolean(reservation),
     deferWindow:pipeline,resumeMerge,beforeAdjudicate:noteInFlightAtAdjudication,settle:()=>accepted.settle(),
     reconcileImpact:current=>reconcileOpenImpact({id,record:current,report,native,waitWindow,recordState,save,tx:executorTx,witness:report.evidenceJSON,deferWindow:!impactResumeOnly})});
    record=outcome.record;
@@ -1834,7 +1847,8 @@ async function main(){
  // Settle other merged contributions whose impact window already elapsed.
  // Best effort only: a drain hiccup must never fail the primary claim.
  try{
-  const drained=await drainElapsedCreditedImpacts({github,problem,native,executor,getFile,loadReport,putFile,updateIndex,skipId:id,env,
+  const drained=reservation?[]:await drainElapsedCreditedImpacts({github,problem,native,executor,getFile,loadReport,putFile,updateIndex,skipId:id,env,
+   transact:args=>journaledTransaction({...args,writer:options.writer}),
    runUrl:`https://github.com/${d.repository}/actions/runs/${env.GITHUB_RUN_ID}`});
   if(drained.length)console.log('Settled deferred impact reserves:',drained.join(', '));
  }catch(error){console.warn('Could not drain elapsed impact windows:',safeError(error));}

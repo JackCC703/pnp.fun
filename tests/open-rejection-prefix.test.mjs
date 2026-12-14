@@ -494,3 +494,44 @@ test('a signed failure from a preceding policy stays on the ordinary path',async
   readEvidence:async()=>null,fetchPreverify:async()=>rejection});
  assert.deepEqual(result,{needs_lean:false,needs_ratchet:false});
 });
+
+test('a signed failure between independent proofs does not wait for the first review receipt',async()=>{
+ const q=await queue(),events=[];
+ let firstInFlight=false;
+ q.options.github.pr=async n=>q.prs[n-1];
+ const plan=q.options.planBuild;
+ const result=await q.run({env:{OPEN_WORKER_CONCURRENCY:'8'},maxClaims:3,
+  planBuild:args=>args.selected.commentId===2?plan(args):{needs_lean:false},
+  claimKeys:async({selected})=>({id:selected.id,pr:selected.claim.pr,known:true,author:selected.commentId,
+   wallet:'0x'+String(selected.commentId).repeat(40),proof:digest(selected.id),paths:[selected.claim.submission_path],
+   dependencies:[],ratchet:null,content:[]}),
+  executeClaim:async args=>{
+   const {candidate,commentId,parallelStart}=args;
+   if(!candidate){
+    q.index.entries=q.index.entries.filter(e=>e.commentId!==commentId);
+    events.push('settle '+commentId);
+    return;
+   }
+   if(args.isolatedRejection){
+    assert.equal(parallelStart,undefined);
+    events.push(firstInFlight?'early failure':'late failure');
+    return q.options.executeClaim(args);
+   }
+   assert.ok(parallelStart);
+   events.push('start '+commentId);
+   if(commentId===1){
+    firstInFlight=true;
+    await new Promise(resolve=>setImmediate(resolve));
+    firstInFlight=false;
+    events.push('first receipt');
+   }
+   const entry={...scope,id:candidate.id,commentId,needsResume:true,status:'provisional'};
+   q.index.entries.push(entry);
+   q.reports.set('reports/'+entry.id+'.json',{...entry,record:{deadline:300},
+    claim:{claim:candidate.claim},attestation:{evidence:{github_author_id:commentId}}});
+   return {id:entry.id,commentId,windowDeferred:true};
+  }});
+ assert.deepEqual(result.processedIds,[1,2,3]);
+ assert.deepEqual(events.slice(0,4),['start 1','early failure','start 3','first receipt']);
+ assert.deepEqual(q.events,['invalid:2']);
+});
