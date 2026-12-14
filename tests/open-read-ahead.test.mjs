@@ -176,3 +176,26 @@ for(const arrived of [false,true])test('foreground after a read-ahead miss share
  assert.deepEqual(result.processedIds,[1,3]);
  assert.deepEqual(downloads,arrived?['c3','c3']:['c3']);
 });
+
+test('a fresh scan inherits only completed signed results without extending their lifetime',async()=>{
+ let clock=10,resolve;
+ const options={now:()=>clock,limitMs:5_000,onUse(){}};
+ const first=stepReadMemo({...options,since:clock});
+ const read=(cache,key,value)=>cache.read(key,()=>value,{ahead:true,keep:Boolean});
+ const pending=read(first,'verified:pending',new Promise(r=>resolve=r));
+ await read(first,'verified:exact','signed');
+ await read(first,'verified:missing',null);
+ await read(first,'pull-page:one','stale');
+ await read(first,'comments:1','stale');
+ clock+=30_000;
+ const second=stepReadMemo({...options,since:clock,previous:first});
+ first.drop();
+ resolve('late');
+ await pending;
+ for(const key of ['verified:pending','verified:missing','pull-page:one','comments:1','verified:repost'])
+  assert.equal(await read(second,key,'fresh'),'fresh',key);
+ assert.equal(await read(second,'verified:exact','wrong'),'signed');
+ clock=300_010;
+ assert.equal(await read(second,'verified:exact','rechecked'),'rechecked');
+ second.drop();
+});

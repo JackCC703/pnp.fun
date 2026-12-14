@@ -25,8 +25,14 @@ export function readOnlyQueueGitHub(client,check=()=>{}){
 const stopped=Symbol('read-ahead stopped');
 const keepAll=()=>true;
 const maxAgeMs=5*60_000;
-export function stepReadMemo({since,now,limitMs,onUse,onTimeout}){
+// A successor can inherit completed authenticated results only. Pages, pending
+// requests, negative lookups and all mutable eligibility stay in the old scan.
+const verifiedEntries=new WeakMap();
+export function stepReadMemo({since,now,limitMs,onUse,onTimeout,previous}){
  const entries=new Map();
+ if(previous?.active)for(const [key,entry] of verifiedEntries.get(previous)??[]){
+  if(entry.verified&&entry.at<=since&&since-entry.at<maxAgeMs)entries.set(key,entry);
+ }
  let active=true,used=false,wake;
  const cancelled=new Promise(resolve=>{wake=resolve;});
  function drop(){
@@ -44,14 +50,17 @@ export function stepReadMemo({since,now,limitMs,onUse,onTimeout}){
   if(ahead)check();
   const at=now();
   let entry=entries.get(key);
-  if(entry&&(entry.at<since||at-entry.at>=maxAgeMs)){entries.delete(key);entry=null;}
+  if(entry&&((entry.at<since&&!entry.verified)||at-entry.at>=maxAgeMs)){entries.delete(key);entry=null;}
   if(!entry){
    if(!ahead)return load();
    const promise=Promise.resolve(load());
    entry={at,promise};
    entries.set(key,entry);
    const forget=()=>{if(entries.get(key)===entry)entries.delete(key);};
-   promise.then(value=>{if(!keep(value))forget();},forget);
+   promise.then(value=>{
+    if(!keep(value))forget();
+    else if(key.startsWith('verified:')&&value&&at>=since)entry.verified=true;
+   },forget);
   }
   if(ahead)return entry.promise;
   // A request can still be in flight when its snapshot ages out.
@@ -67,5 +76,7 @@ export function stepReadMemo({since,now,limitMs,onUse,onTimeout}){
   finally{clearTimeout(expiry);}
   return load();
  }
- return {read,check,drop,get active(){return active;},get used(){return used;}};
+ const memo={read,check,drop,get active(){return active;},get used(){return used;}};
+ verifiedEntries.set(memo,entries);
+ return memo;
 }

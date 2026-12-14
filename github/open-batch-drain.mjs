@@ -701,8 +701,8 @@ export async function drainOpenClaimPipeline({
   // A page embeds mutable draft flags and inline comments. Following a
   // second step, restart discovery from page one, including REST fallbacks.
   // Never let an earlier cursor or skip hide a newly eligible predecessor.
-  const refresh=!ahead&&cache.crossedStep;
-  const read=(key,load,keep)=>refresh&&!key.startsWith('verified:')?load():
+  const refresh=!ahead&&(cache.crossedStep||cache.renewed);
+  const read=(key,load,keep)=>refresh&&cache.crossedStep&&!key.startsWith('verified:')?load():
    cache.read(key,load,{ahead,keep});
   const steppedPR=stepped.claim?.pr??stepped.pr;
   const view=Object.freeze({...client,pr:n=>refresh||n===steppedPR?client.pr(n):read(`pr:${n}`,()=>client.pr(n))});
@@ -763,18 +763,20 @@ export async function drainOpenClaimPipeline({
   if(full&&(!continuous||maxDepth===1||!listing||!flight.some(f=>f.dueAt<=since+PIPELINE_MERGE_ALLOWANCE_MS)))return dropMemo();
   // Share only authenticated artifacts across steps, leaving a merge allowance
   // before the five-minute read expiry. All entries retain their original age.
-  if(continuous&&settling&&memo?.active&&since-memo.since<PIPELINE_MERGE_ALLOWANCE_MS){
-   memo.crossedStep=true;
-   memo.reserveDepth=Math.max(memo.reserveDepth,flight.length);
+  const previous=continuous&&settling&&memo?.active&&since-memo.since<PIPELINE_MERGE_ALLOWANCE_MS?memo:null;
+  if(moreDue){
+   if(!previous)return dropMemo();
+   previous.crossedStep=true;
+   previous.reserveDepth=Math.max(previous.reserveDepth,flight.length);
    return;
   }
+  // Start fresh at page one DURING the last merge, even if warming found
+  // no candidates. An earlier scan cannot supply a cursor or inline comment.
+  const cache=stepReadMemo({since,now,previous,limitMs:readAheadLimitMs,onTimeout:()=>log.warn('Pipeline: read-ahead failed: step time limit reached.'),onUse:()=>log.log('Pipeline: used read-ahead.')});
   dropMemo();
-  // With no warm prefix there is nothing to carry across these settlements.
-  // Leave the only queue scan to the last merge, as in single-step mode.
-  if(moreDue)return;
-  const cache=stepReadMemo({since,now,limitMs:readAheadLimitMs,onTimeout:()=>log.warn('Pipeline: read-ahead failed: step time limit reached.'),onUse:()=>log.log('Pipeline: used read-ahead.')});
   memo=cache;
   cache.crossedStep=full;
+  cache.renewed=Boolean(previous);
   cache.since=since;
   cache.reserveDepth=Math.max(depth,flight.length);
   cache.stepped=item;
@@ -789,9 +791,9 @@ export async function drainOpenClaimPipeline({
     // Warm exact artifacts only from already loaded rows with inline comments.
     // This array cannot extend the previous cursor or reach admission.
     const rows=listing.loadedPrefix?await listing.loadedPrefix():await listing;
-    if(!Array.isArray(rows))return;
+    if(!Array.isArray(rows))return cache.drop();
     reads.hints=rows.filter(row=>Array.isArray(row._inlineComments));
-    if(!reads.hints.length)return;
+    if(!reads.hints.length)return cache.drop();
    }
    return nextStartable(flight,state,reads,true);
   }).catch(error=>{

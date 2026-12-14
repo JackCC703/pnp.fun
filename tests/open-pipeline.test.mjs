@@ -1807,9 +1807,9 @@ test('consecutive settlements retain exact verified artifacts but refresh the fu
  });
  assert.deepEqual(w.order(),['start c3','merge c1','merge c2','start c6','merge c3','merge c6']);
  assert.deepEqual(result.processedIds,[102,105]);
- assert.deepEqual(listings,[['initial',null],['after-101',null]]);
- assert.deepEqual(plans,['during-102','after-101']);
- assert.deepEqual(prs.map(p=>p[0]),['during-102','after-101']);
+ assert.deepEqual(listings,[['initial',null],['during-101',null]]);
+ assert.deepEqual(plans,['during-102','during-101','after-101']);
+ assert.deepEqual(prs.map(p=>p[0]),['during-102','during-101','after-101']);
  assert.deepEqual(downloads,['during-102']);
  assert.deepEqual(scans,['after-101']);
 });

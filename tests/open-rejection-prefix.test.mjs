@@ -190,7 +190,7 @@ test('preparing at full depth reads only loaded rows, then rediscovers the older
    if(commentId===101)q.nodes[1].isDraft=q.prs[1].draft=false;
   }});
  assert.deepEqual(result.processedIds,[1,2]);
- assert.deepEqual(prepared,[3,2]);
+ assert.deepEqual(prepared,[3,2,2]);
  assert.equal(q.state.scans,2,'two admissions, one fresh listing each');
 });
 
