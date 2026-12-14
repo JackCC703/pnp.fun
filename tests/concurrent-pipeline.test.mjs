@@ -191,3 +191,30 @@ for(const failure of ['wallet checkpoint','lost broadcast reply','saved hash'])
   assert.deepEqual(writes,['register']);
   assert.equal(q.reports.get(file).transactions.register.receipt?.hash,hash);
  });
+
+test('a completed merge attempt keeps its keys without disabling discovery behind another author',async()=>{
+ const q=setup(19,{slots:2});
+ for(let i=2;i<17;i++)q.proof[i].github_author_id=2;
+ q.proof[17].github_author_id=1; // still conflicts with the earlier provisional
+ q.publish(q.claims[0],1);
+ q.publish(q.claims[1],300);
+ q.advance(5000);
+ const attempts=[];
+ await q.run({maxClaims:1,budgetMs:120*60_000,idleMs:0,executeClaim:async args=>{
+  attempts.push([args.candidate?'start':'merge',args.commentId,q.options.now()]);
+  if(args.commentId===1)return {id:'c1',commentId:1,status:'provisional',deferred:true};
+  return q.options.executeClaim(args);
+ }});
+ assert.deepEqual(attempts.slice(0,2),[['merge',1,5000],['start',19,5000]]);
+});
+
+test('one live review can overlap a start after fifteen conflicts on its author',async()=>{
+ const q=setup(17,{slots:2});
+ for(let i=1;i<16;i++)q.proof[i].github_author_id=1;
+ // An ordinary start yields to the next tick. Discovery must reach 17
+ // before the first review publishes a window.
+ await q.run({maxClaims:2,budgetMs:120*60_000,idleMs:0});
+ assert.deepEqual(q.events.slice(0,2),['start 1','start 17']);
+ assert.equal(q.peak(),2);
+ assert.equal(q.writers.size,1);
+});

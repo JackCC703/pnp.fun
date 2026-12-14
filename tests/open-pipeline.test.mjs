@@ -915,6 +915,60 @@ test('conflict holds are bounded at six per scan when no claim waits on pre-veri
  assert.equal(atFirstWait-atStart,6);
 });
 
+test('a long foreground scan passes fifteen conflicts without two rescan sleeps and keeps every held key',async()=>{
+ for(const chain of [false,true]){
+  const prefix=Array.from({length:16},()=>({author:1}));
+  prefix[6].ratchet='shared';
+  const w=world([...prefix,...(chain?[{ratchet:'shared'},{dependencies:['c17']}]:[]),{}],{inFlight:[[0,WINDOW]]});
+  const reads=[];
+  await drainOpenClaimPipeline({...w.options,budgetMs:120*MIN,maxClaims:1,selectClaim:async args=>{
+   const next=await w.options.selectClaim(args);
+   reads.push(next.id);
+   return next;
+  }});
+  assert.deepEqual(reads,w.claims.slice(1).map(c=>c.id));
+  assert.deepEqual(w.events[0],['start',chain?'c19':'c17',0,1]);
+  assert.equal(w.events[1][1],'c1');
+  assert.equal(w.events[1][2],WINDOW+1500);
+ }
+});
+
+test('the wider long scan is capped and excludes unknown conflicts and near settlements',async()=>{
+ for(const [unknown,due,limit] of [[false,WINDOW,18],[true,WINDOW,6],[false,MIN,6]]){
+  const rows=Array.from({length:25},()=>({author:1}));
+  rows[4].unknownEvidence=unknown;
+  const w=world(rows,{inFlight:[[0,due]]});
+  let probes=0,firstWait;
+  await drainOpenClaimPipeline({...w.options,budgetMs:120*MIN,maxClaims:1,
+   selectClaim:args=>{probes++;return w.options.selectClaim(args);},
+   wait:ms=>{firstWait??=probes;return w.options.wait(ms);}});
+  assert.equal(firstWait,limit);
+ }
+});
+
+for(const boundary of ['quota','settlement'])test('extended selection yields to '+boundary+' and reselects from live state',async()=>{
+ const w=world([...Array.from({length:7},()=>({author:1})),{},{}],{inFlight:[[0,WINDOW]]});
+ let crossed=false;
+ const github={coreQuota:()=>({resource:'core',limit:5000,remaining:crossed&&boundary==='quota'?340:5000,reset:30})};
+ await drainOpenClaimPipeline({...w.options,github,budgetMs:120*MIN,maxClaims:1,selectClaim:async args=>{
+  const next=await w.options.selectClaim(args);
+  if(!crossed&&next?.id==='c8'){
+   crossed=true;
+   w.claims[7].done=true;
+   if(boundary==='settlement'){
+    for(const c of w.claims.slice(1,7))c.done=true;
+    await w.options.wait(WINDOW+1500);
+   }
+   args.checkBudget();
+   assert.fail('must yield before another candidate read');
+  }
+  return next;
+ }});
+ assert.equal(crossed,true);
+ if(boundary==='quota')assert.deepEqual(w.events[0],['start','c9',32_000,1]);
+ else assert.deepEqual(w.order(),['merge c1','start c9','merge c9']);
+});
+
 test('eight pre-verification holds end the scan without needs-docker',async()=>{
  const ids=Array.from({length:10},(_,i)=>'c'+(i+1));
  const w=preverifyWorld(ids.map(()=>({})),{docker:ids,pending:ids});
@@ -1946,4 +2000,41 @@ test('speculative GET stops at the GitHub reserve while the single writer finish
  assert.deepEqual(w.order(),['start c1','start c2']);
  assert.equal(out.stopReason,'batch-limit');
  assert.ok(w.events[1][2]>=5*MIN+2000);
+});
+
+for(const reason of ['time','missing inline comments'])test('extended conflicts yield on '+reason+' before another plan',async()=>{
+ const w=world([...Array.from({length:7},()=>({author:1})),{}],{inFlight:[[0,WINDOW]]});
+ let crossed=false,resumed=false;
+ await drainOpenClaimPipeline({...w.options,budgetMs:120*MIN,maxClaims:1,selectClaim:async args=>{
+  const next=await w.options.selectClaim(args);
+  if(next?.id!=='c8')return next;
+  if(crossed){resumed=true;return next;}
+  crossed=true;
+  if(reason==='time'){
+   await w.options.wait(MIN);
+   args.checkBudget();
+  }else await args.listComments({request:()=>assert.fail('no REST on extra probe')},{number:1},3);
+  assert.fail('extended probe must yield');
+ }});
+ assert.ok(crossed&&resumed);
+ assert.equal(w.events[0][1],'c8');
+});
+
+test('overlong comment threads are read once across conflict probes and refreshed on the next scan',async()=>{
+ const w=world([...Array.from({length:16},()=>({author:1})),{},{author:1}],{inFlight:[[0,WINDOW]]});
+ const row={number:77,_inlineComments:null},gets=[],observed=[];
+ const gh={request:async url=>{
+  gets.push(url);
+  return Array.from({length:100},(_,k)=>({id:gets.length*100+k}));
+ }};
+ await drainOpenClaimPipeline({...w.options,budgetMs:120*MIN,maxClaims:2,selectClaim:async args=>{
+  const rows=await args.listComments(gh,row,3);
+  assert.equal(rows.length,300);
+  observed.push(rows[0].id);
+  return w.options.selectClaim(args);
+ }});
+ assert.deepEqual(observed.slice(0,16),Array(16).fill(100));
+ assert.equal(observed[16],400);
+ assert.deepEqual(gets.slice(0,6),[1,2,3,1,2,3].map(p=>'/issues/77/comments?per_page=100&page='+p));
+ assert.equal(w.events[0][1],'c17');
 });

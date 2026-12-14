@@ -285,6 +285,9 @@ export const pipelineLongRun=budgetMs=>Number.isFinite(budgetMs)&&budgetMs>=PIPE
 /** Claims one job may start: 12, or one per five minutes of a long job's budget. */
 export const pipelineMaxClaims=budgetMs=>pipelineLongRun(budgetMs)?Math.max(PIPELINE_MAX_CLAIMS,Math.ceil(budgetMs/LONG_RUN_MS_PER_CLAIM)):PIPELINE_MAX_CLAIMS;
 const MAX_HOLDS_PER_SCAN=6;
+// In a long foreground pass, use the same listing for at most three
+// groups of known conflicts instead of sleeping a minute between groups.
+const LONG_CONFLICT_LIMIT=3*MAX_HOLDS_PER_SCAN;
 // How many claims one pass leaves waiting on pre-verification before it stops scanning.
 const MAX_PREVERIFY_WAITING=8;
 
@@ -622,12 +625,12 @@ export async function drainOpenClaimPipeline({
  // neither the flight nor any held claim, so claims that compete keep their queue order.
  // Queue scans start by PR age, which can surface a newer signature needing Docker
  // ahead of an older ready signature. A bounded look behind it preserves signed order.
- async function nextStartable(flight,state,reads,speculative=false,checkBudget){
+ async function nextStartable(flight,state,reads,speculative=false,checkBudget,deadline=Infinity){
   const {held,started,skipCommentIds,skipResumableIds,rejectedStarts,sweepWaitLogged,log}=state;
   const {github,readEvidence,intake,selectClaim,planBuild,claimKeys,preverifyPending,awaitingPreverify,sweepCanTake,listComments}=reads;
-  // One bounded scan can visit eight candidates. Fetch the queue listing once
-  // within it, including on a read-ahead miss. Keep live PR and result checks
-  // per candidate. Only isolated rejections may reuse this discovery.
+  // Fetch the queue listing once per bounded scan, including on a read-ahead
+  // miss. Keep live PR and result checks per candidate. Only isolated
+  // rejections may reuse this discovery.
   let listing;
   const listPulls=(gh,branch,pages)=>{
    if(speculative&&reads.hints)return reads.hints;
@@ -657,12 +660,45 @@ export async function drainOpenClaimPipeline({
   }
   let needsDocker;
   const skippedDocker=new Set(),selectedAuthors=new WeakMap();
+  const extend=long&&!speculative&&flightKeys.length&&flightKeys.every(key=>key?.known);
+  const limit=extend?LONG_CONFLICT_LIMIT:MAX_HOLDS_PER_SCAN;
+  // Keep the keys of already-attempted windows, but only actionable
+  // settlements take time from this pass. Spend at most one rescan interval.
+  let stopAt=deadline-PIPELINE_MERGE_ALLOWANCE_MS;
+  const atReserve=()=>halted||!starting||writer?.stopped||now()>=stopAt||
+   remaining()<=startReserveMs||reserveUntil(flight.length+running.size)||
+   [...running.values()].some(job=>job.finished);
+  const stopProbe=Error('Conflict probe reached its reserve');
+  const probeBudget=()=>{checkBudget?.();if(atReserve())throw stopProbe;};
+  // Large PRs lack inline comments. Keep their bounded REST pages on
+  // the same footing as inline comments, for this listing only. A new
+  // scan, including after any write, gets a new map. Do not retain a
+  // whole REST fallback or issue new comment GETs on the extra probes.
+  const commentRows=new Map();
+  const comments=async(gh,item,pages,extra=false)=>{
+   if(extra)probeBudget();
+   if(Array.isArray(item?._inlineComments))return item._inlineComments;
+   if(commentRows.has(item))return commentRows.get(item);
+   if(extra)throw stopProbe;
+   const rows=await (listComments??pullRequestComments)(gh,item,pages);
+   if(Array.isArray(rows)&&commentRows.size<16)commentRows.set(item,rows);
+   return rows;
+  };
+  const existingComments=(gh,item,pages)=>comments(gh,item,pages,true);
   // Docker barriers are local to this scan, so fresh evidence can clear them on the next one.
-  for(let conflictHolds=0;conflictHolds<MAX_HOLDS_PER_SCAN&&preverifyHolds().length+skippedDocker.size<MAX_PREVERIFY_WAITING;){
+  for(let conflictHolds=0;conflictHolds<limit&&preverifyHolds().length+skippedDocker.size<MAX_PREVERIFY_WAITING;){
    checkBudget?.();
-   const selected=await selectClaim({github,problem,eventName:'schedule',event:{},readEvidence,intake,listPulls,listComments,selectedAuthors,
-    excludeCommentIds:new Set([...started,...flight.map(item=>item.commentId),...held.keys(),...skippedDocker]),skipCommentIds,skipResumableIds,checkBudget});
+   const extra=conflictHolds>=MAX_HOLDS_PER_SCAN;
+   if(conflictHolds===MAX_HOLDS_PER_SCAN)stopAt=Math.min(stopAt,now()+PIPELINE_RESCAN_MS);
+   if(extra&&(atReserve()||skippedDocker.size||[...held.values()].some(k=>!k.known||k.savedStatus||k.behindPreverify)))break;
+   let selected;
+   try{
+    selected=await selectClaim({github,problem,eventName:'schedule',event:{},readEvidence,intake,listPulls,listComments:extra?existingComments:comments,selectedAuthors,
+     excludeCommentIds:new Set([...started,...flight.map(item=>item.commentId),...held.keys(),...skippedDocker]),skipCommentIds,skipResumableIds,
+     checkBudget:extra?probeBudget:checkBudget});
+   }catch(error){if(error===stopProbe)break;throw error;}
    checkBudget?.();
+   if(extra&&atReserve())break;
    if(!selected||skippedDocker.has(selected.commentId))break;
    if(!positiveId(selected.commentId)||started.has(selected.commentId)){
     state.stop('already-processed');
@@ -674,8 +710,10 @@ export async function drainOpenClaimPipeline({
    // run ending in between has already uploaded its result.
    const running=!speculative&&await preverifyPending(selected);
    checkBudget?.();
+   if(extra&&atReserve())break;
    const plan=await planBuild({github,problem,selected,readEvidence,isolatedRejections:true,selectedAuthors});
    checkBudget?.();
+   if(extra&&atReserve())break;
    if(needsDockerPlan(plan)){
     // A real pre-verification hold drops the memo. Leave the live sweep
     // probe and the look behind this barrier to the foreground scan.
@@ -695,6 +733,7 @@ export async function drainOpenClaimPipeline({
     // A sweep that has just taken it is a run that is going, whatever the run list said.
     const behind=long&&[...held.values()].some(item=>item.preverifyPending&&!signedBefore(selected,item));
     let sweep=behind?null:long?await sweepState(selected):null;
+    if(extra&&atReserve())break;
     if(sweep==='open'){
      if(!sweepDeadlines.has(selected.commentId))sweepDeadlines.set(selected.commentId,now()+PIPELINE_RESCAN_MS);
      if(now()>=sweepDeadlines.get(selected.commentId))sweep=null;
@@ -725,6 +764,7 @@ export async function drainOpenClaimPipeline({
    if(!writer&&!flight.length&&!ahead&&!behindDocker)return {selected};
    const keys=await claimKeys({github,problem,selected,readEvidence,selectedAuthors});
    checkBudget?.();
+   if(extra&&atReserve())break;
    if(!flight.length&&!ahead&&!behindDocker&&keys.savedStatus==='credited')return {selected};
    // The verifier already signed a rejection for this claim. Refusing it is one short
    // step that registers nothing, so it waits for no window and holds back no later claim.
@@ -1031,7 +1071,7 @@ export async function drainOpenClaimPipeline({
    let choice;
    try{
     choice=prefix?await nextRejection(flight,prefix,checkBudget,foreground.readEvidence):
-     await nextStartable(flight,scanState,cache?.active?memoReads(cache,false,cache.stepped,foreground):foreground,false,checkBudget);
+     await nextStartable(flight,scanState,cache?.active?memoReads(cache,false,cache.stepped,foreground):foreground,false,checkBudget,deadline);
     checkBudget?.();
    }catch(error){
     if(error!==dueNow)throw error;
