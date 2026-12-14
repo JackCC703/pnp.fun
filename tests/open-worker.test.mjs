@@ -171,6 +171,7 @@ test('open admission checks the exact native configuration and chain without a g
  };
  assert.equal((await requireOpenNative(problem,client)).policy,problem.policyHash);
  await assert.rejects(requireOpenNative(problem,{...client,getChainId:async()=>61500}),/Wrong native chain/);
+ await assert.rejects(requireOpenNative(problem,{...client,getChainId:async()=>{throw Error('Service temporarily unavailable');}}),{code:'STUDIO_READ_BUSY'});
  await assert.rejects(requireOpenNative(problem,{...client,readContract:async()=>({...config,policy:hash('e')})}),/configuration.*mismatch/);
  await assert.rejects(requireOpenNative(problem,{...client,readContract:async()=>({...config,minimum_account_age_days:31n})}),/configuration.*mismatch/);
 });
@@ -435,6 +436,8 @@ test('an imported credited proof remains reusable only with native-bound predece
  assert.deepEqual(calls,[A]);assert.deepEqual(resolved.artifacts.map(item=>item.id),[A]);
  assert.deepEqual(resolved.artifacts[0].bytes,prior.bytes);assert.deepEqual(prior.record,original);
  const noGit={commit:()=>assert.fail('Unbound records must not resolve Git objects')};
+ const busy=Object.assign(Error('Studio read temporarily unavailable'),{code:'STUDIO_READ_BUSY'});
+ await assert.rejects(resolveOpenDependencies({...input,github:noGit,readInheritance:async()=>{throw busy;}}),error=>error===busy);
  for(const altered of [undefined,{inherited:false},{...provenance,predecessor:address('f')},
   {...provenance,snapshot_hash:hash('f')},{...provenance,record_hash:hash('f')},
   {...provenance,original_record_hash:'bad'},{...provenance,extra:true}]){
@@ -791,6 +794,14 @@ test('isolated verification leaves the worker event loop available for network I
  assert.equal(responsive,true);
  fs.writeFileSync(script,"console.error('fetch failed');process.exitCode=1;");
  await assert.rejects(verifierRun(problem,candidate,root),{code:'RESEARCH_NETWORK'});
+ fs.writeFileSync(script,"console.error('SDK RPC error');console.error('Studio read temporarily unavailable');process.exitCode=75;");
+ await assert.rejects(verifierRun(problem,candidate,root),error=>{
+  assert.equal(error.code,'STUDIO_READ_BUSY');
+  assert.equal(openClaimFailureOutcome({transactions:{}},error).status,'verifying');
+  return true;
+ });
+ fs.writeFileSync(script,"console.error('Studio read temporarily unavailable');process.exitCode=1;");
+ await assert.rejects(verifierRun(problem,candidate,root),/Proof verifier rejected/);
  fs.writeFileSync(script,"console.error('Isolated verifier rejected: Proof reference reduction budget exceeded');process.exitCode=1;");
  await assert.rejects(verifierRun(problem,candidate,root),/Proof verifier rejected: Isolated verifier rejected: Proof reference reduction budget exceeded/);
  fs.writeFileSync(script,"console.error('Isolated verifier rejected: Isolated stage rejected input: Proof reference reduction budget exceeded');process.exitCode=1;");

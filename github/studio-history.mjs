@@ -1,3 +1,4 @@
+import { busyRead, studioRead } from './studio-overload.mjs';
 import { boundedJSON } from '../src/bounded-json.mjs';
 
 const endpoint = 'https://explorer-studio.genlayer.com/api/transactions';
@@ -16,9 +17,10 @@ export async function fetchHistoryPage({ address, sender, page, limit }) {
   });
   if (!response.ok) {
     await response.body?.cancel();
-    throw Error(`Studio history HTTP ${response.status}`);
+    const message = `Studio history HTTP ${response.status}`;
+    throw [502, 503, 504].includes(response.status) ? busyRead(message) : Error(message);
   }
-  return boundedJSON(response, pageBytes, 'Studio history');
+  return studioRead(() => boundedJSON(response, pageBytes, 'Studio history'));
 }
 
 export const MAX_HISTORY_SCAN_ROWS = 1000;

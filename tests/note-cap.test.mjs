@@ -232,7 +232,7 @@ test('a fatal third read stops the pool before any more ids are issued',async()=
  assert.deepEqual(issued,ids.slice(0,6));
 });
 
-test('six concurrent prior-record reads use the worker anonymous Studio pacer',async t=>{
+test('six concurrent prior-record reads share two slots and the anonymous Studio pacer',async t=>{
  const key='0x'+'12'.repeat(32),signer=privateKeyToAccount(key).address;
  const deployment={contract:'0x'+'a'.repeat(40),verifier:signer,executor:signer,chainId:61999,repository:'test/problem'};
  const {native}=createOpenOperatorClients(deployment,{VERIFIER_SIGNING_KEY:key,EXECUTOR_SIGNING_KEY:key});
@@ -252,6 +252,11 @@ test('six concurrent prior-record reads use the worker anonymous Studio pacer',a
  for(let i=0;i<6;i++){
   if(i)t.mock.timers.tick(3000);
   await new Promise(resolve=>setImmediate(resolve));
+  if(i>=2){
+   assert.equal(starts.length,i);
+   requests[i-2].resolve();
+   await new Promise(resolve=>setImmediate(resolve));
+  }
   assert.equal(starts.length,i+1);
  }
  assert.deepEqual(starts,[0,3000,6000,9000,12000,15000]);
