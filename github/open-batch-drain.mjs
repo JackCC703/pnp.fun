@@ -232,6 +232,8 @@ export const PIPELINE_MAX_DEPTH=3;
 // Reuse discovery only for a short run of isolated failures. The next
 // possible admission always starts again from a fresh FIFO listing.
 const REJECTION_PREFIX_LIMIT=4;
+// Keep a margin for the live recheck and publication of a signed failure.
+const REJECTION_SETTLE_MARGIN_MS=30_000;
 // In the busiest queues an ordinary start or settlement costs about
 // 100-150 REST calls, sometimes more. Leave room for the open windows.
 export function githubReserveUntil(quota,depth,now){
@@ -450,7 +452,7 @@ export async function drainOpenClaimPipeline({
  // Claims started beside open windows only because their signed result is a rejection.
  const rejectedStarts=new Set();
  let busy=false,starting=true,halted=false,stopReason,lastScanAt=-Infinity,scannedFlight='';
- let memo,dockerBlocker,rejectionPrefix;
+ let memo,dockerBlocker,rejectionPrefix,fullHints;
  const beforeDocker=keys=>!dockerBlocker||signedBefore(keys,dockerBlocker);
  const dropMemo=()=>{memo?.drop();memo=undefined;};
  const waitingOnPreverify=()=>[...held.values()].filter(keys=>keys.preverifyPending).length;
@@ -852,6 +854,7 @@ export async function drainOpenClaimPipeline({
   const due=toSettle.filter(item=>item.dueAt<=now()).sort((a,b)=>
    Number(a.creditFinalityDeferred)-Number(b.creditFinalityDeferred)||a.dueAt-b.dueAt||a.commentId-b.commentId)[0];
   if(due){
+   fullHints=undefined;
    rejectionPrefix=undefined;
    // The steps after the drain need the margin under the job timeout, so a merge pass
    // starts only with its allowance of budget left.
@@ -884,6 +887,7 @@ export async function drainOpenClaimPipeline({
   // reselect after waking instead of executing a stale candidate.
   const resetAt=starting&&reserveUntil(pending.length);
   if(resetAt){
+   fullHints=undefined;
    rejectionPrefix=undefined;
    dropMemo();
    const wakeAt=Math.min(resetAt,...pending.map(item=>item.dueAt));
@@ -906,17 +910,33 @@ export async function drainOpenClaimPipeline({
   }
   if(!starting)dropMemo();
   const canStart=starting&&depth<maxDepth;
+  // A full flight cannot admit another review. The previous scan can
+  // still point us at isolated signed failures that need no transaction.
+  // Spend no extra queue pages here. Never use these hints for admission.
+  if(fullHints){
+   const listing=fullHints;
+   fullHints=undefined;
+   if(starting&&depth===maxDepth&&pending.every(item=>item.dueAt>now()+REJECTION_SETTLE_MARGIN_MS)){
+    const rows=listing.loadedPrefix?await listing.loadedPrefix():await listing;
+    const inline=rows.filter(row=>Array.isArray(row._inlineComments));
+    if(inline.length)rejectionPrefix={listing:inline,count:0,until:now()+PIPELINE_RESCAN_MS,full:true};
+   }
+  }
+  if(rejectionPrefix&&now()>=rejectionPrefix.until)rejectionPrefix=undefined;
+  if(rejectionPrefix?.full&&(!starting||depth!==maxDepth||
+     pending.some(item=>item.dueAt<=now()+REJECTION_SETTLE_MARGIN_MS)))rejectionPrefix=undefined;
+  const failureOnly=rejectionPrefix?.full===true;
   // An idle long job looks again less often than a job that waits beside open windows.
   const scanEveryMs=long&&!pending.length?Math.max(rescanMs,idlePollMs):rescanMs;
-  if(canStart&&(signature!==scannedFlight||now()-lastScanAt>=scanEveryMs||now()>=nextSweepCheck())){
+  if(failureOnly||(canStart&&(signature!==scannedFlight||now()-lastScanAt>=scanEveryMs||now()>=nextSweepCheck()))){
    if(long&&now()-skipsSince>=skipRefreshMs)refreshSkips();
    const cache=memo;
-   const prefix=rejectionPrefix&&now()<rejectionPrefix.until?rejectionPrefix:null;
+   const prefix=rejectionPrefix;
    rejectionPrefix=undefined;
    // A busy scan can span several minutes. Yield at a read boundary as soon
    // as settlement is due, before the next PR, proof lookup or live start.
    // Never interrupt a journalled write or carry a selection over a merge.
-   const deadline=Math.min(...pending.map(item=>item.dueAt));
+   const deadline=Math.min(...pending.map(item=>item.dueAt))-(failureOnly?REJECTION_SETTLE_MARGIN_MS:0);
    const dueNow=Error('Settlement due during queue selection');
    const checkBudget=Number.isFinite(deadline)?()=>{if(now()>=deadline)throw dueNow;}:undefined;
    let choice;
@@ -928,7 +948,8 @@ export async function drainOpenClaimPipeline({
     if(error!==dueNow)throw error;
     if(choice?.selected)rejectedStarts.delete(choice.selected.commentId);
     lastScanAt=-Infinity;
-    log.log(`Pipeline: yielding selection for settlement, ${now()-deadline} ms past deadline.`);
+    log.log(failureOnly?'Pipeline: ending isolated failure checks before settlement.':
+     `Pipeline: yielding selection for settlement, ${now()-deadline} ms past deadline.`);
     continue;
    }finally{dropMemo();}
    if((prefix&&(!choice||now()>=prefix.until))||(choice?.discovery&&
@@ -956,6 +977,7 @@ export async function drainOpenClaimPipeline({
    }
    if(choice?.selected){
     const {selected,keys}=choice;
+    if(failureOnly)log.log('Pipeline: publishing isolated signed failure while all review slots are occupied.');
     started.add(selected.commentId);startedCount++;
     log.log(`Pipeline [${startedCount}/${maxClaims}]: starting claim comment ${selected.commentId} (${selected.id}) with ${pending.length} window(s) open.`);
     if(readAhead&&!choice.discovery){
@@ -966,6 +988,8 @@ export async function drainOpenClaimPipeline({
     const result=await step('start',selected,{commentId:selected.commentId,retryHash:selected.retryHash,candidate:selected,...(batchIntake?{intake:batchIntake}:{}),
      ...(choice.discovery?{isolatedRejection:selected,expectPreverifyRejection:true}:
       rejectedStarts.has(selected.commentId)?{expectPreverifyRejection:true}:{})});
+    if(long&&readAhead&&maxDepth>1&&depth+1===maxDepth&&startedCount<maxClaims&&
+       result?.windowDeferred===true&&!waitingOnPreverify())fullHints=choice.listing;
     if(choice.discovery&&!halted){
      if(result?.status!=='invalid')scanState.stop('rejection-changed');
      else if(choice.discovery.count<REJECTION_PREFIX_LIMIT&&now()<choice.discovery.until)

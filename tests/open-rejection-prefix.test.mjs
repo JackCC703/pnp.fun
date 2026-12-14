@@ -194,6 +194,83 @@ test('preparing at full depth reads only loaded rows, then rediscovers the older
  assert.equal(q.state.scans,2,'two admissions, one fresh listing each');
 });
 
+async function fillLastWindow({mode='failures',readAhead=true}={}){
+ const q=await queue(),times=[],logs=[];
+ q.options.github.request=async path=>{
+  if(path==='/git/ref/heads/research')return {object:{type:'commit',sha:base}};
+  if(/^\/pulls\/[1-6]$/.test(path))return structuredClone(q.prs[Number(path.at(-1))-1]);
+  throw Error('Unexpected request '+path);
+ };
+ function window(commentId,deadline){
+  const entry={...scope,id:'prior-'+commentId,commentId,needsResume:true,status:'provisional'};
+  q.index.entries.push(entry);
+  q.reports.set('reports/'+entry.id+'.json',{...entry,record:{deadline},
+   claim:{claim:{pr:commentId,submission_path:'research/submissions/prior-'+commentId+'.json'}},
+   attestation:{evidence:{github_author_id:commentId,artifact_path:'research/artifacts/prior-'+commentId+'.json'}}});
+ }
+ window(101,100);window(102,110);
+ let active=false;
+ const result=await q.run({readAhead,longRun:true,maxClaims:3,idleMs:0,
+  log:{log:l=>logs.push(l),warn:l=>{
+   if(mode!=='changed'||!l.includes('Unconfirmed isolated rejection'))assert.fail(l);
+  }},
+  planBuild:async args=>{
+   const id=args.selected.commentId;
+   if(id===1||mode==='pass'&&id===2)return {needs_lean:false};
+   if(mode==='slow'&&id===2&&q.state.clock===0)q.state.clock=80_000;
+   return q.options.planBuild(args);
+  },
+  claimKeys:async({selected})=>({id:selected.id,author:selected.commentId,known:true,ratchet:null,
+   dependencies:[],content:[],paths:[selected.claim.submission_path]}),
+  executeClaim:async args=>{
+   assert.equal(active,false);active=true;
+   times.push(q.state.clock);
+   const {candidate,commentId}=args;
+   try{
+    await new Promise(resolve=>setImmediate(resolve));
+    if(!candidate){
+     q.index.entries=q.index.entries.filter(entry=>entry.commentId!==commentId);
+     q.events.push('settle:'+commentId);
+     return;
+    }
+    if(commentId===1){
+     window(1,300);
+     q.events.push('start:1');
+     return {windowDeferred:true};
+    }
+    if(q.index.entries.length===3)assert.ok(args.isolatedRejection);
+    if(mode==='changed'&&commentId===2)return {status:'deferred'};
+    return await q.options.executeClaim(args);
+   }finally{active=false;}
+  }});
+ return {...q,times,result,logs};
+}
+
+test('a full long worker publishes isolated failures from one loaded page without opening a fourth window',async()=>{
+ const fast=await fillLastWindow();
+ const ordinary=await fillLastWindow({readAhead:false});
+ assert.deepEqual(fast.events,['start:1','invalid:2','invalid:3','settle:101','settle:102','settle:1']);
+ assert.deepEqual(fast.times.slice(0,4),[0,0,1000,101500]);
+ assert.equal(fast.state.scans,1);
+ assert.deepEqual(ordinary.events.slice(0,3),['start:1','settle:101','invalid:2']);
+ assert.equal(ordinary.times[2],101500);
+});
+
+test('while full, a possible pass or a slow proof lookup yields to settlement and fresh discovery',async()=>{
+ for(const mode of ['pass','slow']){
+  const q=await fillLastWindow({mode});
+  assert.deepEqual(q.events.slice(0,3),['start:1','settle:101',mode==='pass'?'regular:2':'invalid:2']);
+  assert.equal(q.times[1],101500);
+  assert.ok(q.state.scans>=2);
+ }
+});
+
+test('a changed failure at capacity stops starts but still settles the flight',async()=>{
+ const q=await fillLastWindow({mode:'changed'});
+ assert.equal(q.result.stopReason,'rejection-changed');
+ assert.deepEqual(q.events,['start:1','settle:101','settle:102','settle:1']);
+});
+
 test('a low GitHub budget during a prefix discards the selection until the reset',async()=>{
  const q=await queue();
  let limited=false;
