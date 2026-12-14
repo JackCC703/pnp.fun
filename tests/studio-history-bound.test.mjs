@@ -39,26 +39,87 @@ test('an unbounded scan reads every page and still refuses more than the row lim
   assert.deepEqual(large.pages, [1]);
 });
 
-test('a bounded scan stops at the first page holding a row older than the bound', async () => {
+test('a fresh scan uses one wide page through the first row strictly older than its bound', async () => {
   const history = explorer(5000);
-  // Rows 0..5 are newer than the bound; row 6 (six minutes old) is the first older one.
   const rows = await readOperatorHistory({ address, sender, since: T0 - 5.5 * 60_000 }, history.readPage);
-  assert.deepEqual(history.pages, [1, 2]);
-  assert.equal(rows.length, 8);
+  assert.deepEqual(history.pages, [1]);
+  assert.equal(rows.length, 20);
   assert.equal(rows[0].hash, hashOf(1));
+  const exact = explorer(5000);
+  // The final row of page one equals the bound. A match can still be on page two.
+  assert.equal((await readOperatorHistory({ address, sender, since: T0 - 19 * 60_000 }, exact.readPage)).length, 40);
+  assert.deepEqual(exact.pages, [1, 2]);
 });
 
 test('a bound older than every row reads the whole history when it fits', async () => {
   const history = explorer(9);
   assert.equal((await readOperatorHistory({ address, sender, since: T0 - 3_600_000 }, history.readPage)).length, 9);
-  assert.deepEqual(history.pages, [1, 2, 3]);
+  assert.deepEqual(history.pages, [1]);
 });
 
 test('a bounded scan refuses a history with more rows inside the bound than the limit', async () => {
   const history = explorer(MAX_HISTORY_SCAN_ROWS + 40, { at: index => T0 - index });
   await assert.rejects(readOperatorHistory({ address, sender, since: T0 - 3_600_000 }, history.readPage),
     /Incomplete or changing Studio history/);
-  assert.equal(history.pages.length, MAX_HISTORY_SCAN_ROWS / 4);
+  assert.equal(history.pages.length, MAX_HISTORY_SCAN_ROWS / 20);
+});
+
+test('wide pages fall back at the same offset without skipping or double-reading witnesses', async () => {
+  const history = explorer(27), calls = [];
+  const rows = await readOperatorHistory({ address, sender, since: T0 - 3_600_000 }, async request => {
+    const { page, limit } = request;
+    calls.push([page, limit]);
+    if ((page === 2 && limit === 20) || (page === 7 && limit === 4))
+      throw Object.assign(Error('Page too large'), { code: 'RESPONSE_BYTE_LIMIT' });
+    return history.readPage(request);
+  });
+  assert.deepEqual(calls, [[1, 20], [2, 20], [6, 4], [7, 4], [25, 1], [26, 1], [27, 1]]);
+  assert.deepEqual(rows.map(row => row.hash), Array.from({ length: 27 }, (_, i) => hashOf(i + 1)));
+});
+
+test('switching page sizes never reads past the row limit', async () => {
+  const history = explorer(MAX_HISTORY_SCAN_ROWS + 1), sizes = [];
+  await assert.rejects(readOperatorHistory({ address, sender, since: T0 - 86_400_000 }, async request => {
+    const { page, limit } = request;
+    const offset = (page - 1) * limit;
+    assert.ok(offset + limit <= MAX_HISTORY_SCAN_ROWS);
+    if (offset >= MAX_HISTORY_SCAN_ROWS - 20) sizes.push(limit);
+    if (offset === MAX_HISTORY_SCAN_ROWS - limit && limit !== 1)
+      throw Object.assign(Error('Page too large'), { code: 'RESPONSE_BYTE_LIMIT' });
+    return history.readPage(request);
+  }), /Incomplete or changing Studio history/);
+  assert.deepEqual(sizes, [20, 4, 4, 4, 4, 4, 1, 1, 1, 1]);
+});
+
+test('a failed first page retries only byte overflow and refuses an oversized single receipt', async () => {
+  const query = { address, sender, since: T0 }, sizes = [];
+  await assert.rejects(readOperatorHistory(query, async ({ page, limit }) => {
+    assert.equal(page, 1);
+    sizes.push(limit);
+    throw Object.assign(Error('Too big'), { code: 'RESPONSE_BYTE_LIMIT' });
+  }), { code: 'RESPONSE_BYTE_LIMIT' });
+  assert.deepEqual(sizes, [20, 4, 1]);
+  await assert.rejects(readOperatorHistory(query, async ({ limit }) => {
+    sizes.push(limit);
+    throw Error('Studio history HTTP 503');
+  }), /503/);
+  assert.deepEqual(sizes, [20, 4, 1, 20]);
+});
+
+test('a smaller page still has to match the original snapshot, exact offset and row count', async () => {
+  for (const corrupt of [
+    r => r.pagination.total++, r => r.pagination.limit = 20, r => r.pagination.page = 2,
+    r => r.pagination.totalPages++, r => r.transactions.pop(), r => r.transactions[0].hash = hashOf(20),
+  ]) {
+    const history = explorer(30);
+    await assert.rejects(readOperatorHistory({ address, sender, since: T0 - 3_600_000 }, async request => {
+      if (request.limit === 20 && request.page === 2)
+        throw Object.assign(Error('Too big'), { code: 'RESPONSE_BYTE_LIMIT' });
+      const result = await history.readPage(request);
+      if (request.limit === 4) corrupt(result);
+      return result;
+    }), /Incomplete or changing|overlapping/);
+  }
 });
 
 test('a total that changes between pages of a bounded scan is refused', async () => {
@@ -70,8 +131,8 @@ test('a total that changes between pages of a bounded scan is refused', async ()
 test('rows that are not newest first cancel the bound', async () => {
   // Row 2 is newer than row 1, so the order cannot be trusted.
   const shuffled = index => index === 2 ? T0 + 60_000 : T0 - index * 60_000;
-  const fits = explorer(12, { at: shuffled });
-  assert.equal((await readOperatorHistory({ address, sender, since: T0 - 60_000 }, fits.readPage)).length, 12);
+  const fits = explorer(44, { at: shuffled });
+  assert.equal((await readOperatorHistory({ address, sender, since: T0 - 60_000 }, fits.readPage)).length, 44);
   assert.deepEqual(fits.pages, [1, 2, 3]);
   const tooLarge = explorer(MAX_HISTORY_SCAN_ROWS + 1, { at: shuffled });
   await assert.rejects(readOperatorHistory({ address, sender, since: T0 - 60_000 }, tooLarge.readPage),
@@ -79,8 +140,8 @@ test('rows that are not newest first cancel the bound', async () => {
 });
 
 test('a row without a readable creation time cancels the bound', async () => {
-  const history = explorer(12, { at: index => index === 1 ? null : T0 - index * 60_000 });
-  assert.equal((await readOperatorHistory({ address, sender, since: T0 - 60_000 }, history.readPage)).length, 12);
+  const history = explorer(44, { at: index => index === 1 ? null : T0 - index * 60_000 });
+  assert.equal((await readOperatorHistory({ address, sender, since: T0 - 60_000 }, history.readPage)).length, 44);
   assert.deepEqual(history.pages, [1, 2, 3]);
 });
 
