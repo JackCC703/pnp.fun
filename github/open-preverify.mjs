@@ -15,7 +15,7 @@ import {verifyOpenCheckout} from '../src/open-research.mjs';
 import {readEvidenceFile} from './evidence-file.mjs';
 import {openBuildPlan} from './open-build-plan.mjs';
 import {MAX_COMMENT_PAGES,openQueuePageLimit,listOpenPullRequests,loadWorkflowOpenProblem,openIndexScope,positiveId,pullRequestComments,readOpenClaimComment,requestPages,requireClaimAuthor,withChainPolicyGrace} from './open-select.mjs';
-import {PREVERIFY_SWEEP_EVENTS,failedPreverifySweep,fetchVerifiedPreverifyArtifact,listPreverifyArtifactState,listPreverifyArtifacts,listPreverifyInFlight,preverifyPendingReader,signPreverifyRejection,sweepMarkers,PREVERIFY_FILE} from './preverify-cache.mjs';
+import {PREVERIFY_SWEEP_EVENTS,failedPreverifySweep,fetchVerifiedPreverifyArtifact,listPreverifyArtifactState,listPreverifyArtifacts,preverifyPendingReader,signPreverifyRejection,PREVERIFY_FILE} from './preverify-cache.mjs';
 import {redactStudioSecrets,verifierRun} from './open-worker.mjs';
 import {clientFor} from './runtime.mjs';
 import {openClaimStillMergeable} from '../src/canonical-ancestor.mjs';
@@ -206,9 +206,8 @@ export async function resolvePreverifyCandidate({github,problem,env=process.env,
    // Per-PR concurrency serializes comments, but a delayed wake can overlap a sweep.
    // Ignore our own comment run while looking for an active sweep marker.
    if(poll&&event.comment.id!==candidate.commentId){
-    const active=await listPreverifyInFlight({github});
-    if(active.comments.has(candidate.commentId)||
-       (await sweepMarkers({github,runs:active.sweeps})).has(candidate.id))return null;
+    const pending=preverifyPendingReader({github,ignoreIssueComments:true});
+    if(await pending(candidate))return null;
    }
   }
   return {candidate,authorId:pr.user.id};
