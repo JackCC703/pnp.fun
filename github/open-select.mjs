@@ -618,9 +618,11 @@ export async function selectOpenClaim({github,problem,event={},eventName,readEvi
  const waiting=new Set(entries.filter(waitsForFinality).map(entry=>entry.commentId));
  const active=await firstResumable(resumable.filter(entry=>entry.status!=='credited'&&!waiting.has(entry.commentId)));
  if(active)return active;
+ checkBudget?.();
  const prs=await listPulls(github,d.branch,openQueuePageLimit(d.repository));
  if(!prs)throw Error('Malformed PR queue');
  for await(const item of Array.isArray(prs)?prs.sort(oldest):prs){
+  checkBudget?.();
   // The list summary carries state/draft/base; only mergeable needs the full PR read,
   // which is deferred until a comment could actually be selected.
   if(item.state!=='open'||item.draft===true||item.base?.ref!==d.branch)continue;

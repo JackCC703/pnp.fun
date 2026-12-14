@@ -69,13 +69,19 @@ async function queue(){
 
 for(const readAhead of [false,true])test('one listing for four signed failures, no preload, read-ahead '+readAhead,async()=>{
  const q=await queue();
- const result=await q.run({readAhead,executeClaim:async request=>{
+ let indexReads=0;
+ const result=await q.run({readAhead,readEvidence:async file=>{
+  if(file==='index.json')indexReads++;
+  return q.options.readEvidence(file);
+ },executeClaim:async request=>{
+  assert.equal(indexReads,q.events.length+1,'every step must have one fresh flight and selection index');
   assert.equal(q.calls.length,q.events.length+1);
   return q.options.executeClaim(request);
  }});
  assert.equal(result.stopReason,'batch-limit');
  assert.deepEqual(q.events,['invalid:1','invalid:2','invalid:3','invalid:4']);
  assert.equal(q.state.scans,1);
+ assert.equal(indexReads,5,'four starts and the final check');
 });
 
 test('a prefix is capped at four and a potential pass requires a fresh FIFO listing',async()=>{

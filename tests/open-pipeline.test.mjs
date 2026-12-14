@@ -1224,6 +1224,24 @@ test('long job: the Docker lookahead lists PRs once per scan and refreshes after
  assert.deepEqual(w.order(),['start c3','merge c3']);
 });
 
+test('one foreground index per turn covers selection and sweep probes, refreshed after a write',async()=>{
+ const w=longWorld([{},{},{}],{docker:['c1'],signed:{c1:10,c2:12,c3:8}});
+ const seen=[],probes=[];
+ const result=await drainOpenClaimPipeline({...w.options,selectClaim:async args=>{
+  const index=await args.readEvidence('index.json');
+  seen.push([w.reads.index,index.entries[0]?.status]);
+  return w.options.selectClaim(args);
+ },sweepCanTake:async(selected,read)=>{
+  const index=await read('index.json');
+  probes.push([w.reads.index,index.entries[0]?.status]);
+  return false;
+ }});
+ assert.equal(result.stopReason,'needs-docker');
+ assert.deepEqual(seen.slice(0,3),[[1,undefined],[1,undefined],[1,undefined]]);
+ assert.deepEqual(probes.slice(0,2),[[1,undefined],[2,'provisional']]);
+ assert.deepEqual(w.order(),['start c3','merge c3']);
+});
+
 test('long job: closing a conflicting window unblocks earlier work behind an unavailable Docker claim',async()=>{
  const w=longWorld([{},{},{author:1}],{docker:['c2'],signed:{c1:0,c2:10,c3:5}});
  const result=await drainOpenClaimPipeline(w.options);

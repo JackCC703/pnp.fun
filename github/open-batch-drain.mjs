@@ -550,7 +550,7 @@ export async function drainOpenClaimPipeline({
    }
    if(cached.claim)flight.push(cached.claim);
   }
-  return flight;
+  return {flight,index};
  }
 
  // Next FIFO claim that can start now. A claim that conflicts with an in-flight one is
@@ -573,7 +573,8 @@ export async function drainOpenClaimPipeline({
    return listing??=lazyOpenPullRequests(gh,branch,pages,{log,readPage:reads.readPage});
   };
   const sweepState=async selected=>{
-   try{const answer=await sweepCanTake(selected);return answer===true?'open':answer==='running'?'running':null;}catch{return null;}
+   checkBudget?.();
+   try{const answer=await sweepCanTake(selected,readEvidence);return answer===true?'open':answer==='running'?'running':null;}catch{return null;}
   };
   const stillHeld=async keys=>keys.awaitingSweep?now()<sweepDeadlines.get(keys.commentId)&&await sweepState(keys.candidate)==='open'&&await preverifyPending(keys.candidate)!==true:
    keys.sweepRun?await sweepState(keys.candidate)==='running':awaitingPreverify(keys.candidate);
@@ -582,7 +583,10 @@ export async function drainOpenClaimPipeline({
   // Holds that depend on a pre-verification run stay while every such run is still going.
   // Once one resolves they are all judged again; new comments are later-signed and wait anyway.
   let resolved=false;
-  for(const keys of held.values())if(keys.preverifyPending&&!keys.behindHead&&!await stillHeld(keys)){resolved=true;break;}
+  for(const keys of held.values()){
+   checkBudget?.();
+   if(keys.preverifyPending&&!keys.behindHead&&!await stillHeld(keys)){resolved=true;break;}
+  }
   if(resolved){
    state.holdsChanged();
    for(const [commentId,keys] of held)if(keys.preverifyPending||keys.behindPreverify)held.delete(commentId);
@@ -656,6 +660,7 @@ export async function drainOpenClaimPipeline({
    const ahead=[...held.values()].find(item=>item.preverifyPending&&!signedBefore(selected,item));
    if(!flight.length&&!ahead&&!behindDocker)return {selected};
    const keys=await claimKeys({github,problem,selected,readEvidence});
+   checkBudget?.();
    // The verifier already signed a rejection for this claim. Refusing it is one short
    // step that registers nothing, so it waits for no window and holds back no later claim.
    if(keys.rejected===true){
@@ -684,7 +689,7 @@ export async function drainOpenClaimPipeline({
  // The listing contains untrusted hints (including inline comments). Re-read
  // selection and eligibility without sharing any skips, holds or funding with
  // the next ordinary scan. Stop at the first possible pass or recovery.
- async function nextRejection(flight,prefix,checkBudget){
+ async function nextRejection(flight,prefix,checkBudget,readEvidence){
   const selected=await selectClaim({github,problem,eventName:'schedule',event:{},readEvidence,intake,
    listPulls:()=>prefix.listing,excludeCommentIds:new Set([...started,...flight.map(i=>i.commentId),...held.keys()]),
    skipCommentIds:new Set(skipCommentIds),skipResumableIds:new Set(skipResumableIds),checkBudget});
@@ -697,7 +702,7 @@ export async function drainOpenClaimPipeline({
 
  // The foreground view only consumes entries for the next scan. The speculative view
  // can publish reads, but cannot call the executor or alter the sets used for admission.
- function memoReads(cache,ahead,stepped){
+ function memoReads(cache,ahead,stepped,foreground=scanReads){
   // The quota may cross its reserve inside a scan, particularly on REST
   // fallback. Stop the speculative reader without interrupting settlement.
   function checkReserve(){
@@ -713,7 +718,7 @@ export async function drainOpenClaimPipeline({
    cache.read(key,load,{ahead,keep});
   const steppedPR=stepped.claim?.pr??stepped.pr;
   const view=Object.freeze({...client,pr:n=>refresh||n===steppedPR?client.pr(n):read(`pr:${n}`,()=>client.pr(n))});
-  const base=ahead?(readAheadReads?.(view)??{...scanReads,intake}):scanReads;
+  const base=ahead?(readAheadReads?.(view)??{...scanReads,intake}):foreground;
   // Keep speculative funding out of the intake cache passed to the executor.
   const scanIntake=ahead&&base.intake?{
    canRetry:(...args)=>{cache.check();return base.intake.canRetry(...args);},
@@ -835,7 +840,7 @@ export async function drainOpenClaimPipeline({
    catch(error){log.warn(`Account reconciliation failed; the end of the job runs it again: ${safeError(error)}`);}
    finally{busy=false;}
   }
-  const flight=await readFlight();
+  const {flight,index}=await readFlight();
   const passKey=item=>`${item.id}:${item.creditPending?'credit':'window'}:${item.dueAt}`;
   // One merge pass per window in a short job. A long job tries a window that stayed
   // provisional again after a while, as the next job would have.
@@ -939,10 +944,14 @@ export async function drainOpenClaimPipeline({
    const deadline=Math.min(...pending.map(item=>item.dueAt))-(failureOnly?REJECTION_SETTLE_MARGIN_MS:0);
    const dueNow=Error('Settlement due during queue selection');
    const checkBudget=Number.isFinite(deadline)?()=>{if(now()>=deadline)throw dueNow;}:undefined;
+   // Each foreground turn has just read its own index under the writer
+   // lock. Share that snapshot with the selectors and sweep probes for
+   // this scan only. Reports stay live, and every step starts a new turn.
+   const foreground={...scanReads,readEvidence:async file=>file==='index.json'?index:readEvidence(file)};
    let choice;
    try{
-    choice=prefix?await nextRejection(flight,prefix,checkBudget):
-     await nextStartable(flight,scanState,cache?.active?memoReads(cache,false,cache.stepped):scanReads,false,checkBudget);
+    choice=prefix?await nextRejection(flight,prefix,checkBudget,foreground.readEvidence):
+     await nextStartable(flight,scanState,cache?.active?memoReads(cache,false,cache.stepped,foreground):foreground,false,checkBudget);
     checkBudget?.();
    }catch(error){
     if(error!==dueNow)throw error;
@@ -1236,7 +1245,7 @@ async function main(){
   preverifyPending:limited(preverifyPending),
   awaitingPreverify:limited(awaitingPreverify),
   // With the wait for pre-verification off, the job cannot see a sweep's run either.
-  sweepCanTake:limited(preverifyWaitEnabled(process.env)?selected=>sweepCanTakeClaim({github,selected,readEvidence,env:process.env}):async()=>false),
+  sweepCanTake:limited(preverifyWaitEnabled(process.env)?(selected,readEvidence)=>sweepCanTakeClaim({github,selected,readEvidence,env:process.env}):async()=>false),
   endEarly:limited(async()=>await trackConfigChanged({github,branch:loaded.descriptor?.configBranch,tree:configTree})?'config-changed':
    await federationWaiting({github,since:jobStart})?'federation-waiting':null),
   reconcile:longJob?limited(()=>reconcileAccounts()):undefined,
