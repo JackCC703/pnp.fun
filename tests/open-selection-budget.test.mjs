@@ -2,7 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {privateKeyToAccount} from 'viem/accounts';
 import {digest,message} from '../src/security.mjs';
-import {openGateDecision,selectOpenClaimOrQueue} from '../github/open-select.mjs';
+import {clearEvidence} from '../github/open-handoff.mjs';
+import {signPreverifyRejection,verifyPreverifyEnvelope} from '../github/preverify-cache.mjs';
+import {automaticPrimary,primaryQueueWindow,verifiedPrimaryPlan,openGateDecision,readOpenClaimComment,selectOpenClaim,selectOpenClaimOrQueue,selectReadyClaim} from '../github/open-select.mjs';
 
 const ordinary='Open-Mathematics-Claim: stale';
 async function gate({body=ordinary,waiting=4,limit=4,triggered=null}={}){
@@ -69,7 +71,7 @@ async function queue(){
    const nodes=cursor?[]:[node,{...node,databaseId:102,number:2,createdAt:'2026-12-08T08:00:01Z',comments:{pageInfo:{hasNextPage:false},nodes:[]}}];
    return {repository:{pullRequests:{nodes,pageInfo:{hasNextPage:!cursor,endCursor:cursor?null:'next'}}}};
   }};
- return {github,problem,pr,node,claim,envelope,pages,reads,readEvidence:async()=>null};
+ return {github,problem,pr,node,claim,envelope,signer,pages,reads,readEvidence:async()=>null};
 }
 
 test('large primary and fallback scans stop at a complete FIFO prefix and bind the live PR',async()=>{
@@ -94,4 +96,78 @@ test('a stale listing cannot select a moved head, and an unindexed report still 
  q.node.headRefOid=q.pr.head.sha;
  q.readEvidence=async file=>file==='index.json'?{entries:[]}:file==='reports/'+id+'.json'?saved:null;
  assert.equal((await select()).selected?.id,id);
+});
+
+test('a later PR with an earlier signed result can precede a cold head only while live and funded',async()=>{
+ for(const mode of ['ready','moved','unfunded','wrong-comment','register-intent','active','audit-limit']){
+  const q=await queue(),verifierKey='0x'+'2'.repeat(64);
+  q.problem={...problem,deployment:{...deployment,verifier:privateKeyToAccount(verifierKey).address}};
+  // PR 1 was opened first but signed again after PR 2.
+  const primary=q.node.comments.nodes[0],earlier='2026-12-08T08:01:00Z';
+  primary.createdAt=primary.updatedAt='2026-12-08T08:02:00Z';
+  const claim={...q.claim,pr:2,head:'e'.repeat(40),nonce:'2'.repeat(32)};
+  const envelope={claim,signature:await q.signer.signMessage({message:message(claim)})};
+  const body=['Open-Mathematics-Claim: '+digest(claim),'```json',JSON.stringify(envelope),'```'].join('\n');
+  const comment={author,databaseId:9500,createdAt:earlier,updatedAt:earlier,body};
+  const candidate=await readOpenClaimComment({problem:q.problem,commentId:9500,comment:{
+   id:9500,created_at:earlier,updated_at:earlier,body,user:{id:author.databaseId},issue_url:'https://api.github.com/repos/'+repository+'/issues/2'}});
+  const signed=await signPreverifyRejection({verifierKey,problem:q.problem,authorId:author.databaseId,
+   candidate:mode==='wrong-comment'?{...candidate,commentId:9499}:candidate,
+   code:mode==='audit-limit'?'DEPENDENCY_AUDIT_LIMIT':null,
+   error:'Proof verifier rejected: Isolated verifier rejected: invalid proof'});
+  const graphql=q.github.graphql;
+  q.github.graphql=async(...args)=>{
+   const page=await graphql(...args),second=page.repository.pullRequests.nodes[1];
+   if(second){second.headRefOid=claim.head;second.comments.nodes=[comment];}
+   return page;
+  };
+  q.github.pr=async n=>n===1?q.pr:{...q.pr,number:2,head:{sha:mode==='moved'?'f'.repeat(40):claim.head}};
+  const intake={has:async item=>item.commentId===9501||(item.commentId===9500&&mode!=='unfunded')};
+  const journal={id:'pr-3-111111111111-222222222222',commentId:9502,pr:3,repository,chainId:61999,contract,
+   status:mode==='active'?'registration-pending':'verifying',registrationPendingSince:mode==='active'?new Date().toISOString():undefined};
+  const prior=['register-intent','active'].includes(mode);
+  q.readEvidence=async file=>file==='index.json'?{entries:prior?[journal]:[]}:
+   file==='reports/'+journal.id+'.json'?{...journal,transactions:{register:{intent:'sent'}}}:null;
+  const window=primaryQueueWindow();
+  const scan=(excludeCommentIds,_list,until)=>selectOpenClaim({...q,intake,eventName:'schedule',event:{},excludeCommentIds,
+   ...(until===undefined?window.options:window.probe(until))});
+  const result=await selectReadyClaim({selectFirst:()=>selectOpenClaimOrQueue({...q,intake,eventName:'schedule',event:{},primaryScan:window.options}),scan,
+   plan:async()=>({needs_lean:true}),pending:async()=>false,preferVerified:true,
+   fresh:selected=>clearEvidence({...q,selected}),
+   verifiedPlan:item=>verifiedPrimaryPlan({...q,candidate:item,fetchPreverify:args=>
+    verifyPreverifyEnvelope({version:1,id:candidate.id,ok:false,...signed},args)})});
+  assert.equal(result.selected.commentId,mode==='ready'?9500:9501,mode);
+  assert.equal(result.plan.needs_lean,mode!=='ready',mode);
+  assert.deepEqual(q.pages,prior?[null]:[null,'next'],mode);
+ }
+});
+
+test('cold setup preference excludes targeted requests and failed-run recovery',()=>{
+ for(const [name,event] of [['issue_comment',{action:'created',comment:{body:ordinary}}],
+  ['schedule',{}],['workflow_dispatch',{inputs:{}}],['workflow_dispatch',{inputs:{comment_id:'',recover_run:'deployment'}}]]){
+  assert.equal(automaticPrimary(name,event),true);
+ }
+ for(const [name,event] of [['workflow_dispatch',{inputs:{comment_id:'85'}}],
+  ['workflow_dispatch',{inputs:{recover_run:'92310'}}],['workflow_dispatch',{inputs:{recover_run:'deployment',comment_id:'85'}}],
+  ['workflow_run',{}],['push',{}],...['Process: 85','Retry: 85','Unknown'].map(body=>
+   ['issue_comment',{action:'created',comment:{body:'Open-Mathematics-'+body}}])]){
+  assert.equal(automaticPrimary(name,event),false);
+ }
+});
+
+test('a probe cannot extend to REST or start a third additional page',async()=>{
+ const q=await queue(),window=primaryQueueWindow(()=>1),options=window.probe(100);
+ let pages=0,rest=0;
+ q.github.request=async()=>{rest++;return [];};
+ q.github.graphql=async()=>{
+  pages++;
+  const node={...q.node,number:pages,databaseId:100+pages,createdAt:'2026-12-08T08:00:0'+pages+'Z'};
+  return {repository:{pullRequests:{nodes:[node],pageInfo:{hasNextPage:true,endCursor:'p'+pages}}}};
+ };
+ await assert.rejects(async()=>{for await(const pr of options.listPulls(q.github,'research',20))assert.ok(pr.number);},/page limit/);
+ assert.equal(pages,2);
+ assert.equal(rest,0);
+ await assert.rejects(options.listComments(q.github,{}),/complete comment listing/);
+ const expired=primaryQueueWindow(()=>100).probe(100);
+ await assert.rejects(expired.listComments(q.github,{_inlineComments:[]}),/time limit/);
 });

@@ -1002,3 +1002,59 @@ test('an uploaded result releases a late active hold for signature checking imme
  artifacts.push({name:'result'});
  assert.equal(await held(candidate()),false);
 });
+
+// A cold job can spend several minutes pulling Lean while holding the
+// executor. The optional scan may only move a verified earlier signature.
+const coldOptions=(h,overrides={})=>({...h.options,preferVerified:true,
+ fresh:async()=>true,verifiedPlan:async item=>h.state.docker.has(item.commentId)?null:{needs_lean:false},...overrides});
+
+test('a cold primary yields only to a signature earlier than every eligible row it crosses',async()=>{
+ for(const [stamp,expected] of [[20,100],[5,102],[10,100],[null,100]]){
+  const h=harness({queue:[claim(100,30),claim(101,10),claim(102,stamp)],docker:[100,101]});
+  const result=await selectReadyClaim(coldOptions(h));
+  assert.equal(result.selected.commentId,expected);
+  assert.equal(result.plan.needs_lean,expected===100);
+  assert.equal(result.passed,expected===100?undefined:100);
+  assert.equal(h.calls.pending,1);
+  assert.deepEqual(h.calls.wait,[]);
+ }
+ const h=harness({queue:[claim(100,30),claim(99,30)],docker:[100]});
+ assert.equal((await selectReadyClaim(coldOptions(h))).selected.commentId,99);
+});
+
+test('unknowns, recovery, failed reads and incomplete results keep the original selection',async()=>{
+ for(const extra of [{retryHash:'0xab'},{recoveryOnly:true},{abandonOnly:true},{createdAt:'?'}]){
+  for(const index of [0,1]){
+   const queue=[claim(100,30),claim(101,10),claim(102,5)];
+   Object.assign(queue[index],extra);
+   const h=harness({queue,docker:[100]});
+   const result=await selectReadyClaim(coldOptions(h));
+   assert.equal(result.selected,queue[0]);
+   assert.equal(h.calls.scan.length,index);
+  }
+ }
+ for(const opts of [{fresh:async()=>false},{fresh:async item=>item.commentId!==101},
+  {pending:async()=>null},{scan:async()=>{throw Error('offline');}},{fresh:async()=>{throw Error('no evidence');}},
+  {verifiedPlan:async()=>{throw Error('no cache');}},{verifiedPlan:async()=>null},
+  {verifiedPlan:async()=>({needs_lean:true})},{verifiedPlan:async()=>({needs_lean:false,needs_ratchet:true})},
+  {plan:async()=>({needs_lean:false,needs_ratchet:true})}]){
+  const h=harness({queue:[claim(100,30),claim(101,5)],docker:[100]});
+  const result=await selectReadyClaim(coldOptions(h,opts));
+  assert.equal(result.selected.commentId,100);
+  assert.equal(result.fallback,false);
+  assert.deepEqual(h.calls.wait,[]);
+ }
+});
+
+test('cold probe caps both candidates and time and never accepts a late answer',async()=>{
+ const h=harness({queue:Array.from({length:6},(_,i)=>claim(100+i,20-i)),docker:[100,101,102,103,104]});
+ assert.equal((await selectReadyClaim(coldOptions(h))).selected.commentId,100);
+ assert.equal(h.calls.scan.length,4);
+ const slow=harness({queue:[claim(100,20),claim(101,5)],docker:[100]});
+ const result=await selectReadyClaim(coldOptions(slow,{verifiedPlan:async()=>{
+  slow.clock.t+=30_000;
+  return {needs_lean:false};
+ }}));
+ assert.equal(result.selected.commentId,100);
+ assert.equal(slow.calls.scan.length,1);
+});

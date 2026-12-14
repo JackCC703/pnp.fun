@@ -97,7 +97,7 @@ async function pendingDeployment(github,run,head){
 // A report can precede its index update. Always look up the candidate itself.
 // A verifying entry on a different PR can be an old wallet checkpoint. Confirm
 // it has no registration or attestation before leaving it in the queue.
-async function clearEvidence({readEvidence,selected,problem}){
+export async function clearEvidence({readEvidence,selected,problem}){
  const index=await readEvidence('index.json'),d=problem.deployment;
  if(!Array.isArray(index?.entries)||await readEvidence('reports/'+selected.id+'.json')!=null)return false;
  let checked=0;
