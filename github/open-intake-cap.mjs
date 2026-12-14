@@ -16,6 +16,34 @@ const positiveId=value=>Number.isSafeInteger(value)&&value>0;
 const oneLine=err=>String(err?.message||err).replace(/[\r\n%]+/g,' ').slice(0,240);
 const CLAIM_PREFIX=/^Open-Mathematics-Claim: ([a-f0-9]{64})\r?\n```json\r?\n([\s\S]+?)\r?\n```\s*$/;
 const MAX_CLAIM_COMMENT_PAGES=3;
+export const MIN_GRAPHQL_RATE_LIMIT_REMAINING=500;
+const RATE_LIMIT_QUERY='query{rateLimit{remaining limit resetAt}}';
+
+export async function readGraphqlRateLimit(github){
+ if(typeof github?.graphql==='function'&&github.token){
+  try{
+   const data=await github.graphql(RATE_LIMIT_QUERY,{});
+   const rl=data?.rateLimit;
+   if(rl&&Number.isSafeInteger(rl.remaining)){
+    return {
+     remaining:rl.remaining,
+     limit:Number.isSafeInteger(rl.limit)?rl.limit:null,
+     resetAt:typeof rl.resetAt==='string'?rl.resetAt:null,
+    };
+   }
+  }catch{
+   // Best-effort budget check; fail open if unavailable.
+  }
+ }
+ if(github?.rate?.resource==='graphql'&&Number.isSafeInteger(github.rate.remaining)){
+  return {
+   remaining:github.rate.remaining,
+   limit:Number.isSafeInteger(github.rate.limit)?github.rate.limit:null,
+   resetAt:Number.isSafeInteger(github.rate.reset)?new Date(github.rate.reset*1000).toISOString():null,
+  };
+ }
+ return null;
+}
 
 /**
  * Cryptographically verify whether a single PR comment is an author-signed
@@ -115,6 +143,7 @@ export async function evaluateOpenPrCap({
  readIndex,
  checkSubmissionFiles,
  checkClaimed,
+ checkRateLimit,
  now=Date.now(),
  log=console,
 }){
@@ -137,9 +166,27 @@ export async function evaluateOpenPrCap({
  const fetchIndex=readIndex??(async()=>(await readEvidenceFile(github,'index.json'))?.data??null);
  const verifySubmission=checkSubmissionFiles??(prNumber=>isResearchSubmissionPr(github,prNumber));
  const isClaimed=checkClaimed??(targetPr=>hasVerifiedAuthorClaim(github,targetPr,{repository}));
+ const fetchRateLimit=checkRateLimit??(()=>readGraphqlRateLimit(github));
 
- const [{prs:listedPrs,truncated},indexData]=await Promise.all([fetchPrs(),fetchIndex()]);
- // Filter before ranking. REST pull summaries carry no file evidence.
+ let rateLimit=await fetchRateLimit(github);
+ if(rateLimit&&Number.isSafeInteger(rateLimit.remaining)&&rateLimit.remaining<MIN_GRAPHQL_RATE_LIMIT_REMAINING){
+  log.warn(`::warning::Intake cap skipped to protect worker GraphQL quota (remaining=${rateLimit.remaining}, min=${MIN_GRAPHQL_RATE_LIMIT_REMAINING})`);
+  log.log(JSON.stringify({event:'intake-cap',action:'skip-rate-limit',pr:currentPr.number,rateLimit}));
+  return {action:'skip-rate-limit',pr:currentPr.number,rateLimit};
+ }
+
+ const [listedResult,indexData]=await Promise.all([fetchPrs(),fetchIndex()]);
+ const {prs:listedPrs,truncated,rateLimit:listedRateLimit}=listedResult||{};
+ if(listedRateLimit&&Number.isSafeInteger(listedRateLimit.remaining)){
+  rateLimit=listedRateLimit;
+ }
+ if(rateLimit&&Number.isSafeInteger(rateLimit.remaining)&&rateLimit.remaining<MIN_GRAPHQL_RATE_LIMIT_REMAINING){
+  log.warn(`::warning::Intake cap skipped after listing to protect worker GraphQL quota (remaining=${rateLimit.remaining}, min=${MIN_GRAPHQL_RATE_LIMIT_REMAINING})`);
+  log.log(JSON.stringify({event:'intake-cap',action:'skip-rate-limit',pr:currentPr.number,rateLimit}));
+  return {action:'skip-rate-limit',pr:currentPr.number,rateLimit};
+ }
+
+ // Filter before ranking. REST pull summaries carry no file evidence; incomplete (null) file pages stay out of cap enforcement.
  const all=Array.isArray(listedPrs)?listedPrs:[];
  const listed=all.find(item=>item?.number===currentPr.number);
  const prs=all.filter(item=>item?.isSubmission===true);
@@ -147,9 +194,18 @@ export async function evaluateOpenPrCap({
  let headVerified=false;
  if(listed&&listed.headSha!==currentPr.headSha)return {action:'skip-stale',pr:currentPr.number};
  if(listed?.isSubmission===false)return {action:'skip-non-submission',pr:currentPr.number};
+ if(listed?.isSubmission===null){
+  log.log(JSON.stringify({event:'intake-cap',action:'skip-incomplete-files',pr:currentPr.number,authorId:currentPr.authorId,authorLogin:currentPr.authorLogin,truncated:Boolean(truncated),...(rateLimit?{rateLimit}:{})}));
+  return {action:'skip-incomplete-files',pr:currentPr.number,truncated:Boolean(truncated)};
+ }
  if(listed?.isSubmission!==true){
   // GitHub may not have indexed the event yet. Check only this PR.
-  if(!await verifySubmission(currentPr.number))return {action:'skip-non-submission',pr:currentPr.number};
+  const verified=await verifySubmission(currentPr.number);
+  if(verified===null){
+   log.log(JSON.stringify({event:'intake-cap',action:'skip-incomplete-files',pr:currentPr.number,authorId:currentPr.authorId,authorLogin:currentPr.authorLogin,truncated:Boolean(truncated),...(rateLimit?{rateLimit}:{})}));
+   return {action:'skip-incomplete-files',pr:currentPr.number,truncated:Boolean(truncated)};
+  }
+  if(!verified)return {action:'skip-non-submission',pr:currentPr.number};
   submissionVerified=true;
   if(!await currentResearchHead(github,currentPr,targetBranch))return {action:'skip-stale',pr:currentPr.number};
   headVerified=true;
@@ -175,14 +231,28 @@ export async function evaluateOpenPrCap({
    authorId:currentPr.authorId,
    authorLogin:currentPr.authorLogin,
    truncated:Boolean(truncated),
+   ...(rateLimit?{rateLimit}:{}),
   };
   log.log(JSON.stringify(summary));
-  return {action:'allow',pr:currentPr.number,truncated:Boolean(truncated),decision};
+  return {action:'allow',pr:currentPr.number,truncated:Boolean(truncated),...(rateLimit?{rateLimit}:{}),decision};
  }
 
  // Count and act on research submissions only; maintenance/pin-rotation PRs are never closed.
  if(!submissionVerified){
   const isSubmission=await verifySubmission(currentPr.number);
+  if(isSubmission===null){
+   const summary={
+    event:'intake-cap',
+    action:'skip-incomplete-files',
+    pr:currentPr.number,
+    authorId:currentPr.authorId,
+    authorLogin:currentPr.authorLogin,
+    truncated:Boolean(truncated),
+    ...(rateLimit?{rateLimit}:{}),
+   };
+   log.log(JSON.stringify(summary));
+   return {action:'skip-incomplete-files',pr:currentPr.number,truncated:Boolean(truncated),...(rateLimit?{rateLimit}:{}),decision};
+  }
   if(!isSubmission){
    const summary={
     event:'intake-cap',
@@ -191,9 +261,10 @@ export async function evaluateOpenPrCap({
     authorId:currentPr.authorId,
     authorLogin:currentPr.authorLogin,
     truncated:Boolean(truncated),
+    ...(rateLimit?{rateLimit}:{}),
    };
    log.log(JSON.stringify(summary));
-   return {action:'skip-non-submission',pr:currentPr.number,truncated:Boolean(truncated),decision};
+   return {action:'skip-non-submission',pr:currentPr.number,truncated:Boolean(truncated),...(rateLimit?{rateLimit}:{}),decision};
   }
  }
 
@@ -222,8 +293,9 @@ export async function evaluateOpenPrCap({
     authorId:currentPr.authorId,
     authorLogin:currentPr.authorLogin,
     truncated:Boolean(truncated),
+    ...(rateLimit?{rateLimit}:{}),
    }));
-   return {action:'skip-claimed',pr:currentPr.number,truncated:Boolean(truncated),decision};
+   return {action:'skip-claimed',pr:currentPr.number,truncated:Boolean(truncated),...(rateLimit?{rateLimit}:{}),decision};
   }
   const closeDecision=reason!==decision.openCloseReason?{...decision,openCloseReason:reason}:decision;
   const comment=formatCapCloseComment({decision:closeDecision,config,repo:repository});
@@ -237,8 +309,9 @@ export async function evaluateOpenPrCap({
     authorId:currentPr.authorId,
     authorLogin:currentPr.authorLogin,
     truncated:Boolean(truncated),
+    ...(rateLimit?{rateLimit}:{}),
    }));
-   return {action:'skip-claimed',pr:currentPr.number,truncated:Boolean(truncated),decision};
+   return {action:'skip-claimed',pr:currentPr.number,truncated:Boolean(truncated),...(rateLimit?{rateLimit}:{}),decision};
   }
   await github.request(`/pulls/${currentPr.number}`,{method:'PATCH',body:{state:'closed'}});
   log.log(JSON.stringify({
@@ -249,8 +322,9 @@ export async function evaluateOpenPrCap({
    authorLogin:currentPr.authorLogin,
    reason,
    truncated:Boolean(truncated),
+   ...(rateLimit?{rateLimit}:{}),
   }));
-  return {action:'closed',pr:currentPr.number,reason,comment,truncated:Boolean(truncated),decision};
+  return {action:'closed',pr:currentPr.number,reason,comment,truncated:Boolean(truncated),...(rateLimit?{rateLimit}:{}),decision};
  }
 
  log.log(JSON.stringify({
@@ -261,9 +335,10 @@ export async function evaluateOpenPrCap({
   authorLogin:currentPr.authorLogin,
   reason,
   truncated:Boolean(truncated),
+  ...(rateLimit?{rateLimit}:{}),
   decision,
  }));
- return {action:'report',pr:currentPr.number,reason,truncated:Boolean(truncated),decision};
+ return {action:'report',pr:currentPr.number,reason,truncated:Boolean(truncated),...(rateLimit?{rateLimit}:{}),decision};
 }
 
 export async function main(env=process.env,log=console){

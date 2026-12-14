@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {assessIntake,intakeChecks,intakeEnvironment,intakeMode,intakeSummary,staticIntake,validateIntakeConfig} from '../src/formal-intake.mjs';
+import {assessIntake,cooldownUntil,intakeChecks,intakeEnvironment,intakeMode,intakeSummary,staticIntake,validateIntakeConfig} from '../src/formal-intake.mjs';
 import {creditedIntakeRow,indexCreditedStatement,readIntakeRows} from '../github/intake-index.mjs';
 import {gitBlobSha} from '../github/evidence-file.mjs';
 import {finishFormalIntake} from '../github/open-verify.mjs';
@@ -189,4 +189,21 @@ test('enforcing an index match requires a finalized formal credit from this ledg
  await assert.rejects(call({status:'credited',evidence}),new RegExp(id));
  for(const record of [{status:'approved',evidence},{status:'credited',evidence:{...evidence,statement_hash:'0'.repeat(64)}}])
   assert.equal((await call(record)).intake.duplicate.status,'unavailable');
+});
+
+test('C14: cooldownUntil triggers after 6 consecutive failures and respects OPEN_INTAKE_COOLDOWN=off',()=>{
+ const wallet='0x1111111111111111111111111111111111111111';
+ const now=Date.parse('2026-12-14T18:00:00Z');
+ const sixFailures=Array.from({length:6},(_,i)=>({
+  wallet,status:i%2===0?'rejected':'invalid',
+  decidedAt:new Date(now-(6-i)*60_000).toISOString(),
+ }));
+ // 5 failures -> no cooldown; 6 failures -> 30 minutes past latest failure.
+ assert.equal(cooldownUntil(sixFailures.slice(0,5),wallet,{},now),undefined);
+ assert.equal(cooldownUntil(sixFailures,wallet,{},now),new Date(now-60_000+30*60_000).toISOString());
+ // Off mode disables cooldown.
+ assert.equal(cooldownUntil(sixFailures,wallet,{OPEN_INTAKE_COOLDOWN:'off'},now),undefined);
+ // A newer credited entry resets the streak.
+ const withCredit=[...sixFailures,{wallet,status:'credited',decidedAt:new Date(now-30_000).toISOString()}];
+ assert.equal(cooldownUntil(withCredit,wallet,{},now),undefined);
 });

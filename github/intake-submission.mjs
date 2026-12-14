@@ -2,8 +2,8 @@
 // An ordinary research submission adds two files. Leave incomplete data alone.
 const record=/^research\/submissions\/[a-z0-9][a-z0-9-]{0,63}\.json$/;
 export function addsResearchRecord(files){
- return files?.pageInfo?.hasNextPage===false&&Array.isArray(files.nodes)&&files.nodes.length<=20&&
-  files.nodes.some(f=>f?.changeType==='ADDED'&&typeof f.path==='string'&&record.test(f.path));
+ if(!files||!Array.isArray(files.nodes)||files.pageInfo?.hasNextPage!==false)return null;
+ return files.nodes.some(f=>f?.changeType==='ADDED'&&typeof f.path==='string'&&record.test(f.path));
 }
 export async function isResearchSubmissionPr(github,number){
  const files=await github.request('/pulls/'+number+'/files?per_page=100');

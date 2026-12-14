@@ -44,7 +44,7 @@ test('renders preverify and verify-readiness for Policy v6 and v7',t=>{
   const gate=read('research.yml').split('\n  process:')[0];
   const proc=read('research.yml').split('\n  process:')[1];
   assert.ok(gate.includes("OPEN_INTAKE_SINCE: ${{ vars.OPEN_INTAKE_SINCE || '' }}"));
-  for(const name of ['OPEN_INTAKE_CAP','OPEN_INTAKE_UNCREDITED_POOL','OPEN_INTAKE_FAILURE_LOCKOUT']){
+  for(const name of ['OPEN_INTAKE_CAP','OPEN_INTAKE_UNCREDITED_POOL','OPEN_INTAKE_FAILURE_LOCKOUT','OPEN_INTAKE_LOCKOUT_SINCE']){
    const binding=`${name}: \${{ vars.${name} || '' }}`;
    assert.ok(gate.includes(binding),'gate '+name);
    assert.ok(proc.includes(binding),'process '+name);
@@ -260,8 +260,8 @@ test('the preflight cap touches no other workflow',t=>{
    const text=read(file);
    assert.ok(!text.includes('preflight-slot-'),file);
    assert.ok(!text.includes('OPEN_PREFLIGHT_UNCAPPED'),file);
-   // Pre-verification has its own workflow group, per pull request; nothing else has one.
-   assert.equal(/^concurrency:/m.test(text),file==='preverify.yml',file+' workflow-level group');
+   // Pre-verification and intake-cap have their own workflow groups; nothing else has one.
+   assert.equal(/^concurrency:/m.test(text),['preverify.yml','intake-cap.yml'].includes(file),file+' workflow-level group');
   }
  }
 });
@@ -304,14 +304,18 @@ test('intake-cap.yml enforces pull_request_target security invariants on every p
   assert.ok(out.files.includes('intake-cap.yml'),JSON.stringify(policy));
   const cap=read('intake-cap.yml');
   assert.match(cap,/^name: Intake Cap\n/);
-  assert.match(cap,/on:\n  pull_request_target:\n    types: \[opened, reopened\]\n    branches: \[research\]\n/);
+  assert.match(cap,/on:\n  pull_request_target:\n    types: \[opened, reopened, edited\]\n    branches: \[research\]\n/);
   assert.match(cap,/permissions:\n  contents: read\n  pull-requests: write\n/);
-  assert.match(cap,/    if: >-\n      github\.event\.pull_request\.base\.ref == 'research' &&\n      \(vars\.OPEN_INTAKE_CAP == 'report' \|\| vars\.OPEN_INTAKE_CAP == 'enforce'\)\n/);
+  assert.match(cap,/concurrency:\n  group: intake-cap-\$\{\{ github\.repository \}\}\n  cancel-in-progress: false\n/);
+  assert.match(cap,/    if: >-\n      github\.event\.pull_request\.base\.ref == 'research' &&\n      \(github\.event\.action != 'edited' \|\| github\.event\.changes\.base != null\) &&\n      \(vars\.OPEN_INTAKE_CAP == 'report' \|\| vars\.OPEN_INTAKE_CAP == 'enforce'\)\n/);
   assert.match(cap,/          ref: main\n          path: problem\n          persist-credentials: false\n          fetch-depth: 1\n/);
   assert.match(cap,new RegExp('          repository: MuncleUscles/pnp[.]fun\\n          ref: '+protocolCommit+'\\n          path: protocol\\n          persist-credentials: false\\n          fetch-depth: 1\\n'));
   assert.match(cap,/        run: node protocol\/github\/open-intake-cap\.mjs\n/);
   assert.match(cap,/          GITHUB_TOKEN: \$\{\{ secrets\.GITHUB_TOKEN \}\}\n/);
   assert.match(cap,/          OPEN_PROBLEM_DIR: problem\n/);
+  assert.match(cap,/          OPEN_INTAKE_LOCKOUT_SINCE: \$\{\{ vars\.OPEN_INTAKE_LOCKOUT_SINCE \|\| '' \}\}\n/);
+  assert.match(read('preverify.yml'),/      OPEN_INTAKE_LOCKOUT_SINCE: \$\{\{ vars\.OPEN_INTAKE_LOCKOUT_SINCE \|\| '' \}\}\n/);
+  assert.equal((read('research.yml').match(/OPEN_INTAKE_LOCKOUT_SINCE: \$\{\{ vars\.OPEN_INTAKE_LOCKOUT_SINCE \|\| '' \}\}/g)||[]).length,2,'research.yml passes OPEN_INTAKE_LOCKOUT_SINCE to both gate and process');
   // Never checks out contributor head, never passes service secrets, never builds Docker/Lean.
   assert.doesNotMatch(cap,/pull_request\.head|github\.head_ref|VERIFIER_SIGNING_KEY|EXECUTOR_SIGNING_KEY|STUDIO_API_KEY|docker|build-full-lean|build-ratchet/);
  }

@@ -109,3 +109,15 @@ export function intakeSummary(i){
  if(i.coverage)lines.push('Declaration coverage: '+i.coverage+'.');
  return lines.join(' ');
 }
+
+export function cooldownUntil(entries,wallet,env,now=Date.now()){
+ if(intakeMode('cooldown',env)==='off')return;
+ const decided=entries.filter(e=>e.wallet?.toLowerCase()===wallet.toLowerCase()&&
+  ['approved','credited','rejected','invalid'].includes(e.status)&&Number.isFinite(Date.parse(e.decidedAt??e.updatedAt)))
+  .sort((a,b)=>Date.parse(b.decidedAt??b.updatedAt)-Date.parse(a.decidedAt??a.updatedAt));
+ let failures=0;
+ for(const entry of decided){if(entry.status==='credited'||entry.status==='approved')break;failures++;}
+ if(failures<=5)return;
+ const until=Date.parse(decided[0].decidedAt??decided[0].updatedAt)+Math.min(24,failures-5)*30*60000;
+ if(until>now)return new Date(until).toISOString();
+}

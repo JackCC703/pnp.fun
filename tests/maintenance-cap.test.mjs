@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {capConfig} from '../src/intake-cap.mjs';
+import {addsResearchRecord} from '../github/intake-submission.mjs';
 import {evaluateOpenPrCap,isResearchSubmissionPr} from '../github/open-intake-cap.mjs';
 import {classifyQueuePrsForCap,listOpenPullRequests} from '../github/open-select.mjs';
 import {fetchOpenPrsForBacklog,executeBacklogCloses} from '../scripts/intake-cap-backlog.mjs';
@@ -122,7 +123,7 @@ test('MUST-FIX #9: dummy files cannot bypass submission classification up to 20 
  const {prs}=await fetchOpenPrsForBacklog(github);
  assert.equal(prs[0].isSubmission,true);
 
- const tooMany={
+ const complete21={
   ...second,
   files:{
    pageInfo:{hasNextPage:false},
@@ -132,8 +133,29 @@ test('MUST-FIX #9: dummy files cannot bypass submission classification up to 20 
    ],
   },
  };
- const {github:ghTooMany}=fixture([tooMany]);
- const {prs:tooManyPrs}=await fetchOpenPrsForBacklog(ghTooMany);
- assert.equal(tooManyPrs[0].isSubmission,false);
- assert.equal(await isResearchSubmissionPr(ghTooMany,tooMany.number),true,'REST allows up to 99 files');
+ const {github:ghComplete21}=fixture([complete21]);
+ const {prs:complete21Prs}=await fetchOpenPrsForBacklog(ghComplete21);
+ assert.equal(complete21Prs[0].isSubmission,true,'complete file page with added record returns true');
+ assert.equal(await isResearchSubmissionPr(ghComplete21,complete21.number),true,'REST allows up to 99 files');
+
+ // B2 + C11: incomplete file page (hasNextPage: true) returns null (unknown), never false!
+ const truncated={
+  ...second,
+  files:{
+   pageInfo:{hasNextPage:true},
+   nodes:Array.from({length:20},(_,i)=>({path:`dummy-${i}.txt`,changeType:'ADDED'})),
+  },
+ };
+ assert.equal(addsResearchRecord(truncated.files),null,'incomplete GraphQL page returns null');
+ assert.equal(addsResearchRecord(null),null,'missing files object returns null');
+ assert.equal(addsResearchRecord({pageInfo:{hasNextPage:false},nodes:[{path:'README.md',changeType:'MODIFIED'}]}),false,'complete non-submission returns false');
+ const {github:ghTruncated}=fixture([truncated]);
+ const {prs:truncatedPrs}=await fetchOpenPrsForBacklog(ghTruncated);
+ assert.equal(truncatedPrs[0].isSubmission,null,'backlog listing preserves null for incomplete file pages');
+ // classifyQueuePrsForCap does NOT drop isSubmission === null from cap enforcement.
+ const {classification:truncClass}=await classifyQueuePrsForCap({
+  prs:[{...asEvent(truncated),isSubmission:null}],
+  problem,indexEntries:[],config,
+ });
+ assert.equal(truncClass.byPrNumber.has(truncated.number),true,'isSubmission === null is NOT skipped from cap classification');
 });

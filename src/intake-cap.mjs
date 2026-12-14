@@ -110,7 +110,12 @@ export function capConfig(env = process.env) {
  } else {
   uncreditedPool = enabled ? INTAKE_CAP_DEFAULT_UNCREDITED_POOL : null;
  }
- return { mode, lockoutMode, uncreditedPool, enabled };
+ const rawLockoutSince = typeof source.OPEN_INTAKE_LOCKOUT_SINCE === 'string'
+  ? source.OPEN_INTAKE_LOCKOUT_SINCE.trim()
+  : '';
+ const parsedLockoutSince = rawLockoutSince ? Date.parse(rawLockoutSince) : NaN;
+ const lockoutSinceMs = Number.isFinite(parsedLockoutSince) ? parsedLockoutSince : null;
+ return { mode, lockoutMode, uncreditedPool, lockoutSinceMs, enabled };
 }
 
 /**
@@ -174,7 +179,7 @@ export function filterIndexEntriesForTrack(indexEntries, deployment) {
  * Compute credited history, 14-day rolling cap, and consecutive penalty-failure
  * lockout for one identity (either a numeric GitHub author ID or a wallet).
  */
-export function computeIdentityStats(entries, { now = Date.now(), windowDays = INTAKE_CAP_WINDOW_DAYS } = {}) {
+export function computeIdentityStats(entries, { now = Date.now(), windowDays = INTAKE_CAP_WINDOW_DAYS, lockoutSinceMs = null } = {}) {
  const list = Array.isArray(entries) ? entries.filter(Boolean) : [];
  const windowMs = windowDays * DAY_MS;
 
@@ -184,8 +189,10 @@ export function computeIdentityStats(entries, { now = Date.now(), windowDays = I
  const dated = [];
 
  for (const entry of list) {
-  if (CREDITED_STATUSES.has(entry.status)) creditedAllTime++;
   const ts = entryTimestampMs(entry);
+  // Ignore entries dated ahead of the current clock in both rolling window and lockout streak.
+  if (Number.isFinite(ts) && ts > now) continue;
+  if (CREDITED_STATUSES.has(entry.status)) creditedAllTime++;
   if (!Number.isFinite(ts)) continue;
   dated.push({ entry, ts });
   if (now - ts <= windowMs) {
@@ -204,6 +211,7 @@ export function computeIdentityStats(entries, { now = Date.now(), windowDays = I
  for (const { entry, ts } of dated) {
   if (CREDITED_STATUSES.has(entry.status)) break;
   if (PENALTY_FAILURE_KINDS.has(entry.failureKind)) {
+   if (lockoutSinceMs !== null && ts < lockoutSinceMs) continue;
    if (latestPenaltyMs === null) latestPenaltyMs = ts;
    penaltyStreak++;
   }
@@ -232,7 +240,7 @@ export function computeIdentityStats(entries, { now = Date.now(), windowDays = I
  * Index public evidence entries by numeric `githubAuthorId` and lowercased `wallet`
  * for O(1) identity lookups during a selection or opening pass.
  */
-export function buildCapIndex(indexEntries, { deployment = null, now = Date.now() } = {}) {
+export function buildCapIndex(indexEntries, { deployment = null, now = Date.now(), lockoutSinceMs = null } = {}) {
  const scoped = filterIndexEntriesForTrack(indexEntries, deployment);
  const byAccount = new Map();
  const byWallet = new Map();
@@ -254,12 +262,12 @@ export function buildCapIndex(indexEntries, { deployment = null, now = Date.now(
 
  const accountStats = (authorId, overrideNow = now) => {
   const key = normalizeAuthorId(authorId);
-  return computeIdentityStats(key ? byAccount.get(key) : [], { now: overrideNow });
+  return computeIdentityStats(key ? byAccount.get(key) : [], { now: overrideNow, lockoutSinceMs });
  };
 
  const walletStats = (wallet, overrideNow = now) => {
   const key = normalizeWallet(wallet);
-  return computeIdentityStats(key ? byWallet.get(key) : [], { now: overrideNow });
+  return computeIdentityStats(key ? byWallet.get(key) : [], { now: overrideNow, lockoutSinceMs });
  };
 
  const combinedStats = ({ authorId, wallet, lockoutMode = 'off', now: overrideNow = now } = {}) => {
@@ -277,6 +285,7 @@ export function buildCapIndex(indexEntries, { deployment = null, now = Date.now(
     lockedOut: lockoutActive && zeroUntilMs > overrideNow,
     inUncreditedPool: a.creditedAllTime === 0 || w.creditedAllTime === 0,
     creditedAllTime: Math.min(a.creditedAllTime, w.creditedAllTime),
+    credited14d: Math.min(a.credited14d, w.credited14d),
     account: a,
     wallet: w,
    };
@@ -289,6 +298,7 @@ export function buildCapIndex(indexEntries, { deployment = null, now = Date.now(
     lockedOut: lockoutActive && a.zeroUntilMs > overrideNow,
     inUncreditedPool: a.creditedAllTime === 0,
     creditedAllTime: a.creditedAllTime,
+    credited14d: a.credited14d,
     account: a,
     wallet: null,
    };
@@ -301,17 +311,19 @@ export function buildCapIndex(indexEntries, { deployment = null, now = Date.now(
     lockedOut: lockoutActive && w.zeroUntilMs > overrideNow,
     inUncreditedPool: w.creditedAllTime === 0,
     creditedAllTime: w.creditedAllTime,
+    credited14d: w.credited14d,
     account: null,
     wallet: w,
    };
   }
-  const empty = computeIdentityStats([], { now: overrideNow });
+  const empty = computeIdentityStats([], { now: overrideNow, lockoutSinceMs });
   return {
    cap: empty.cap,
    zeroUntilMs: 0,
    lockedOut: false,
    inUncreditedPool: true,
    creditedAllTime: 0,
+   credited14d: 0,
    account: empty,
    wallet: null,
   };
@@ -320,21 +332,97 @@ export function buildCapIndex(indexEntries, { deployment = null, now = Date.now(
  return { accountStats, walletStats, combinedStats };
 }
 
-/** True iff the index already records a final, non-resumable decision for this exact PR head. */
-export function isTerminalDecisionForPr(indexEntries, prNumber, headSha) {
- if (!Array.isArray(indexEntries) || !headSha) return false;
- return indexEntries.some(entry =>
-  entry &&
-  entry.pr === prNumber &&
-  entry.head === headSha &&
-  TERMINAL_DECISION_STATUSES.has(entry.status) &&
-  entry.needsResume !== true
- );
+/** True iff the index already records a final, non-resumable decision for this exact PR head (or exact claimId when provided). */
+export function isTerminalDecisionForPr(indexEntries, prNumber, headSha, claimId = null) {
+ if (!Array.isArray(indexEntries)) return false;
+ const hasClaimId = claimId !== undefined && claimId !== null && String(claimId) !== '';
+ if (!hasClaimId && !headSha) return false;
+ const targetId = hasClaimId ? String(claimId) : null;
+ return indexEntries.some(entry => {
+  if (!entry || !TERMINAL_DECISION_STATUSES.has(entry.status) || entry.needsResume === true) return false;
+  if (hasClaimId) {
+   const entryHasId = entry.id != null || entry.claimId != null || entry.commentId != null;
+   if (entryHasId) {
+    return (entry.id != null && String(entry.id) === targetId) ||
+     (entry.claimId != null && String(entry.claimId) === targetId) ||
+     (entry.commentId != null && String(entry.commentId) === targetId);
+   }
+  }
+  return Boolean(headSha) && entry.pr === prNumber && entry.head === headSha;
+ });
 }
 
 /** True iff an index entry represents a Tier 1 (registered or active-worker) submission. */
 export function isTier1Entry(entry) {
  return Boolean(entry && TIER1_STATUSES.has(entry.status));
+}
+
+/**
+ * True iff the index holds an active Tier 1 entry for this exact claim.
+ * When `claimId` or `commentId` is provided, requires an exact ID match;
+ * falls back to `(prNumber, headSha)` only when neither ID is supplied.
+ */
+export function isTier1Claim(indexEntries, { prNumber, headSha, claimId, commentId } = {}) {
+ if (!Array.isArray(indexEntries)) return false;
+ const hasClaimId = claimId !== undefined && claimId !== null && String(claimId) !== '';
+ const hasCommentId = commentId !== undefined && commentId !== null && String(commentId) !== '';
+ if (hasClaimId || hasCommentId) {
+  const targetClaim = hasClaimId ? String(claimId) : null;
+  const targetComment = hasCommentId ? String(commentId) : null;
+  return indexEntries.some(entry => {
+   if (!isTier1Entry(entry)) return false;
+   if (hasClaimId && ((entry.id != null && String(entry.id) === targetClaim) || (entry.claimId != null && String(entry.claimId) === targetClaim))) {
+    return true;
+   }
+   if (hasCommentId && entry.commentId != null && String(entry.commentId) === targetComment) {
+    return true;
+   }
+   return false;
+  });
+ }
+ if (!headSha) return false;
+ return indexEntries.some(entry => isTier1Entry(entry) && entry.pr === prNumber && entry.head === headSha);
+}
+
+/**
+ * Count active Tier 1 reservations directly from `indexEntries` (deduplicated by
+ * `entry.id || (entry.pr + ':' + entry.head)`), independent of any bounded open-PR
+ * listing horizon.
+ */
+export function countTier1Reservations(indexEntries, deployment = null, { capIndex = null, now = Date.now(), lockoutSinceMs = null } = {}) {
+ const scoped = filterIndexEntriesForTrack(indexEntries, deployment);
+ const idx = capIndex ?? buildCapIndex(scoped, { deployment, now, lockoutSinceMs });
+ const byAccount = new Map();
+ const byWallet = new Map();
+ const seenKeys = new Set();
+ const entries = [];
+ let uncreditedTier1Count = 0;
+
+ for (const entry of scoped) {
+  if (!isTier1Entry(entry)) continue;
+  const key = entry.id != null && String(entry.id) !== ''
+   ? String(entry.id)
+   : (entry.pr != null && entry.head ? `${entry.pr}:${entry.head}` : null);
+  if (key !== null) {
+   if (seenKeys.has(key)) continue;
+   seenKeys.add(key);
+  }
+  entries.push(entry);
+  const authorId = normalizeAuthorId(entry.githubAuthorId);
+  const wallet = normalizeWallet(entry.wallet);
+  if (authorId) byAccount.set(authorId, (byAccount.get(authorId) || 0) + 1);
+  if (wallet) byWallet.set(wallet, (byWallet.get(wallet) || 0) + 1);
+  const stats = idx.combinedStats({ authorId, wallet, lockoutMode: 'off', now });
+  if (stats.inUncreditedPool) uncreditedTier1Count++;
+ }
+
+ return {
+  total: entries.length,
+  uncreditedTier1Count,
+  byAccount,
+  byWallet,
+  entries,
+ };
 }
 
 /** True iff a single cap/lockout reason is enforced under the active config. */
@@ -368,11 +456,13 @@ export function classifyOpenPrsForCap({
  now = Date.now(),
 }) {
  const scopedEntries = filterIndexEntriesForTrack(indexEntries, deployment);
- const capIndex = buildCapIndex(scopedEntries, { deployment, now });
+ const lockoutSinceMs = config?.lockoutSinceMs ?? null;
+ const capIndex = buildCapIndex(scopedEntries, { deployment, now, lockoutSinceMs });
+ const tier1Reservations = countTier1Reservations(scopedEntries, deployment, { capIndex, now, lockoutSinceMs });
  const openList = Array.isArray(prs) ? prs.filter(Boolean) : [];
 
  const inFlightPrs = openList
-  .filter(pr => !isTerminalDecisionForPr(scopedEntries, pr.number, prHeadSha(pr)))
+  .filter(pr => !isTerminalDecisionForPr(scopedEntries, pr.number, prHeadSha(pr), pr.claimId ?? pr.signedClaimId ?? null))
   .sort((a, b) =>
    prCreatedAtMs(a) - prCreatedAtMs(b) ||
    prNumericId(a) - prNumericId(b) ||
@@ -380,18 +470,18 @@ export function classifyOpenPrsForCap({
   );
 
  const tier1ByKey = new Map();
- for (const entry of scopedEntries) {
-  if (!isTier1Entry(entry) || !entry.head) continue;
+ for (const entry of tier1Reservations.entries) {
+  if (!entry.head) continue;
   const key = `${entry.pr}:${entry.head}`;
   if (!tier1ByKey.has(key)) tier1ByKey.set(key, entry);
  }
 
  const accountInFlightCounts = new Map();
  const walletInFlightCounts = new Map();
- const accountTier1Counts = new Map();
- const walletTier1Counts = new Map();
+ const accountTier1Counts = new Map(tier1Reservations.byAccount);
+ const walletTier1Counts = new Map(tier1Reservations.byWallet);
  let uncreditedPoolCount = 0;
- let uncreditedTier1Count = 0;
+ const uncreditedTier1Count = tier1Reservations.uncreditedTier1Count;
 
  const prepared = inFlightPrs.map(pr => {
   const headSha = prHeadSha(pr);
@@ -399,30 +489,53 @@ export function classifyOpenPrsForCap({
   const isTier1 = Boolean(tier1Entry);
   const selectable = pr.selectable !== false;
   const authorId = prAuthorId(pr);
+  const authorLogin = pr?.authorLogin ?? pr?.user?.login ?? pr?.author?.login ?? null;
   const wallet = normalizeWallet(pr.signedWallet ?? (isTier1 ? tier1Entry.wallet : null));
   const stats = capIndex.combinedStats({ authorId, wallet, lockoutMode: config.lockoutMode, now });
 
   if (authorId) {
    accountInFlightCounts.set(authorId, (accountInFlightCounts.get(authorId) || 0) + 1);
-   if (isTier1) accountTier1Counts.set(authorId, (accountTier1Counts.get(authorId) || 0) + 1);
+   if (isTier1 && !normalizeAuthorId(tier1Entry.githubAuthorId)) {
+    accountTier1Counts.set(authorId, (accountTier1Counts.get(authorId) || 0) + 1);
+   }
   }
   if (wallet) {
    walletInFlightCounts.set(wallet, (walletInFlightCounts.get(wallet) || 0) + 1);
-   if (isTier1) walletTier1Counts.set(wallet, (walletTier1Counts.get(wallet) || 0) + 1);
+   if (isTier1 && !normalizeWallet(tier1Entry.wallet)) {
+    walletTier1Counts.set(wallet, (walletTier1Counts.get(wallet) || 0) + 1);
+   }
   }
   if (stats.inUncreditedPool) {
    uncreditedPoolCount++;
-   if (isTier1) uncreditedTier1Count++;
   }
 
-  return { pr, headSha, tier1Entry, isTier1, selectable, authorId, wallet, stats };
+  return { pr, headSha, tier1Entry, isTier1, selectable, authorId, authorLogin, wallet, stats };
  });
+
+ // Compute activePoolCount: uncredited Tier-1 reservations + at most 1 active non-Tier-1
+ // slot per uncredited account (accounts with a Tier-1 reservation already use their slot).
+ const uncreditedNonTier1Accounts = new Set();
+ let uncreditedNonTier1Anonymous = 0;
+ for (const item of prepared) {
+  if (item.isTier1 || !item.stats.inUncreditedPool) continue;
+  if (item.authorId) {
+   const accountTier1 = accountTier1Counts.get(item.authorId) || 0;
+   if (Math.min(1, Math.max(0, 1 - accountTier1)) > 0) {
+    uncreditedNonTier1Accounts.add(item.authorId);
+   }
+  } else {
+   uncreditedNonTier1Anonymous++;
+  }
+ }
+ const activePoolCount = uncreditedTier1Count + uncreditedNonTier1Accounts.size + uncreditedNonTier1Anonymous;
 
  const accountRanks = new Map();
  const walletRanks = new Map();
  const accountTier2Granted = new Map();
  const walletTier2Granted = new Map();
+ const uncreditedActiveSlotUsed = new Set();
  let poolRankCounter = 0;
+ let activePoolRankCounter = uncreditedTier1Count;
  let uncreditedTier2Granted = 0;
  const uncreditedTier2Budget = config.uncreditedPool != null
   ? Math.max(0, config.uncreditedPool - uncreditedTier1Count)
@@ -432,7 +545,7 @@ export function classifyOpenPrsForCap({
  const byAccount = new Map();
 
  for (const item of prepared) {
-  const { pr, headSha, isTier1, selectable, authorId, wallet, stats } = item;
+  const { pr, headSha, isTier1, selectable, authorId, authorLogin, wallet, stats } = item;
   const accountInFlight = authorId ? (accountInFlightCounts.get(authorId) || 0) : 0;
   const walletInFlight = wallet ? (walletInFlightCounts.get(wallet) || 0) : 0;
   const sharedInFlight = wallet ? Math.max(accountInFlight, walletInFlight) : accountInFlight;
@@ -451,6 +564,20 @@ export function classifyOpenPrsForCap({
   if (stats.inUncreditedPool) {
    poolRankCounter++;
    poolRank = poolRankCounter;
+  }
+  let activePoolRank = null;
+  if (!isTier1 && stats.inUncreditedPool) {
+   if (authorId) {
+    const accountTier1 = accountTier1Counts.get(authorId) || 0;
+    if (accountTier1 === 0 && !uncreditedActiveSlotUsed.has(authorId)) {
+     uncreditedActiveSlotUsed.add(authorId);
+     activePoolRankCounter++;
+     activePoolRank = activePoolRankCounter;
+    }
+   } else {
+    activePoolRankCounter++;
+    activePoolRank = activePoolRankCounter;
+   }
   }
 
   let tier;
@@ -508,7 +635,7 @@ export function classifyOpenPrsForCap({
 
    if (stats.lockedOut) openCloseReasons.push('failure-lockout');
    if (accountRank !== null && accountRank > stats.cap) openCloseReasons.push('account-cap');
-   if (stats.inUncreditedPool && config.uncreditedPool != null && poolRank !== null && poolRank > config.uncreditedPool) {
+   if (stats.inUncreditedPool && config.uncreditedPool != null && activePoolRank !== null && activePoolRank > config.uncreditedPool) {
     openCloseReasons.push('uncredited-pool');
    }
    overCapAtOpen = openCloseReasons.length > 0;
@@ -516,22 +643,27 @@ export function classifyOpenPrsForCap({
    enforcedOpenClose = hasEnforcedReason(openCloseReasons, config);
   }
 
+  const penaltyStreak = Math.max(stats.account?.penaltyStreak ?? 0, stats.wallet?.penaltyStreak ?? 0);
+
   const decision = {
    pr: pr.number,
    headSha,
    authorId,
+   authorLogin,
    wallet,
    tier,
    isTier1,
    selectable,
    stats,
    cap: stats.cap,
+   penaltyStreak,
    accountInFlight,
    walletInFlight,
    sharedInFlight,
    accountRank,
    walletRank,
    poolRank,
+   activePoolRank,
    inUncreditedPool: stats.inUncreditedPool,
    lockedOut: stats.lockedOut,
    zeroUntilMs: stats.zeroUntilMs,
@@ -544,6 +676,7 @@ export function classifyOpenPrsForCap({
    openCloseReasons,
    enforcedOpenClose,
    uncreditedPoolCount,
+   activePoolCount,
    uncreditedTier1Count,
    uncreditedPoolLimit: config.uncreditedPool,
   };
@@ -569,48 +702,151 @@ export function classifyOpenPrsForCap({
 
  return {
   capIndex,
+  scopedEntries,
   inFlightPrs,
   uncreditedPoolCount,
+  activePoolCount,
   uncreditedTier1Count,
+  tier1Reservations,
+  accountTier1Counts,
+  walletTier1Counts,
+  accountInFlightCounts,
+  walletInFlightCounts,
   byPrNumber,
   byAccount,
  };
 }
 
 /**
- * Format the bot comment posted when an over-cap pull request without a
- * registered claim is closed. Contains no time estimates.
+ * Evaluate a single verified candidate `(authorId, wallet, claimId)` dynamically
+ * against live Tier 1 index reservations and identity stats. Unfunded/unrunnable
+ * Tier 2 PRs never consume slots and never stall selection.
  */
-export function formatCapCloseComment({ decision, config = capConfig(), repo }) {
- const indexLink = repo
-  ? `[evidence/index.json](https://github.com/${repo}/blob/evidence/index.json)`
-  : '`evidence/index.json`';
- const reason = decision?.openCloseReason;
- let explanation;
+export function evaluateCandidateForSelection({
+ authorId,
+ wallet,
+ prNumber,
+ headSha,
+ claimId,
+ commentId,
+ capState,
+ config = capConfig(),
+ now = Date.now(),
+}) {
+ const aKey = normalizeAuthorId(authorId);
+ const wKey = normalizeWallet(wallet);
+ const entries = capState?.scopedEntries ?? capState?.indexEntries ?? [];
+ const stats = capState?.capIndex?.combinedStats({ authorId: aKey, wallet: wKey, lockoutMode: config.lockoutMode, now })
+  ?? buildCapIndex([], { now, lockoutSinceMs: config?.lockoutSinceMs ?? null }).combinedStats({ authorId: aKey, wallet: wKey, lockoutMode: config.lockoutMode, now });
 
- if (reason === 'failure-lockout') {
-  const untilUtc = Number.isFinite(decision?.zeroUntilMs) && decision.zeroUntilMs > 0
-   ? `\`${new Date(decision.zeroUntilMs).toISOString()}\``
-   : 'the lockout period ends';
-  explanation = `This pull request was closed because this account's in-flight allowance on this track is temporarily **0** after consecutive rejected or invalid submissions. Allowance returns at ${untilUtc} (verifiable from the public ${indexLink}).`;
- } else if (reason === 'uncredited-pool') {
-  const limit = config?.uncreditedPool ?? decision?.uncreditedPoolLimit ?? INTAKE_CAP_DEFAULT_UNCREDITED_POOL;
-  const current = decision?.uncreditedPoolCount ?? limit;
-  explanation = `This pull request was closed because the shared in-flight pool for accounts without a credited result on this track is full (${current} in flight, limit ${limit}). Please try opening a submission again once open submissions are decided.`;
- } else {
-  const count = decision?.accountInFlight ?? 0;
-  const cap = decision?.cap ?? 1;
-  explanation = `This pull request was closed because this account is over its in-flight submission cap on this track (${count} undecided pull requests in flight, cap ${cap}).`;
+ const accountTier1FromIndex = aKey
+  ? (capState?.accountTier1Counts?.get(aKey) ?? capState?.tier1Reservations?.byAccount?.get(aKey) ?? 0)
+  : 0;
+ const walletTier1FromIndex = wKey
+  ? (capState?.walletTier1Counts?.get(wKey) ?? capState?.tier1Reservations?.byWallet?.get(wKey) ?? 0)
+  : 0;
+ const tier1Count = Math.max(accountTier1FromIndex, walletTier1FromIndex);
+ const accountInFlight = aKey
+  ? (capState?.accountInFlightCounts?.get(aKey) ?? capState?.byAccount?.get(aKey)?.inFlightCount ?? 0)
+  : 0;
+ const walletInFlight = wKey
+  ? (capState?.walletInFlightCounts?.get(wKey) ?? 0)
+  : 0;
+ const credited14d = stats.credited14d ?? stats.account?.credited14d ?? stats.wallet?.credited14d ?? 0;
+
+ if (isTier1Claim(entries, { prNumber, headSha, claimId, commentId })) {
+  return {
+   eligible: true,
+   tier: 1,
+   enforcedHold: false,
+   holdReason: null,
+   holdReasons: [],
+   lockedOut: false,
+   zeroUntilMs: stats.zeroUntilMs,
+   cap: stats.cap,
+   credited14d,
+   inUncreditedPool: stats.inUncreditedPool,
+   tier1Count,
+   accountInFlight,
+   walletInFlight,
+  };
  }
 
+ const holdReasons = [];
+ if (stats.lockedOut) holdReasons.push('failure-lockout');
+ if (tier1Count >= stats.cap) holdReasons.push('account-cap');
+ if (stats.inUncreditedPool && config.uncreditedPool != null && (capState?.uncreditedTier1Count ?? 0) >= config.uncreditedPool) {
+  holdReasons.push('uncredited-pool');
+ }
+ const holdReason = pickPrimaryReason(holdReasons, config);
+ const enforcedHold = hasEnforcedReason(holdReasons, config);
+
+ return {
+  eligible: !enforcedHold,
+  tier: 2,
+  enforcedHold,
+  holdReason,
+  holdReasons,
+  lockedOut: stats.lockedOut,
+  zeroUntilMs: stats.zeroUntilMs,
+  cap: stats.cap,
+  credited14d,
+  inUncreditedPool: stats.inUncreditedPool,
+  tier1Count,
+  accountInFlight,
+  walletInFlight,
+ };
+}
+
+function formatUtcDateTime(ms) {
+ if (!Number.isFinite(ms) || ms <= 0) return 'the pause ends';
+ const iso = new Date(ms).toISOString();
+ return `${iso.slice(0, 10)} ${iso.slice(11, 16)} UTC`;
+}
+
+/**
+ * Format the bot comment posted when an over-cap pull request without a
+ * registered claim is closed. Matches the approved contributor-facing copy
+ * and contains no time estimates.
+ */
+export function formatCapCloseComment({ decision, config = capConfig(), repo, authorLogin }) {
+ void repo;
+ const reason = decision?.openCloseReason;
+
+ if (reason === 'failure-lockout') {
+  const streak = decision?.penaltyStreak
+   ?? Math.max(decision?.stats?.account?.penaltyStreak ?? 0, decision?.stats?.wallet?.penaltyStreak ?? 0)
+   ?? 3;
+  const untilUtc = formatUtcDateTime(decision?.zeroUntilMs);
+  return [
+   '<!-- open-mathematics-cap-close -->',
+   `Closed without queuing: this contributor has reached **${streak}** consecutive jury rejections or intake-rule failures on this track (\`evidence/index.json\`). New intake for this contributor is paused until **${untilUtc}** (or earlier if a pending registered claim is credited).`,
+   '',
+   'Existing registered claims are unaffected; held signed claims remain held until the pause ends. Checker-limit and PR-state failures do not count toward this pause.',
+  ].join('\n');
+ }
+
+ if (reason === 'uncredited-pool') {
+  const limit = config?.uncreditedPool ?? decision?.uncreditedPoolLimit ?? INTAKE_CAP_DEFAULT_UNCREDITED_POOL;
+  const current = decision?.activePoolCount ?? decision?.uncreditedPoolCount ?? limit;
+  return [
+   '<!-- open-mathematics-cap-close -->',
+   `Closed without queuing: this track's shared queue pool for contributors without a credited result is currently full (**${current} / ${limit}** in flight).`,
+   '',
+   '**How room opens:** try opening your PR again once space clears in the shared pool. If you already have an undecided, unregistered PR open on this track, closing it frees your slot. Once you earn your first credited result on this track, your account moves out of the shared pool with a base cap of 2 that grows with credited results.',
+  ].join('\n');
+ }
+
+ const login = authorLogin ?? decision?.authorLogin ?? null;
+ const accountRef = login ? `GitHub account \`@${login}\`` : 'this GitHub account';
+ const count = decision?.sharedInFlight ?? decision?.accountInFlight ?? 0;
+ const cap = decision?.cap ?? 1;
  return [
   '<!-- open-mathematics-cap-close -->',
-  '### Submission closed: in-flight cap reached',
+  `Closed without queuing: ${accountRef} currently has **${count} / ${cap}** in-flight research submissions on this track (counting undecided open research PRs and active claims across linked wallets).`,
   '',
-  explanation,
+  '**How room opens:** wait for an undecided submission to receive a final decision, or close an existing **undecided, unregistered** open PR of yours on this track, then open a new PR or reopen this one (including if you want a milestone submission to enter pre-verification). PRs already registered on-chain still count toward your limit until settled.',
   '',
-  '**How room opens:** wait for an undecided pull request on this track to be decided, or close an undecided pull request that does not have a registered claim (including if you want to submit a milestone result so it can enter pre-verification).',
-  '',
-  `**How the cap grows:** accounts with no credited result on this track start with a cap of 1 (and share the track's uncredited pool). Once you have a credited result on this track, your cap is \`2 + round(credited_14d * (credited_14d / decided_14d))\` up to ${INTAKE_CAP_MAX}, computed from decided results in ${indexLink} over the last ${INTAKE_CAP_WINDOW_DAYS} days.`,
+  `**How your cap grows:** new accounts start at **1** in flight (shared uncredited pool). After your first credited result on this track, your cap is \`min(${INTAKE_CAP_MAX}, 2 + round(credited_14d * share_credited))\`, recomputed from the public \`evidence/index.json\` ledger.`,
  ].join('\n');
 }

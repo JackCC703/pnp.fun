@@ -15,6 +15,8 @@ import {classifyIntakeFailure} from '../src/intake-cap.mjs';
 
 const FAILURE_STATUSES=new Set(['rejected','invalid']);
 const positiveId=value=>Number.isSafeInteger(value)&&value>0;
+export const MAX_CAS_RETRIES=5;
+const isCasConflict=err=>err?.status===409||err?.status===422||/^GitHub (409|422)\b/.test(String(err?.message||''));
 
 export function parseArgs(argv){
  const opts={repo:null,evidenceDir:null,run:false,json:false,lookupPrs:true};
@@ -212,6 +214,69 @@ function writeAtomic(target,bytes){
  fs.renameSync(tmp,target);
 }
 
+export function mergeBackfillIntoLatest(latestEntries,backfilledEntries){
+ const byId=new Map();
+ for(const entry of backfilledEntries){
+  if(entry?.id)byId.set(entry.id,entry);
+ }
+ let modified=0;
+ const entries=latestEntries.map(entry=>{
+  const patch=entry?.id?byId.get(entry.id):null;
+  if(!patch)return entry;
+  let next=entry;
+  if(!positiveId(entry.githubAuthorId)&&positiveId(patch.githubAuthorId)){
+   next={...next,githubAuthorId:patch.githubAuthorId};
+  }
+  if(FAILURE_STATUSES.has(entry.status)&&!entry.failureKind&&patch.failureKind){
+   next={...next,failureKind:patch.failureKind};
+  }
+  if(next!==entry)modified++;
+  return next;
+ });
+ return {entries,modified};
+}
+
+export async function writeBackfilledIndexWithCas({
+ github,
+ initialIndex,
+ initialSha,
+ backfilledEntries,
+ entriesModified,
+ readIndex=()=>readEvidenceFile(github,'index.json'),
+ maxRetries=MAX_CAS_RETRIES,
+}){
+ let currentIndex=initialIndex;
+ let currentSha=initialSha;
+ let currentModified=entriesModified;
+ for(let attempt=0;attempt<=maxRetries;attempt++){
+  if(currentModified<=0)return {wrote:false,attempts:attempt+1,entriesModified:0};
+  const bytes=serializeEvidenceFile('index.json',currentIndex);
+  try{
+   await github.request('/contents/index.json',{
+    method:'PUT',
+    body:{
+     branch:'evidence',
+     message:`Backfill intake-cap index fields (${currentModified} entries)`,
+     content:bytes.toString('base64'),
+     ...(currentSha?{sha:currentSha}:{}),
+    },
+   });
+   return {wrote:true,attempts:attempt+1,entriesModified:currentModified};
+  }catch(err){
+   if(!isCasConflict(err)||attempt>=maxRetries)throw err;
+   const latest=await readIndex();
+   if(!latest||!Array.isArray(latest.data?.entries)){
+    throw Error('Malformed evidence/index.json on CAS retry: missing entries array');
+   }
+   const merged=mergeBackfillIntoLatest(latest.data.entries,backfilledEntries);
+   currentIndex={...latest.data,entries:merged.entries};
+   currentSha=latest.sha??null;
+   currentModified=merged.modified;
+  }
+ }
+ return {wrote:false,attempts:maxRetries+1,entriesModified:0};
+}
+
 export async function main(argv=process.argv.slice(2),env=process.env){
  const opts=parseArgs(argv);
  const token=resolveGitHubToken(env);
@@ -250,21 +315,19 @@ export async function main(argv=process.argv.slice(2),env=process.env){
  const updatedIndex={...indexData,entries};
  let wrote=false;
  if(opts.run&&stats.entriesModified>0){
-  const bytes=serializeEvidenceFile('index.json',updatedIndex);
   if(opts.evidenceDir){
+   const bytes=serializeEvidenceFile('index.json',updatedIndex);
    writeAtomic(path.join(opts.evidenceDir,'index.json'),bytes);
    wrote=true;
   }else{
-   await github.request('/contents/index.json',{
-    method:'PUT',
-    body:{
-     branch:'evidence',
-     message:`Backfill intake-cap index fields (${stats.entriesModified} entries)`,
-     content:bytes.toString('base64'),
-     ...(indexSha?{sha:indexSha}:{}),
-    },
+   const casResult=await writeBackfilledIndexWithCas({
+    github,
+    initialIndex:updatedIndex,
+    initialSha:indexSha,
+    backfilledEntries:entries,
+    entriesModified:stats.entriesModified,
    });
-   wrote=true;
+   wrote=casResult.wrote;
   }
  }
 

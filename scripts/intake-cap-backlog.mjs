@@ -7,11 +7,13 @@
 //   node scripts/intake-cap-backlog.mjs --repo MuncleUscles/pq-evm-blueprints [--pool 100] [--json]
 //   node scripts/intake-cap-backlog.mjs --all-tracks [--pool 100] [--mode enforce] [--lockout-mode enforce]
 //   node scripts/intake-cap-backlog.mjs --repo MuncleUscles/pq-evm-blueprints --run --max-close 50
+import fs from 'node:fs';
+import path from 'node:path';
 import {execFileSync} from 'node:child_process';
 import {pathToFileURL} from 'node:url';
 import {GitHub} from '../src/github.mjs';
 import {readEvidenceFile} from '../github/evidence-file.mjs';
-import {capConfig,classifyOpenPrsForCap,formatCapCloseComment,trackScopeAddresses} from '../src/intake-cap.mjs';
+import {capConfig,classifyOpenPrsForCap,formatCapCloseComment,hasEnforcedReason,isReasonEnforced,trackScopeAddresses} from '../src/intake-cap.mjs';
 import {hasVerifiedAuthorClaim,verifyAuthorClaimComment} from '../github/open-intake-cap.mjs';
 
 export const ALL_TRACKS=[
@@ -25,6 +27,7 @@ export const ALL_TRACKS=[
 
 import {addsResearchRecord,currentResearchHead,isResearchSubmissionPr} from '../github/intake-submission.mjs';
 const MAX_BACKLOG_COMMENT_PAGES=5;
+export const WORK_CONSERVING_MIN_ELIGIBLE=35;
 const ACTIVE_INDEX_STATUSES=new Set([
  'verifying','registration-pending','submitted','provisional','challenged','approved','dependency-audit-pending',
  'registered','pending','adjudicating','credit-pending','undetermined',
@@ -67,6 +70,8 @@ export function parseArgs(argv){
   maxClose:Infinity,
   branch:'research',
   maxPrs:5000,
+  evidenceDir:null,
+  evidenceDirMap:null,
   json:false,
  };
  for(let i=0;i<argv.length;i++){
@@ -103,9 +108,20 @@ export function parseArgs(argv){
    const n=Number(argv[++i]);
    if(!Number.isSafeInteger(n)||n<1)throw Error('--max-prs must be a positive integer');
    opts.maxPrs=n;
+  }else if(arg==='--evidence-dir'){
+   const value=argv[++i];
+   if(!value)throw Error('--evidence-dir requires a directory path');
+   opts.evidenceDir=value;
+  }else if(arg==='--evidence-dir-map'){
+   const raw=argv[++i];
+   if(!raw)throw Error('--evidence-dir-map requires a JSON object');
+   let parsed;
+   try{parsed=JSON.parse(raw);}catch{throw Error('Invalid JSON for --evidence-dir-map');}
+   if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))throw Error('--evidence-dir-map must be a JSON object');
+   opts.evidenceDirMap=parsed;
   }else if(arg==='--json')opts.json=true;
   else if(arg==='--help'||arg==='-h'){
-   console.log('Usage: node scripts/intake-cap-backlog.mjs --repo <owner/repo> | --all-tracks [--pool <N>] [--mode enforce] [--lockout-mode enforce] [--run] [--max-close <N>] [--json]');
+   console.log('Usage: node scripts/intake-cap-backlog.mjs --repo <owner/repo> | --all-tracks [--pool <N>] [--mode enforce] [--lockout-mode enforce] [--evidence-dir <dir>] [--evidence-dir-map <json>] [--run] [--max-close <N>] [--json]');
    process.exit(0);
   }else throw Error(`Unknown argument: ${arg}`);
  }
@@ -149,7 +165,7 @@ export async function fetchOpenPrsForBacklog(github,{branch='research',maxPrs=50
   for(const node of conn.nodes){
    if(!node||!positiveId(node.number))continue;
    const authorId=positiveId(node.author?.databaseId)?node.author.databaseId:null;
-   const isSubmission=node.baseRefName===branch&&addsResearchRecord(node.files);
+   const isSubmission=node.baseRefName===branch?addsResearchRecord(node.files):false;
    const comments=(node.comments?.nodes||[]).filter(Boolean);
    let verifiedClaim=null;
    for(const c of comments){
@@ -318,6 +334,7 @@ function computeTopCreditedWallets({indexEntries,deployment,submissionPrs,prOutc
    creditShare14d:Number(share14d.toFixed(3)),
    cap:computedCap,
    openPrs:w.openPrs,
+   eligible:w.untouched,
    untouched:w.untouched,
    held:w.held,
    wouldClose:w.wouldClose,
@@ -326,8 +343,9 @@ function computeTopCreditedWallets({indexEntries,deployment,submissionPrs,prOutc
 }
 
 export function analyzeTrackBacklog({repo,prs,truncated=false,indexEntries=[],deployment=null,config,now=Date.now()}){
- const submissionPrs=prs.filter(pr=>pr.isSubmission);
- const nonSubmissionPrs=prs.filter(pr=>!pr.isSubmission);
+ const submissionPrs=prs.filter(pr=>pr.isSubmission===true);
+ const incompleteFilePrs=prs.filter(pr=>pr.isSubmission===null);
+ const nonSubmissionPrs=prs.filter(pr=>pr.isSubmission!==true&&pr.isSubmission!==null);
 
  const registeredPrNumbers=new Set();
  const creditedAuthorIds=new Set();
@@ -368,7 +386,7 @@ export function analyzeTrackBacklog({repo,prs,truncated=false,indexEntries=[],de
    else uncreditedByTier.tier3++;
   }
 
-  const overCap=Boolean(decision?.overCapAtOpen||decision?.holdReason||(isTier2&&decision&&decision.eligibleForSelection===false));
+  const overCap=Boolean(decision?.overCapAtOpen||decision?.holdReason||(decision?.tier===2&&decision.eligibleForSelection===false));
   if(overCap&&pr.authorId!==null)accountsOverCap.add(pr.authorId);
 
   if(isTier1||!overCap){
@@ -413,6 +431,8 @@ export function analyzeTrackBacklog({repo,prs,truncated=false,indexEntries=[],de
   now,
  });
  const top20AnyClosed=top20CreditedWallets.some(w=>w.wouldClose>0);
+ const eligibleTier2Count=untouched.filter(x=>x.tier===2).length;
+ const heldNonLockedCount=held.filter(x=>!x.decision?.lockedOut).length;
 
  return {
   repo,
@@ -420,12 +440,19 @@ export function analyzeTrackBacklog({repo,prs,truncated=false,indexEntries=[],de
   totals:{
    openPrs:prs.length,
    submissionPrs:submissionPrs.length,
+   incompleteFilePrsSkipped:incompleteFilePrs.length,
    nonSubmissionPrsSkipped:nonSubmissionPrs.length,
    accountsOverCap:accountsOverCap.size,
    untouched:untouched.length,
    untouchedTier1:untouched.filter(x=>x.tier===1).length,
    held:held.length,
    wouldClose:wouldClose.length,
+  },
+  workConserving:{
+   threshold:WORK_CONSERVING_MIN_ELIGIBLE,
+   eligibleTier2Count,
+   heldNonLockedCount,
+   wouldFireWorkConserving:eligibleTier2Count<WORK_CONSERVING_MIN_ELIGIBLE,
   },
   uncredited:{
    distinctAccounts:uncreditedAccounts.size,
@@ -455,15 +482,16 @@ function formatTextReport(report,closedResults=null){
  const lines=[];
  lines.push(`=== ${report.repo} ===`);
  if(report.truncated)lines.push('  WARNING: Open PR listing reached --max-prs limit; counts are a lower bound.');
- lines.push(`  Open PRs: ${report.totals.openPrs} (${report.totals.submissionPrs} research submissions, ${report.totals.nonSubmissionPrsSkipped} non-submission/maintenance skipped)`);
+ lines.push(`  Open PRs: ${report.totals.openPrs} (${report.totals.submissionPrs} research submissions, ${report.totals.nonSubmissionPrsSkipped} non-submission/maintenance skipped${report.totals.incompleteFilePrsSkipped?`, ${report.totals.incompleteFilePrsSkipped} incomplete-file skipped`:''})`);
  lines.push(`  Accounts over cap: ${report.totals.accountsOverCap}`);
  lines.push(`  Submissions: ${report.totals.untouched} untouched (${report.totals.untouchedTier1} Tier 1 registered), ${report.totals.held} held (Tier 2 claimed, never closed), ${report.totals.wouldClose} would close (Tier 3 unclaimed)`);
+ lines.push(`  Work-conserving release (threshold=${report.workConserving.threshold}): eligibleTier2=${report.workConserving.eligibleTier2Count}, heldNonLocked=${report.workConserving.heldNonLockedCount}, wouldFire=${report.workConserving.wouldFireWorkConserving}`);
  lines.push(`  Uncredited pool (configured=${report.uncredited.configuredPool}): ${report.uncredited.distinctAccounts} distinct uncredited accounts holding ${report.uncredited.openPrs} open PRs (T1=${report.uncredited.byTier.tier1}, T2=${report.uncredited.byTier.tier2}, T3=${report.uncredited.byTier.tier3})`);
  lines.push(`  Held PR idle age: <=3d: ${report.heldIdleAge.le3d}, >3d: ${report.heldIdleAge.gt3d}, >7d: ${report.heldIdleAge.gt7d}, >14d: ${report.heldIdleAge.gt14d}`);
  lines.push(`  Observed 24h arrivals impact: ${report.arrivalsImpact24h.observedSubmissions24h} submissions -> ${report.arrivalsImpact24h.wouldBeUntouched} untouched, ${report.arrivalsImpact24h.wouldBeHeld} held, ${report.arrivalsImpact24h.wouldBeClosed} closed (${Math.round(report.arrivalsImpact24h.reductionShare*100)}% capped)`);
  lines.push(`  Top 20 credited wallets (0 closed confirmed: ${report.top20ZeroClosedConfirmed}):`);
  for(const w of report.top20CreditedWallets){
-  lines.push(`    ${w.wallet}  credited=${w.creditedAll} (14d: ${w.credited14d}/${w.decided14d}, share=${w.creditShare14d})  cap=${w.cap}  open=${w.openPrs} (untouched=${w.untouched}, held=${w.held}, close=${w.wouldClose})`);
+  lines.push(`    ${w.wallet}  authors=[${w.authorIds.join(',')}]  credited=${w.creditedAll} (14d: ${w.credited14d}/${w.decided14d}, share=${w.creditShare14d})  cap=${w.cap}  open=${w.openPrs} (eligible=${w.eligible}, held=${w.held}, close=${w.wouldClose})`);
  }
  if(closedResults){
   lines.push(`  Executed closes: ${closedResults.closed.length} closed, ${closedResults.errors.length} errors, ${closedResults.skippedByLimit} skipped by --max-close`);
@@ -477,13 +505,20 @@ export async function executeBacklogCloses({github,repo,wouldClose,config,maxClo
  let skippedByLimit=0;
  let skippedClaimed=0;
  for(const item of wouldClose){
-  // Hard safety invariant: NEVER close Tier 1 or Tier 2 PRs, and never close non-submissions.
-  if(item.tier!==3||item.pr.hasSignedClaim||!item.pr.isSubmission)continue;
+  // Hard safety invariant: NEVER close Tier 1 or Tier 2 PRs, and never close non-submissions or incomplete-file PRs.
+  if(item.tier!==3||item.pr.hasSignedClaim||item.pr.isSubmission!==true)continue;
+  const enforced=item.decision
+   ?(item.decision.enforcedOpenClose??hasEnforcedReason(item.decision.openCloseReasons??(item.decision.openCloseReason?[item.decision.openCloseReason]:[]),config))
+   :config?.mode==='enforce';
+  if(!enforced)continue;
   if(closed.length>=maxClose){skippedByLimit++;continue;}
   try{
-   if(!await isResearchSubmissionPr(github,item.pr.number)||!await currentResearchHead(github,item.pr,branch))continue;
+   if((await isResearchSubmissionPr(github,item.pr.number))!==true||!await currentResearchHead(github,item.pr,branch))continue;
    if(await hasVerifiedAuthorClaim(github,item.pr,{repository:repo})){skippedClaimed++;continue;}
-   const body=formatCapCloseComment({decision:item.decision,config,repo});
+   const reasons=Array.isArray(item.decision?.openCloseReasons)?item.decision.openCloseReasons:(item.decision?.openCloseReason?[item.decision.openCloseReason]:[]);
+   const enforcedReason=reasons.find(reason=>isReasonEnforced(reason,config))??item.decision?.openCloseReason??null;
+   const commentDecision=item.decision?{...item.decision,openCloseReason:enforcedReason}:item.decision;
+   const body=formatCapCloseComment({decision:commentDecision,config,repo});
    await github.request(`/issues/${item.pr.number}/comments`,{method:'POST',body:{body}});
    if(!await currentResearchHead(github,item.pr,branch))continue;
    if(await hasVerifiedAuthorClaim(github,item.pr,{repository:repo})){skippedClaimed++;continue;}
@@ -494,6 +529,30 @@ export async function executeBacklogCloses({github,repo,wouldClose,config,maxClo
   }
  }
  return {closed,errors,skippedByLimit,skippedClaimed};
+}
+
+export function resolveLocalEvidenceIndex(repo,{evidenceDir=null,evidenceDirMap=null,allTracks=false,repos=[]}={}){
+ const repoName=repo.split('/')[1]||repo;
+ if(evidenceDirMap){
+  const mapped=evidenceDirMap[repo]??evidenceDirMap[repoName]??null;
+  if(mapped){
+   const file=mapped.endsWith('.json')?mapped:path.join(mapped,'index.json');
+   if(!fs.existsSync(file))throw Error(`Local evidence index not found for ${repo}: ${file}`);
+   return {data:JSON.parse(fs.readFileSync(file,'utf8')),source:file};
+  }
+ }
+ if(evidenceDir){
+  const candidates=[
+   path.join(evidenceDir,repoName,'index.json'),
+   path.join(evidenceDir,repo,'index.json'),
+   ...(!allTracks&&repos.length<=1?[path.join(evidenceDir,'index.json')]:[]),
+  ];
+  for(const file of candidates){
+   if(fs.existsSync(file))return {data:JSON.parse(fs.readFileSync(file,'utf8')),source:file};
+  }
+  throw Error(`Local evidence index not found for ${repo} under ${evidenceDir} (tried: ${candidates.join(', ')})`);
+ }
+ return null;
 }
 
 export async function main(argv=process.argv.slice(2),env=process.env){
@@ -512,9 +571,10 @@ export async function main(argv=process.argv.slice(2),env=process.env){
  const reports=[];
  for(const repo of opts.repos){
   const github=new GitHub({repository:repo,token});
+  const localIndex=resolveLocalEvidenceIndex(repo,opts);
   const [{prs,truncated},indexFound,deployment]=await Promise.all([
    fetchOpenPrsForBacklog(github,{branch:opts.branch,maxPrs:opts.maxPrs}),
-   readEvidenceFile(github,'index.json').catch(()=>null),
+   localIndex?Promise.resolve(localIndex):readEvidenceFile(github,'index.json').catch(()=>null),
    fetchDeploymentFromMain(github),
   ]);
   const indexEntries=Array.isArray(indexFound?.data?.entries)?indexFound.data.entries:[];

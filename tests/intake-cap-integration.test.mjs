@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {privateKeyToAccount} from 'viem/accounts';
 import {GitHub} from '../src/github.mjs';
 import {digest,message} from '../src/security.mjs';
@@ -7,6 +10,8 @@ import {
  OPEN_PR_QUEUE_CAP_QUERY,
  OPEN_PR_QUEUE_QUERY,
  OPEN_PR_SUMMARY_QUERY,
+ activeMilestoneHashes,
+ capTrackScope,
  classifyQueuePrsForCap,
  lazyOpenPullRequests,
  listOpenPrSummaries,
@@ -14,9 +19,10 @@ import {
  selectAndDiagnoseOpenClaim,
  selectOpenClaim,
  selectOpenClaimOrQueue,
+ withLiveMilestones,
 } from '../github/open-select.mjs';
 import {readOnlyQueueGitHub} from '../github/open-read-ahead.mjs';
-import {resolvePreverifyCandidate,sweepPreverifyCandidate} from '../github/open-preverify.mjs';
+import {prepare,resolvePreverifyCandidate,sweepPreverifyCandidate} from '../github/open-preverify.mjs';
 
 const REPO='MuncleUscles/verified-ethereum';
 const CONTRACT='0x10092E065eA4cdbc29Be45Fc832E987b12192899';
@@ -39,7 +45,7 @@ const WALLETS=[
  privateKeyToAccount('0x8b3a350cf5c34c9194ca85829a2df0ec3153be0318b5e2d3348e872092edffba'),
 ];
 
-function problemFixture({milestones=[]}={}){
+function problemFixture({milestones=[],liveMilestones}={}){
  const policy={version:7,problem:'verified-ethereum',repository:REPO,branch:'research',...(milestones.length?{milestones}:{})};
  const deployment={
   protocolVersion:6,problem:'verified-ethereum',chainId:61999,repository:REPO,branch:'research',
@@ -53,6 +59,7 @@ function problemFixture({milestones=[]}={}){
   descriptor:{schemaVersion:5,id:'verified-ethereum',repository:REPO,branch:'research',configBranch:'main',
    protocol:{repository:'MuncleUscles/pnp.fun',commit:PROTO}},
   deployment,
+  ...(liveMilestones!==undefined?{liveMilestones}:{}),
  };
 }
 
@@ -328,7 +335,8 @@ test('OPEN_INTAKE_CAP=enforce: uncredited pool drains oldest N slots without dea
   id:'pr-77-aaaaaaaaaaaa-999999999999',contract:PAGED_PREDECESSOR,chainId:61999,repository:REPO,
   githubAuthorId:1005,wallet:WALLETS[4].address,status:'credited',decidedAt:'2026-12-10T00:00:00Z',
  };
- assert.equal(openTrackScope(problem.deployment)(pagedCredited),true,'openTrackScope includes pagedPredecessor');
+ assert.equal(openTrackScope(problem.deployment)(pagedCredited),false,'A2/C1: openTrackScope stays identical to main (excludes pagedPredecessor)');
+ assert.equal(capTrackScope(problem.deployment)(pagedCredited),true,'A2/C1: capTrackScope includes pagedPredecessor for cap accounting');
 
  const env={OPEN_INTAKE_CAP:'enforce',OPEN_INTAKE_UNCREDITED_POOL:'2'};
  const readEvidence=async file=>file==='index.json'?{entries:[pagedCredited]}:null;
@@ -363,19 +371,26 @@ test('post-verification active-milestone exemption works ONLY in open-select (re
    {id:'retired-ms',title:'Retired milestone theorem',statement_hash:RETIRED_HASH,bonus_points:1000,reserve_bps:2000,
     retired:{reason:'Superseded by corrected theorem statement in policy v7'}},
   ],
+  liveMilestones:[
+   {id:'active-ms',statement_hash:MILESTONE_HASH,retired:false,claimed:false},
+   {id:'retired-ms',statement_hash:RETIRED_HASH,retired:true,claimed:false},
+  ],
  });
  // Author 1001 (cap 1) has PR #1 (oldest, takes the 1 slot), PR #2 (active milestone), PR #3 (retired milestone).
+ // Author 1002 (cap 1) has eligible PR #4 so work-conserving release does not mask non-exempt holds.
  const c1=await signedClaim({pr:1,commentId:9001,wallet:WALLETS[0],authorId:1001,createdAt:'2026-12-14T10:00:00Z'});
  const c2=await signedClaim({pr:2,commentId:9002,wallet:WALLETS[0],authorId:1001,createdAt:'2026-12-14T10:01:00Z'});
  const c3=await signedClaim({pr:3,commentId:9003,wallet:WALLETS[0],authorId:1001,createdAt:'2026-12-14T10:02:00Z'});
+ const c4=await signedClaim({pr:4,commentId:9004,wallet:WALLETS[1],authorId:1002,createdAt:'2026-12-14T10:03:00Z'});
  const prs=[
   prItem({number:1,authorId:1001,createdAt:'2026-12-14T10:00:00Z',comments:[c1.comment]}),
   prItem({number:2,authorId:1001,createdAt:'2026-12-14T10:01:00Z',comments:[c2.comment]}),
   prItem({number:3,authorId:1001,createdAt:'2026-12-14T10:02:00Z',comments:[c3.comment]}),
+  prItem({number:4,authorId:1002,createdAt:'2026-12-14T10:03:00Z',comments:[c4.comment]}),
  ];
  const env={OPEN_INTAKE_CAP:'enforce',OPEN_INTAKE_SINCE:'2026-12-14T15:00:00Z'};
 
- // Case A: PR #2 has a POST-since verified preverify artifact matching active MILESTONE_HASH -> EXEMPT in open-select!
+ // Case A: PR #2 has a POST-since verified preverify artifact matching active MILESTONE_HASH -> EXEMPT in open-select (beats PR #4)!
  const ghA=mockGitHub({prs});
  const selectedA=await selectOpenClaim({
   github:ghA,problem,eventName:'schedule',env,now:()=>NOW_MS,
@@ -390,7 +405,7 @@ test('post-verification active-milestone exemption works ONLY in open-select (re
  });
  assert.equal(selectedA?.commentId,9002,'active milestone post-since pass is exempt in open-select');
 
- // Case B: PR #2's pass is in `older` (pre-OPEN_INTAKE_SINCE) and PR #3 matches only a RETIRED milestone -> neither exempt!
+ // Case B: PR #2's pass is in `older` (pre-OPEN_INTAKE_SINCE) and PR #3 matches only a RETIRED milestone -> neither exempt, so eligible PR #4 is chosen!
  const ghB=mockGitHub({prs});
  const selectedB=await selectOpenClaim({
   github:ghB,problem,eventName:'schedule',env,now:()=>NOW_MS,
@@ -402,10 +417,11 @@ test('post-verification active-milestone exemption works ONLY in open-select (re
   },
   log:{log(){},warn(){}},
  });
- assert.equal(selectedB,null,'older (pre-OPEN_INTAKE_SINCE) pass and retired milestone are NOT exempt');
+ assert.equal(selectedB?.commentId,9004,'older (pre-OPEN_INTAKE_SINCE) pass and retired milestone are NOT exempt');
 
  // Case C: open-preverify NEVER exempts held PR #2 even when active milestones exist!
- const ghC=mockGitHub({prs,commentsById:new Map([[9002,c2.comment]])});
+ const preverifyPrs=prs.slice(0,3);
+ const ghC=mockGitHub({prs:preverifyPrs,commentsById:new Map([[9002,c2.comment]])});
  const sweepIntake=[];
  const swept=await sweepPreverifyCandidate({
   github:ghC,problem,entries:[],env,now:()=>NOW_MS,
@@ -535,17 +551,19 @@ test('MUST-FIX #1 & #2: explicit wallet overrides older inline wallet, missing P
  // MUST-FIX #1: REST fallback (isSubmission === undefined) does NOT silently disable cap holding on schedule scan
  const c2=await signedClaim({pr:2,commentId:9010,wallet:WALLETS[2],authorId:3003,createdAt:'2026-12-14T10:00:00Z'});
  const c3=await signedClaim({pr:3,commentId:9011,wallet:WALLETS[2],authorId:3003,createdAt:'2026-12-14T10:01:00Z'});
+ const c4=await signedClaim({pr:4,commentId:9012,wallet:WALLETS[3],authorId:4004,createdAt:'2026-12-14T10:02:00Z'});
  const restPrs=[
   prItem({number:2,authorId:3003,createdAt:'2026-12-14T10:00:00Z',comments:[c2.comment]}),
   prItem({number:3,authorId:3003,createdAt:'2026-12-14T10:01:00Z',comments:[c3.comment]}),
+  prItem({number:4,authorId:4004,createdAt:'2026-12-14T10:02:00Z',comments:[c4.comment]}),
  ];
  const ghRest=mockGitHub({prs:restPrs,commentsById:new Map([[9011,c3.comment]]),restFallback:true});
- const heldRest=await selectOpenClaim({
+ const selectedRest=await selectOpenClaim({
   github:ghRest,problem,eventName:'schedule',excludeCommentIds:[9010],
   env:{OPEN_INTAKE_CAP:'enforce'},now:()=>NOW_MS,readEvidence:async()=>null,
   intake:{has:async()=>true},log:{log(){},warn(){}},
  });
- assert.equal(heldRest,null,'REST fallback still holds over-cap PR #3 on schedule scan');
+ assert.equal(selectedRest?.commentId,9012,'REST fallback still holds over-cap PR #3 and selects eligible PR #4');
 
  // MUST-FIX #1: missing PR from listing checks isResearchSubmissionPr (holds submission, skips maintenance)
  const ghMissing=mockGitHub({prs:[restPrs[0]],commentsById:new Map([[9011,c3.comment]])});
@@ -565,17 +583,22 @@ test('MUST-FIX #4 & NTH #1: already-claimed milestone (intake index or liveMiles
   milestones:[
    {id:'ms-1',title:'Milestone one theorem',statement_hash:MILESTONE_HASH,bonus_points:1000,reserve_bps:2000},
   ],
+  liveMilestones:[
+   {id:'ms-1',statement_hash:MILESTONE_HASH,retired:false,claimed:false},
+  ],
  });
  const c1=await signedClaim({pr:1,commentId:9001,wallet:WALLETS[0],authorId:1001,createdAt:'2026-12-14T10:00:00Z'});
  const c2=await signedClaim({pr:2,commentId:9002,wallet:WALLETS[0],authorId:1001,createdAt:'2026-12-14T10:01:00Z'});
+ const c3=await signedClaim({pr:3,commentId:9003,wallet:WALLETS[1],authorId:1002,createdAt:'2026-12-14T10:02:00Z'});
  const prs=[
   prItem({number:1,authorId:1001,createdAt:'2026-12-14T10:00:00Z',comments:[c1.comment]}),
   prItem({number:2,authorId:1001,createdAt:'2026-12-14T10:01:00Z',comments:[c2.comment]}),
+  prItem({number:3,authorId:1002,createdAt:'2026-12-14T10:02:00Z',comments:[c3.comment]}),
  ];
  const env={OPEN_INTAKE_CAP:'enforce'};
  const intakeFile=`intake/${CONTRACT.toLowerCase()}.json`;
 
- // Case 1: MILESTONE_HASH is already credited in intake/<contract>.json -> NOT exempt!
+ // Case 1: MILESTONE_HASH is already credited in intake/<contract>.json -> NOT exempt (eligible PR #3 selected)!
  const selectedClaimed=await selectOpenClaim({
   github:mockGitHub({prs}),problem,eventName:'schedule',env,now:()=>NOW_MS,
   excludeCommentIds:[9001],
@@ -585,9 +608,9 @@ test('MUST-FIX #4 & NTH #1: already-claimed milestone (intake index or liveMiles
   fetchPreverify:async()=>({ok:true,attestation:{evidence:{statement_hash:MILESTONE_HASH}}}),
   log:{log(){},warn(){}},
  });
- assert.equal(selectedClaimed,null,'milestone already credited in intake/<contract>.json is NOT exempt');
+ assert.equal(selectedClaimed?.commentId,9003,'milestone already credited in intake/<contract>.json is NOT exempt');
 
- // Case 2: MILESTONE_HASH is marked claimed in problem.liveMilestones -> NOT exempt!
+ // Case 2: MILESTONE_HASH is marked claimed in problem.liveMilestones -> NOT exempt (eligible PR #3 selected)!
  const selectedLiveClaimed=await selectOpenClaim({
   github:mockGitHub({prs}),
   problem:{...problem,liveMilestones:[{id:'ms-1',statement_hash:MILESTONE_HASH,claimed:true,claimed_by:'pr-99-aaaaaaaaaaaa-bbbbbbbbbbbb'}]},
@@ -597,7 +620,7 @@ test('MUST-FIX #4 & NTH #1: already-claimed milestone (intake index or liveMiles
   fetchPreverify:async()=>({ok:true,attestation:{evidence:{statement_hash:MILESTONE_HASH}}}),
   log:{log(){},warn(){}},
  });
- assert.equal(selectedLiveClaimed,null,'milestone marked claimed in liveMilestones is NOT exempt');
+ assert.equal(selectedLiveClaimed?.commentId,9003,'milestone marked claimed in liveMilestones is NOT exempt');
 
  // Case 3 (NTH #1): conflicting PR (mergeable: false) or stale head does NOT call fetchPreverify
  let fetchCalls=0;
@@ -649,4 +672,299 @@ test('MUST-FIX #7: selectAndDiagnoseOpenClaim suppresses diagnostic comment when
  assert.equal(queued.fallback,true);
  assert.equal(queued.selected?.commentId,9001,'fallback selects eligible PR #1');
  assert.equal(gh2.calls.graphql,1,'GraphQL listing is fetched ONCE and shared between classifyForByComment and fallback queue()');
+});
+
+test('A1 + C2: unfunded Tier-2 PR never consumes a slot or stalls selection with pool=1',async()=>{
+ const problem=problemFixture();
+ const c1=await signedClaim({pr:1,commentId:9001,wallet:WALLETS[0],authorId:1001,createdAt:'2026-12-14T10:00:00Z'});
+ const c2=await signedClaim({pr:2,commentId:9002,wallet:WALLETS[1],authorId:1002,createdAt:'2026-12-14T10:01:00Z'});
+ const prs=[
+  prItem({number:1,authorId:1001,createdAt:'2026-12-14T10:00:00Z',comments:[c1.comment]}),
+  prItem({number:2,authorId:1002,createdAt:'2026-12-14T10:01:00Z',comments:[c2.comment]}),
+ ];
+ const env={OPEN_INTAKE_CAP:'enforce',OPEN_INTAKE_UNCREDITED_POOL:'1'};
+ // PR #1 is unfunded (intake.has returns false); PR #2 is funded -> PR #2 MUST be selected!
+ const selected=await selectOpenClaim({
+  github:mockGitHub({prs}),problem,eventName:'schedule',env,now:()=>NOW_MS,
+  readEvidence:async()=>null,
+  intake:{has:async item=>item.claim.pr===2},
+  log:{log(){},warn(){}},
+ });
+ assert.equal(selected?.commentId,9002,'funded PR #2 is selected when older PR #1 is unfunded under pool=1');
+});
+
+test('Brief Addition #9: work-conserving release selects cap/pool-held claims best-record-first, and NEVER releases failure-lockout',async()=>{
+ const problem=problemFixture();
+ // Author 1001: 0 credits (cap 1), 1 Tier-1 active -> PR #1 held by account-cap.
+ // Author 1002: 5 credits in 14d (cap 7), 7 Tier-1 active -> PR #2 held by account-cap (higher cap & credited14d!).
+ // Author 1003: 0 credits + 3 recent penalty failures -> PR #3 held by failure-lockout (NEVER work-conserving!).
+ const c1=await signedClaim({pr:1,commentId:9001,wallet:WALLETS[0],authorId:1001,createdAt:'2026-12-14T10:00:00Z'});
+ const c2=await signedClaim({pr:2,commentId:9002,wallet:WALLETS[1],authorId:1002,createdAt:'2026-12-14T10:05:00Z'});
+ const c3=await signedClaim({pr:3,commentId:9003,wallet:WALLETS[2],authorId:1003,createdAt:'2026-12-14T09:00:00Z'});
+ const indexEntries=[
+  // Author 1001 fills cap 1 with an off-listing Tier-1 entry
+  {id:'pr-50-aaaaaaaaaaaa-111111111111',contract:CONTRACT,chainId:61999,repository:REPO,pr:50,head:'c'.repeat(40),
+   githubAuthorId:1001,wallet:WALLETS[0].address,status:'submitted',updatedAt:'2026-12-14T17:00:00Z'},
+  // Author 1002 has 5 recent credits (cap 7) and 7 off-listing Tier-1 entries
+  ...Array.from({length:5},(_,i)=>({
+   id:`pr-6${i}-aaaaaaaaaaaa-22222222222${i}`,contract:CONTRACT,chainId:61999,repository:REPO,
+   githubAuthorId:1002,wallet:WALLETS[1].address,status:'credited',decidedAt:`2026-12-12T10:0${i}:00Z`,
+  })),
+  ...Array.from({length:7},(_,i)=>({
+   id:`pr-7${i}-aaaaaaaaaaaa-33333333333${i}`,contract:CONTRACT,chainId:61999,repository:REPO,pr:70+i,head:'d'.repeat(40),
+   githubAuthorId:1002,wallet:WALLETS[1].address,status:'submitted',updatedAt:'2026-12-14T17:00:00Z',
+  })),
+  // Author 1003 has 3 recent penalty failures -> locked out!
+  ...Array.from({length:3},(_,i)=>({
+   id:`pr-8${i}-aaaaaaaaaaaa-44444444444${i}`,contract:CONTRACT,chainId:61999,repository:REPO,
+   githubAuthorId:1003,wallet:WALLETS[2].address,status:'rejected',failureKind:'jury-rejection',decidedAt:`2026-12-14T17:1${i}:00Z`,
+  })),
+ ];
+ const env={OPEN_INTAKE_CAP:'enforce',OPEN_INTAKE_FAILURE_LOCKOUT:'enforce'};
+ const readEvidence=async file=>file==='index.json'?{entries:indexEntries}:null;
+
+ // 1. With PR #1 (cap 1, older), PR #2 (cap 7, newer), and PR #3 (locked out):
+ // Work-conserving release MUST pick PR #2 (best record: cap 7 > cap 1) and skip PR #3!
+ const prs=[
+  prItem({number:3,authorId:1003,createdAt:'2026-12-14T09:00:00Z',comments:[c3.comment]}),
+  prItem({number:1,authorId:1001,createdAt:'2026-12-14T10:00:00Z',comments:[c1.comment]}),
+  prItem({number:2,authorId:1002,createdAt:'2026-12-14T10:05:00Z',comments:[c2.comment]}),
+ ];
+ const selected=await selectOpenClaim({
+  github:mockGitHub({prs}),problem,eventName:'schedule',env,now:()=>NOW_MS,
+  readEvidence,intake:{has:async()=>true},log:{log(){},warn(){}},
+ });
+ assert.equal(selected?.commentId,9002,'work-conserving release prefers higher cap / credited14d PR #2 over older cap-1 PR #1');
+
+ // 2. With ONLY locked-out PR #3 open: work-conserving release NEVER releases failure-lockout!
+ const lockedOnly=await selectOpenClaim({
+  github:mockGitHub({prs:[prs[0]]}),problem,eventName:'schedule',env,now:()=>NOW_MS,
+  readEvidence,intake:{has:async()=>true},log:{log(){},warn(){}},
+ });
+ assert.equal(lockedOnly,null,'work-conserving release NEVER releases failure-lockout');
+});
+
+test('C3 + C5 + C6 + C7 + C8: exact candidate binding, wallet reservations in REST, saved worker journal, claimId-bound Tier 1, and off-listing Tier 1',async()=>{
+ const problem=problemFixture();
+ // C3: One PR with two current-head comments: older comment 9001 uses eligible WALLETS[0], newer comment 9002 uses locked-out WALLETS[1].
+ const c1Eligible=await signedClaim({pr:1,commentId:9001,wallet:WALLETS[0],authorId:1001,createdAt:'2026-12-14T10:00:00Z'});
+ const c1Locked=await signedClaim({pr:1,commentId:9002,wallet:WALLETS[1],authorId:1001,createdAt:'2026-12-14T10:05:00Z'});
+ const lockedWalletEntries=Array.from({length:3},(_,i)=>({
+  id:`pr-9${i}-aaaaaaaaaaaa-55555555555${i}`,contract:CONTRACT,chainId:61999,repository:REPO,
+  githubAuthorId:2002,wallet:WALLETS[1].address,status:'rejected',failureKind:'jury-rejection',decidedAt:`2026-12-14T17:1${i}:00Z`,
+ }));
+ const env={OPEN_INTAKE_CAP:'enforce',OPEN_INTAKE_FAILURE_LOCKOUT:'enforce'};
+ const c3Prs=[prItem({number:1,authorId:1001,createdAt:'2026-12-14T10:00:00Z',comments:[c1Eligible.comment,c1Locked.comment]})];
+ const selectedC3=await selectOpenClaim({
+  github:mockGitHub({prs:c3Prs}),problem,eventName:'schedule',env,now:()=>NOW_MS,
+  readEvidence:async file=>file==='index.json'?{entries:lockedWalletEntries}:null,
+  intake:{has:async()=>true},log:{log(){},warn(){}},
+ });
+ assert.equal(selectedC3?.commentId,9001,'C3: eligible older comment 9001 is NOT held by newer locked-out wallet comment 9002 on same PR');
+
+ const sweptC3=await sweepPreverifyCandidate({
+  github:mockGitHub({prs:c3Prs}),problem,entries:[],trackEntries:lockedWalletEntries,env,now:()=>NOW_MS,
+  readEvidence:async()=>null,intake:{has:async()=>true},pending:async()=>false,
+  state:async()=>({verified:new Set(),attempted:new Set(),retryable:new Set(),older:new Set()}),
+  log:{log(){},warn(){}},
+ });
+ assert.equal(sweptC3?.candidate?.commentId,9001,'C3: preverify sweep selects eligible comment 9001 without cross-contamination from comment 9002');
+
+ // C5 + C8: Off-listing Tier-1 reservation for WALLETS[2] (author 3001) blocks different author 3002 sharing WALLETS[2] (cap 1) even under REST fallback!
+ const cShared=await signedClaim({pr:2,commentId:9010,wallet:WALLETS[2],authorId:3002,createdAt:'2026-12-14T10:00:00Z'});
+ const cOther=await signedClaim({pr:3,commentId:9011,wallet:WALLETS[3],authorId:3003,createdAt:'2026-12-14T10:01:00Z'});
+ const offListingTier1=[{
+  id:'pr-999-aaaaaaaaaaaa-666666666666',contract:CONTRACT,chainId:61999,repository:REPO,pr:999,head:'e'.repeat(40),
+  githubAuthorId:3001,wallet:WALLETS[2].address,status:'submitted',updatedAt:'2026-12-14T17:00:00Z',
+ }];
+ const c5Prs=[
+  prItem({number:2,authorId:3002,createdAt:'2026-12-14T10:00:00Z',comments:[cShared.comment]}),
+  prItem({number:3,authorId:3003,createdAt:'2026-12-14T10:01:00Z',comments:[cOther.comment]}),
+ ];
+ const selectedC5=await selectOpenClaim({
+  github:mockGitHub({prs:c5Prs,restFallback:true}),problem,eventName:'schedule',env,now:()=>NOW_MS,
+  readEvidence:async file=>file==='index.json'?{entries:offListingTier1}:null,
+  intake:{has:async()=>true},log:{log(){},warn(){}},
+ });
+ assert.equal(selectedC5?.commentId,9011,'C5/C8: off-listing Tier-1 wallet reservation holds shared-wallet author 3002 in REST fallback and selects PR #3');
+
+ // C6: Exact saved worker journal (reports/<id>.json) whose index write failed is NEVER held even when author is locked out!
+ const c6=await signedClaim({pr:4,commentId:9020,wallet:WALLETS[1],authorId:2002,createdAt:'2026-12-14T10:00:00Z'});
+ const savedJournal={
+  id:c6.id,commentId:9020,commentCreatedAt:c6.createdAt,contract:CONTRACT,chainId:61999,repository:REPO,
+  pr:4,head:HEAD,base:BASE,claim:c6.envelope,status:'verifying',transactions:{register:{hash:'0x'+'2'.repeat(64)}},
+ };
+ const selectedC6=await selectOpenClaim({
+  github:mockGitHub({prs:[prItem({number:4,authorId:2002,createdAt:'2026-12-14T10:00:00Z',comments:[c6.comment]})]}),
+  problem,eventName:'schedule',env,now:()=>NOW_MS,
+  readEvidence:async file=>{
+   if(file==='index.json')return {entries:lockedWalletEntries};
+   if(file===`reports/${c6.id}.json`)return savedJournal;
+   return null;
+  },
+  intake:{has:async()=>true},log:{log(){},warn(){}},
+ });
+ assert.equal(selectedC6?.commentId,9020,'C6: exact saved worker journal bypasses cap/lockout hold even when missing from index.json');
+
+ // C7: Active Tier-1 entry for claim A on PR #5 does NOT grant Tier-1 exemption to different locked-out claim B on PR #5.
+ const c7A=await signedClaim({pr:5,commentId:9030,wallet:WALLETS[0],authorId:2002,createdAt:'2026-12-14T10:00:00Z'});
+ const c7B=await signedClaim({pr:5,commentId:9031,wallet:WALLETS[1],authorId:2002,createdAt:'2026-12-14T10:01:00Z'});
+ const c7Index=[
+  ...lockedWalletEntries,
+  {id:c7A.id,commentId:9030,contract:CONTRACT,chainId:61999,repository:REPO,pr:5,head:HEAD,
+   githubAuthorId:2002,wallet:WALLETS[0].address,status:'submitted',updatedAt:'2026-12-14T17:00:00Z'},
+ ];
+ const c7Prs=[prItem({number:5,authorId:2002,createdAt:'2026-12-14T10:00:00Z',comments:[c7A.comment,c7B.comment]})];
+ const heldC7=await selectOpenClaim({
+  github:mockGitHub({prs:c7Prs,commentsById:new Map([[9031,c7B.comment]])}),
+  problem,eventName:'issue_comment',
+  event:{action:'created',issue:{number:5,pull_request:{}},comment:c7B.comment},
+  env,now:()=>NOW_MS,
+  readEvidence:async file=>file==='index.json'?{entries:c7Index}:null,
+  intake:{has:async()=>true},log:{log(){},warn(){}},
+ });
+ assert.equal(heldC7,null,'C7: Tier-1 entry for claim A does NOT exempt distinct claim B on same PR/head');
+});
+
+test('C10: withLiveMilestones and intake/<contract>.json fail closed on error',async()=>{
+ const baseProblem=problemFixture({
+  milestones:[{id:'ms-1',title:'Active milestone',statement_hash:MILESTONE_HASH,bonus_points:1000,reserve_bps:2000}],
+ });
+ const warnings=[];
+ const failProblem=await withLiveMilestones(baseProblem,{},{
+  env:{OPEN_INTAKE_CAP:'enforce'},
+  readContract:async()=>{throw Error('RPC down');},
+  log:{warn:m=>warnings.push(m)},
+ });
+ assert.equal(failProblem.liveMilestones,null,'withLiveMilestones sets liveMilestones=null on RPC error');
+ assert.equal(activeMilestoneHashes(failProblem.policy,{liveMilestones:failProblem.liveMilestones}).size,0,'activeMilestoneHashes fails closed when liveMilestones is null');
+ assert.ok(warnings.some(w=>/fail-closed/i.test(w)));
+
+ // Also fail closed when intake/<contract>.json read throws!
+ const liveProblem={...baseProblem,liveMilestones:[{id:'ms-1',statement_hash:MILESTONE_HASH,retired:false,claimed:false}]};
+ const c1=await signedClaim({pr:1,commentId:9001,wallet:WALLETS[0],authorId:1001,createdAt:'2026-12-14T10:00:00Z'});
+ const c2=await signedClaim({pr:2,commentId:9002,wallet:WALLETS[0],authorId:1001,createdAt:'2026-12-14T10:01:00Z'});
+ const c3=await signedClaim({pr:3,commentId:9003,wallet:WALLETS[1],authorId:1002,createdAt:'2026-12-14T10:02:00Z'});
+ const prs=[
+  prItem({number:1,authorId:1001,createdAt:'2026-12-14T10:00:00Z',comments:[c1.comment]}),
+  prItem({number:2,authorId:1001,createdAt:'2026-12-14T10:01:00Z',comments:[c2.comment]}),
+  prItem({number:3,authorId:1002,createdAt:'2026-12-14T10:02:00Z',comments:[c3.comment]}),
+ ];
+ const intakeWarnings=[];
+ const selected=await selectOpenClaim({
+  github:mockGitHub({prs}),problem:liveProblem,eventName:'schedule',
+  env:{OPEN_INTAKE_CAP:'enforce'},now:()=>NOW_MS,excludeCommentIds:[9001],
+  readEvidence:async file=>{if(file.startsWith('intake/'))throw Error('GitHub 500');return null;},
+  intake:{has:async()=>true},
+  listArtifactState:async()=>({verified:new Set([c2.id]),attempted:new Set(),retryable:new Set(),older:new Set()}),
+  fetchPreverify:async()=>({ok:true,attestation:{evidence:{statement_hash:MILESTONE_HASH}}}),
+  log:{log(){},warn:m=>intakeWarnings.push(m)},
+ });
+ assert.equal(selected?.commentId,9003,'C10: failed intake/<contract>.json read disables milestone exemption (fail-closed) and selects PR #3');
+ assert.ok(intakeWarnings.some(w=>/fail-closed/i.test(w)));
+});
+
+test('C11: incomplete file page (isSubmission === null) is NOT skipped from cap enforcement in open-select and open-preverify',async()=>{
+ const problem=problemFixture();
+ const c1=await signedClaim({pr:1,commentId:9001,wallet:WALLETS[0],authorId:1001,createdAt:'2026-12-14T10:00:00Z'});
+ const prWithUnknownFiles={...prItem({number:1,authorId:1001,createdAt:'2026-12-14T10:00:00Z',comments:[c1.comment]}),isSubmission:null};
+ const lockedEntries=Array.from({length:3},(_,i)=>({
+  id:`pr-9${i}-aaaaaaaaaaaa-77777777777${i}`,contract:CONTRACT,chainId:61999,repository:REPO,
+  githubAuthorId:1001,wallet:WALLETS[0].address,status:'rejected',failureKind:'jury-rejection',decidedAt:`2026-12-14T17:1${i}:00Z`,
+ }));
+ const env={OPEN_INTAKE_CAP:'enforce',OPEN_INTAKE_FAILURE_LOCKOUT:'enforce'};
+ const sel=await selectOpenClaim({
+  github:mockGitHub({prs:[prWithUnknownFiles]}),problem,eventName:'schedule',env,now:()=>NOW_MS,
+  listPulls:async()=>[prWithUnknownFiles],
+  readEvidence:async file=>file==='index.json'?{entries:lockedEntries}:null,
+  intake:{has:async()=>true},log:{log(){},warn(){}},
+ });
+ assert.equal(sel,null,'C11: open-select enforces cap/lockout when isSubmission === null');
+
+ // Also in open-preverify sweep (mock GraphQL returning hasNextPage: true for files)
+ const ghTrunc=mockGitHub({prs:[prWithUnknownFiles]});
+ const origGraphql=ghTrunc.graphql;
+ ghTrunc.graphql=async(q,v)=>{
+  const res=await origGraphql(q,v);
+  for(const n of res.repository.pullRequests.nodes){if(n.files)n.files.pageInfo.hasNextPage=true;}
+  return res;
+ };
+ const swept=await sweepPreverifyCandidate({
+  github:ghTrunc,problem,entries:[],trackEntries:lockedEntries,env,now:()=>NOW_MS,
+  readEvidence:async()=>null,intake:{has:async()=>true},pending:async()=>false,
+  state:async()=>({verified:new Set(),attempted:new Set(),retryable:new Set(),older:new Set()}),
+  log:{log(){},warn(){}},
+ });
+ assert.equal(swept,null,'C11: open-preverify enforces cap/lockout when files.pageInfo.hasNextPage === true (isSubmission === null)');
+});
+
+test('C13: warmSweep re-checks hinted claim against current cap/lockout state before starting warm round',async()=>{
+ const problem=problemFixture();
+ const c1=await signedClaim({pr:1,commentId:9001,wallet:WALLETS[0],authorId:1001,createdAt:'2026-12-14T10:00:00Z'});
+ const prs=[prItem({number:1,authorId:1001,createdAt:'2026-12-14T10:00:00Z',comments:[c1.comment]})];
+ const gh=mockGitHub({prs,commentsById:new Map([[9001,c1.comment]])});
+ const lockedEntries=Array.from({length:3},(_,i)=>({
+  id:`pr-9${i}-aaaaaaaaaaaa-88888888888${i}`,contract:CONTRACT,chainId:61999,repository:REPO,
+  githubAuthorId:1001,wallet:WALLETS[0].address,status:'rejected',failureKind:'jury-rejection',decidedAt:`2026-12-14T17:1${i}:00Z`,
+ }));
+ const tmpOut=path.join(os.tmpdir(),`preverify-c13-${Date.now()}.out`);
+ const intakeCalls=[];
+ const res=await prepare({
+  github:gh,problem,
+  env:{
+   GITHUB_EVENT_NAME:'schedule',
+   GITHUB_REF:'refs/heads/main',
+   GITHUB_REPOSITORY:REPO,
+   GITHUB_SHA:BASE,
+   GITHUB_OUTPUT:tmpOut,
+   TRUSTED_LEAN_IMAGE:`sha256:${'a'.repeat(64)}`,
+   PREVERIFY_WARM_ROUND:'2',
+   PREVERIFY_WARM_NEXT:JSON.stringify([{id:c1.id,commentId:9001}]),
+   PREVERIFY_SWEEP_STARTED_AT:String(Math.floor(NOW_MS/1000)),
+   PREVERIFY_SWEEP_SLOT:'0',
+   PREVERIFY_SWEEP_SLOTS:'1',
+   OPEN_INTAKE_CAP:'enforce',
+   OPEN_INTAKE_FAILURE_LOCKOUT:'enforce',
+  },
+  readEvidence:async file=>file==='index.json'?{entries:lockedEntries}:null,
+  intake:{has:async item=>{intakeCalls.push(item.id);return true;}},
+  sweep:{pending:async()=>false,mergeable:async()=>({ok:true})},
+  now:()=>NOW_MS+1000,
+ });
+ try{fs.unlinkSync(tmpOut);}catch{}
+ assert.equal(res,null,'C13: warmSweep skips hinted claim when contributor is now locked out');
+ assert.deepEqual(intakeCalls,[],'C13: locked-out warm hint never calls intake.has');
+});
+
+test('C14: with all cap vars unset and 6 recent failures, open-select emits exact legacy cooldownUntil diagnostic',async()=>{
+ const problem=problemFixture();
+ const c1=await signedClaim({pr:1,commentId:9001,wallet:WALLETS[0],authorId:1001,createdAt:'2026-12-14T10:00:00Z'});
+ const prs=[prItem({number:1,authorId:1001,createdAt:'2026-12-14T10:00:00Z',comments:[c1.comment]})];
+ const sixFailures=Array.from({length:6},(_,i)=>({
+  id:`pr-4${i}-aaaaaaaaaaaa-99999999999${i}`,contract:CONTRACT,chainId:61999,repository:REPO,
+  wallet:WALLETS[0].address,status:'rejected',decidedAt:new Date(NOW_MS-(6-i)*60_000).toISOString(),
+ }));
+ const expectedUntil=new Date(NOW_MS-60_000+30*60_000).toISOString();
+
+ // Cap off: emits exact legacy cooldown diagnostic.
+ const logsOff=[];
+ const selOff=await selectOpenClaim({
+  github:mockGitHub({prs}),problem,eventName:'schedule',env:{},now:()=>NOW_MS,
+  readEvidence:async file=>file==='index.json'?{entries:sixFailures}:null,
+  intake:{has:async()=>true},
+  log:{log:line=>logsOff.push(line),warn(){}},
+ });
+ assert.equal(selOff?.commentId,9001);
+ assert.ok(logsOff.includes(`Intake cooldown (report only): would delay ${c1.id} until ${expectedUntil}.`),
+  `expected legacy cooldown diagnostic, got: ${JSON.stringify(logsOff)}`);
+
+ // Cap enabled (report): suppresses legacy cooldown diagnostic.
+ const logsCap=[];
+ await selectOpenClaim({
+  github:mockGitHub({prs}),problem,eventName:'schedule',env:{OPEN_INTAKE_CAP:'report'},now:()=>NOW_MS,
+  readEvidence:async file=>file==='index.json'?{entries:sixFailures}:null,
+  intake:{has:async()=>true},
+  log:{log:line=>logsCap.push(line),warn(){}},
+ });
+ assert.equal(logsCap.some(l=>l.includes('Intake cooldown (report only):')),false,'legacy cooldown diagnostic is suppressed when cap is enabled');
 });

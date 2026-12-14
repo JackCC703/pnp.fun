@@ -6,9 +6,9 @@ import path from 'node:path';
 import {privateKeyToAccount} from 'viem/accounts';
 import {digest,message} from '../src/security.mjs';
 import {capConfig} from '../src/intake-cap.mjs';
-import {evaluateOpenPrCap,isResearchSubmissionPr,loadIntakeCapProblem} from '../github/open-intake-cap.mjs';
-import {backfillCapIndexEntries,extractAuthorIdFromReport,lookupPrAuthorIdsGraphQL} from '../scripts/backfill-cap-index.mjs';
-import {analyzeTrackBacklog,BACKLOG_PR_QUERY,executeBacklogCloses,fetchOpenPrsForBacklog,parseArgs} from '../scripts/intake-cap-backlog.mjs';
+import {evaluateOpenPrCap,isResearchSubmissionPr,loadIntakeCapProblem,MIN_GRAPHQL_RATE_LIMIT_REMAINING} from '../github/open-intake-cap.mjs';
+import {backfillCapIndexEntries,extractAuthorIdFromReport,lookupPrAuthorIdsGraphQL,writeBackfilledIndexWithCas} from '../scripts/backfill-cap-index.mjs';
+import {analyzeTrackBacklog,BACKLOG_PR_QUERY,executeBacklogCloses,fetchOpenPrsForBacklog,parseArgs,resolveLocalEvidenceIndex,WORK_CONSERVING_MIN_ELIGIBLE} from '../scripts/intake-cap-backlog.mjs';
 
 const REPO='MuncleUscles/pq-evm-blueprints';
 const CONTRACT='0x1111111111111111111111111111111111111111';
@@ -229,7 +229,7 @@ test('evaluateOpenPrCap closes when shared uncredited pool is full',async()=>{
  });
  assert.equal(res.action,'closed');
  assert.equal(res.reason,'uncredited-pool');
- assert.match(res.comment,/shared in-flight pool/);
+ assert.match(res.comment,/shared queue pool/);
 });
 
 test('evaluateOpenPrCap respects separate OPEN_INTAKE_FAILURE_LOCKOUT mode (report vs enforce)',async()=>{
@@ -273,7 +273,7 @@ test('evaluateOpenPrCap respects separate OPEN_INTAKE_FAILURE_LOCKOUT mode (repo
  });
  assert.equal(enforceRes.action,'closed');
  assert.equal(enforceRes.reason,'failure-lockout');
- assert.match(enforceRes.comment,/temporarily \*\*0\*\*/);
+ assert.match(enforceRes.comment,/paused until/);
  assert.equal(ghEnforce.calls.filter(c=>c.method!=='GET').length,2);
 });
 
@@ -681,4 +681,220 @@ test('lookupPrAuthorIdsGraphQL handles partial batch errors (deleted PRs) gracef
  assert.equal(authors.get(20),200);
  assert.equal(authors.get(30),300);
  assert.equal(authors.has(999),false);
+});
+
+test('evaluateOpenPrCap skips without writes when GraphQL rate-limit remaining is below 500 and logs budget otherwise',async()=>{
+ const config=capConfig({OPEN_INTAKE_CAP:'enforce'});
+ const logLow=makeLog();
+ const ghLow=makeMockGitHub();
+ ghLow.token='test-token';
+ ghLow.graphql=async()=>({rateLimit:{remaining:MIN_GRAPHQL_RATE_LIMIT_REMAINING-1,limit:5000,resetAt:'2026-12-14T19:00:00Z'}});
+ const lowRes=await evaluateOpenPrCap({
+  github:ghLow,
+  problem,
+  pr:makeEventPr({number:80,authorId:8001}),
+  config,
+  listOpenPrs:async()=>{throw Error('should not list PRs when GraphQL budget is already low');},
+  readIndex:async()=>{throw Error('should not read index when GraphQL budget is already low');},
+  now:NOW,
+  log:logLow,
+ });
+ assert.equal(lowRes.action,'skip-rate-limit');
+ assert.equal(lowRes.pr,80);
+ assert.equal(lowRes.rateLimit.remaining,499);
+ assert.equal(ghLow.calls.length,0);
+ assert.ok(logLow.warns.some(w=>w.includes('remaining=499')));
+
+ // Also fail-open if listing returns a low rateLimit after listing.
+ const logPost=makeLog();
+ const ghPost=makeMockGitHub();
+ const postRes=await evaluateOpenPrCap({
+  github:ghPost,
+  problem,
+  pr:makeEventPr({number:81,authorId:8001}),
+  config,
+  listOpenPrs:async()=>({
+   prs:[{number:79,id:7900,createdAt:'2026-12-14T17:00:00Z',headSha:'b'.repeat(40),authorId:8001,authorLogin:'alice',isDraft:false,isSubmission:true}],
+   truncated:false,
+   rateLimit:{remaining:250,limit:5000,resetAt:'2026-12-14T19:00:00Z'},
+  }),
+  readIndex:async()=>({entries:[]}),
+  now:NOW,
+  log:logPost,
+ });
+ assert.equal(postRes.action,'skip-rate-limit');
+ assert.equal(ghPost.calls.filter(c=>c.method!=='GET').length,0);
+
+ // When remaining >= 500, rateLimit is logged and normal evaluation proceeds.
+ const logOk=makeLog();
+ const ghOk=makeMockGitHub();
+ ghOk.token='test-token';
+ ghOk.graphql=async()=>({rateLimit:{remaining:4200,limit:5000,resetAt:'2026-12-14T19:00:00Z'}});
+ const okRes=await evaluateOpenPrCap({
+  github:ghOk,
+  problem,
+  pr:makeEventPr({number:82,authorId:8002}),
+  config,
+  listOpenPrs:async()=>({prs:[],truncated:false}),
+  readIndex:async()=>({entries:[]}),
+  now:NOW,
+  log:logOk,
+ });
+ assert.equal(okRes.action,'allow');
+ assert.equal(okRes.rateLimit.remaining,4200);
+ assert.ok(logOk.logs.some(entry=>JSON.parse(entry).rateLimit?.remaining===4200));
+});
+
+test('evaluateOpenPrCap leaves tri-state isSubmission === null PRs alone and excludes them from ranking',async()=>{
+ const config=capConfig({OPEN_INTAKE_CAP:'enforce'});
+ const github=makeMockGitHub();
+ const log=makeLog();
+
+ // Triggering PR has incomplete (>20) file evidence -> skip-incomplete-files, zero writes.
+ const incompleteRes=await evaluateOpenPrCap({
+  github,
+  problem,
+  pr:makeEventPr({number:90,authorId:9001,headSha:'a'.repeat(40)}),
+  config,
+  listOpenPrs:async()=>({
+   prs:[
+    {number:89,id:8900,createdAt:'2026-12-14T17:00:00Z',headSha:'b'.repeat(40),authorId:9001,authorLogin:'alice',isDraft:false,isSubmission:true},
+    {number:90,id:9000,createdAt:'2026-12-14T17:59:00Z',headSha:'a'.repeat(40),authorId:9001,authorLogin:'alice',isDraft:false,isSubmission:null},
+   ],
+   truncated:false,
+  }),
+  readIndex:async()=>({entries:[]}),
+  now:NOW,
+  log,
+ });
+ assert.equal(incompleteRes.action,'skip-incomplete-files');
+ assert.equal(incompleteRes.pr,90);
+ assert.equal(github.calls.filter(c=>c.method!=='GET').length,0);
+
+ // Another PR by the same author with isSubmission === null does not count against the author's cap.
+ const ghOther=makeMockGitHub();
+ const allowRes=await evaluateOpenPrCap({
+  github:ghOther,
+  problem,
+  pr:makeEventPr({number:92,authorId:9002,headSha:'c'.repeat(40)}),
+  config,
+  listOpenPrs:async()=>({
+   prs:[
+    {number:91,id:9100,createdAt:'2026-12-14T17:00:00Z',headSha:'d'.repeat(40),authorId:9002,authorLogin:'bob',isDraft:false,isSubmission:null},
+    {number:92,id:9200,createdAt:'2026-12-14T17:59:00Z',headSha:'c'.repeat(40),authorId:9002,authorLogin:'bob',isDraft:false,isSubmission:true},
+   ],
+   truncated:false,
+  }),
+  readIndex:async()=>({entries:[]}),
+  now:NOW,
+  log:makeLog(),
+ });
+ assert.equal(allowRes.action,'allow');
+ assert.equal(allowRes.decision.accountInFlight,1);
+});
+
+test('writeBackfilledIndexWithCas retries on 409 conflict without clobbering concurrent worker fields',async()=>{
+ const putBodies=[];
+ let putCalls=0;
+ const mockGh={
+  async request(url,opts={}){
+   if(url==='/contents/index.json'&&opts.method==='PUT'){
+    putCalls++;
+    putBodies.push(opts.body);
+    if(putCalls===1){
+     const err=Error('GitHub 409');
+     err.status=409;
+     throw err;
+    }
+    return {content:{sha:'sha-v3'}};
+   }
+   throw Error(`Unexpected request: ${opts.method||'GET'} ${url}`);
+  },
+ };
+
+ const initialEntries=[
+  {id:'e1',pr:1,status:'rejected',githubAuthorId:101,failureKind:'jury-rejection'},
+  {id:'e2',pr:2,status:'invalid',githubAuthorId:202,failureKind:'intake-target'},
+ ];
+ // Between initial read and first PUT, a worker updated e1's failureKind to 'intake-static',
+ // left e2 missing githubAuthorId/failureKind, and appended a brand new entry e3.
+ const latestFromWorker={
+  sha:'sha-v2',
+  data:{
+   version:1,
+   entries:[
+    {id:'e1',pr:1,status:'rejected',githubAuthorId:101,failureKind:'intake-static'},
+    {id:'e2',pr:2,status:'invalid'},
+    {id:'e3',pr:3,status:'submitted',githubAuthorId:303},
+   ],
+  },
+ };
+
+ const res=await writeBackfilledIndexWithCas({
+  github:mockGh,
+  initialIndex:{version:1,entries:initialEntries},
+  initialSha:'sha-v1',
+  backfilledEntries:initialEntries,
+  entriesModified:2,
+  readIndex:async()=>latestFromWorker,
+ });
+
+ assert.equal(res.wrote,true);
+ assert.equal(res.attempts,2);
+ assert.equal(res.entriesModified,1);
+ assert.equal(putBodies.length,2);
+ assert.equal(putBodies[0].sha,'sha-v1');
+ assert.equal(putBodies[1].sha,'sha-v2');
+ const written=JSON.parse(Buffer.from(putBodies[1].content,'base64').toString('utf8'));
+ assert.equal(written.entries.length,3);
+ // Concurrent worker's failureKind on e1 is preserved (not clobbered).
+ assert.equal(written.entries[0].failureKind,'intake-static');
+ // Missing fields on e2 are backfilled.
+ assert.equal(written.entries[1].githubAuthorId,202);
+ assert.equal(written.entries[1].failureKind,'intake-target');
+ // New worker entry e3 is preserved.
+ assert.equal(written.entries[2].id,'e3');
+});
+
+test('intake-cap-backlog supports --evidence-dir, reports top20 eligible/held/closed, workConserving, and skips isSubmission === null',t=>{
+ const tmp=fs.mkdtempSync(path.join(os.tmpdir(),'intake-cap-ev-'));
+ t.after(()=>fs.rmSync(tmp,{recursive:true,force:true}));
+ fs.mkdirSync(path.join(tmp,'pq-evm-blueprints'),{recursive:true});
+ fs.writeFileSync(path.join(tmp,'pq-evm-blueprints','index.json'),JSON.stringify({entries:[{id:'x1'}]}));
+
+ const parsedAll=parseArgs(['--all-tracks','--evidence-dir',tmp]);
+ assert.equal(parsedAll.evidenceDir,tmp);
+ const resolved=resolveLocalEvidenceIndex(REPO,parsedAll);
+ assert.deepEqual(resolved.data,{entries:[{id:'x1'}]});
+
+ const parsedMap=parseArgs(['--repo',REPO,'--evidence-dir-map',JSON.stringify({[REPO]:path.join(tmp,'pq-evm-blueprints')})]);
+ const resolvedMap=resolveLocalEvidenceIndex(REPO,parsedMap);
+ assert.deepEqual(resolvedMap.data,{entries:[{id:'x1'}]});
+
+ const config=capConfig({OPEN_INTAKE_CAP:'enforce',OPEN_INTAKE_UNCREDITED_POOL:'100',OPEN_INTAKE_FAILURE_LOCKOUT:'enforce'});
+ const wallet='0xdddddddddddddddddddddddddddddddddddddddd';
+ const indexEntries=[
+  {id:'c1',pr:1,contract:CONTRACT,status:'credited',wallet,githubAuthorId:7101,decidedAt:'2026-12-13T00:00:00Z'},
+ ];
+ const prs=[
+  // Credited author 7101 (cap = 2 + round(1*1) = 3): 1 eligible Tier 2 PR
+  {number:501,id:5010,createdAt:'2026-12-14T10:00:00Z',updatedAt:'2026-12-14T10:00:00Z',lastActivityAt:'2026-12-14T10:00:00Z',headSha:'a'.repeat(40),authorId:7101,authorLogin:'alice',isDraft:false,isSubmission:true,hasSignedClaim:true,signedWallet:wallet},
+  // Incomplete files PR (isSubmission === null): must be skipped, not counted or closed
+  {number:502,id:5020,createdAt:'2026-12-14T10:05:00Z',updatedAt:'2026-12-14T10:05:00Z',lastActivityAt:'2026-12-14T10:05:00Z',headSha:'b'.repeat(40),authorId:7101,authorLogin:'alice',isDraft:false,isSubmission:null,hasSignedClaim:false,signedWallet:null},
+  // Uncredited author 7102 (cap = 1): 1 eligible Tier 2 + 1 held Tier 2
+  {number:503,id:5030,createdAt:'2026-12-14T10:10:00Z',updatedAt:'2026-12-14T10:10:00Z',lastActivityAt:'2026-12-14T10:10:00Z',headSha:'c'.repeat(40),authorId:7102,authorLogin:'bob',isDraft:false,isSubmission:true,hasSignedClaim:true,signedWallet:'0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'},
+  {number:504,id:5040,createdAt:'2026-12-14T10:15:00Z',updatedAt:'2026-12-14T10:15:00Z',lastActivityAt:'2026-12-14T10:15:00Z',headSha:'d'.repeat(40),authorId:7102,authorLogin:'bob',isDraft:false,isSubmission:true,hasSignedClaim:true,signedWallet:'0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'},
+ ];
+ const report=analyzeTrackBacklog({repo:REPO,prs,indexEntries,deployment:problem.deployment,config,now:NOW});
+ assert.equal(report.totals.incompleteFilePrsSkipped,1);
+ assert.equal(report.totals.submissionPrs,3);
+ assert.equal(report.top20CreditedWallets.length,1);
+ assert.equal(report.top20CreditedWallets[0].eligible,1);
+ assert.equal(report.top20CreditedWallets[0].held,0);
+ assert.equal(report.top20CreditedWallets[0].wouldClose,0);
+ assert.deepEqual(report.top20CreditedWallets[0].authorIds,[7101]);
+ assert.equal(report.workConserving.threshold,WORK_CONSERVING_MIN_ELIGIBLE);
+ assert.equal(report.workConserving.eligibleTier2Count,2);
+ assert.equal(report.workConserving.heldNonLockedCount,1);
+ assert.equal(report.workConserving.wouldFireWorkConserving,true);
 });

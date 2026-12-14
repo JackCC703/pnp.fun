@@ -1098,9 +1098,10 @@ export function openCreditDueAt(report){
 }
 
 /** Exact index.json entry for one open report (shared by the worker and the impact drain). */
-export function openIndexEntry({report,problem,claim,id,commentId,reportPath=`reports/${id}.json`,env=process.env}){
+export function openIndexEntry({report,problem,claim,id,commentId,reportPath=`reports/${id}.json`,env=process.env,previous}){
  const d=problem.deployment,creditDueAt=openCreditDueAt(report),cap=capConfig(env);
  const failureKind=cap.enabled?classifyIntakeFailure(report):null;
+ const authorId=positiveId(report?.githubAuthorId)?report.githubAuthorId:previous?.githubAuthorId;
  return {
   id,contract:d.contract,chainId:d.chainId,repository:d.repository,
   pr:claim.pr,head:claim.head,wallet:claim.wallet,policy:claim.policy,protocolCommit:claim.protocol_commit,
@@ -1114,7 +1115,7 @@ export function openIndexEntry({report,problem,claim,id,commentId,reportPath=`re
   dependencies:report.record?.evidence?.dependencies||[],report:reportPath,run:report.run,updatedAt:report.updatedAt,commentId,
   ...(report.registrationPendingSince?{registrationPendingSince:report.registrationPendingSince}:{}),
   ...(creditDueAt!==undefined?{creditDueAt,...(report.transactions.merge.finalityDeferredAt?{creditFinalityDeferred:true}:{})}:{}),
-  ...(cap.enabled&&positiveId(report.githubAuthorId)?{githubAuthorId:report.githubAuthorId}:{}),
+  ...(cap.enabled&&positiveId(authorId)?{githubAuthorId:authorId}:{}),
   ...(failureKind?{failureKind}:{}),
   needsResume:!report.completedAt&&!report.blockedConsensus&&!report.operatorStop&&!terminal.has(report.status)&&report.status!=='dependency-audit-pending',
  };
@@ -1123,7 +1124,7 @@ export function openIndexEntry({report,problem,claim,id,commentId,reportPath=`re
 // The exact published row includes the first decision time on intake-enabled
 // tracks. A fresh registration rejection has no earlier decision to inherit.
 export function publishedOpenIndexEntry(args,previous){
- const entry=openIndexEntry(args);
+ const entry=openIndexEntry(previous!==undefined?{...args,previous}:args);
  const env=args.env??process.env,cap=capConfig(env);
  const versions=cap.enabled?[6,7,8]:[6,7];
  const recordDecidedAt=cap.enabled||env.OPEN_INTAKE_COOLDOWN!=='off';

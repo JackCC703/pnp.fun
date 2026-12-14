@@ -27,7 +27,7 @@ const ratchetOnly=v8&&policy.checker==='equivalence-ratchet-v1';
 const intakeEnv=[...intakeChecks.filter(check=>check!=='cooldown').map(check=>'OPEN_INTAKE_'+check.toUpperCase()),...intakeSettings].map(name=>{
  return `      ${name}: \${{ vars.${name} || '' }}`;
 }).join('\n');
-const capVars=['OPEN_INTAKE_CAP','OPEN_INTAKE_UNCREDITED_POOL','OPEN_INTAKE_FAILURE_LOCKOUT'];
+const capVars=['OPEN_INTAKE_CAP','OPEN_INTAKE_UNCREDITED_POOL','OPEN_INTAKE_FAILURE_LOCKOUT','OPEN_INTAKE_LOCKOUT_SINCE'];
 const capEnv=indent=>capVars.map(name=>`${indent}${name}: \${{ vars.${name} || '' }}`).join('\n');
 const targetBranch=descriptor.branch??'research';
 const leanV7=v7&&!ratchetOnly;
@@ -554,15 +554,19 @@ ${freeDisk('')}      - name: Build pinned Lean image
 const intakeCap=`name: Intake Cap
 on:
   pull_request_target:
-    types: [opened, reopened]
+    types: [opened, reopened, edited]
     branches: [${targetBranch}]
 permissions:
   contents: read
   pull-requests: write
+concurrency:
+  group: intake-cap-\${{ github.repository }}
+  cancel-in-progress: false
 jobs:
   check:
     if: >-
       github.event.pull_request.base.ref == '${targetBranch}' &&
+      (github.event.action != 'edited' || github.event.changes.base != null) &&
       (vars.OPEN_INTAKE_CAP == 'report' || vars.OPEN_INTAKE_CAP == 'enforce')
     runs-on: ubuntu-24.04
     timeout-minutes: 5

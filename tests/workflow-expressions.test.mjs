@@ -269,19 +269,25 @@ test('the short receipt variable reaches the worker verbatim and defaults to emp
  }
 });
 
-test('intake-cap.yml skips before runner allocation unless OPEN_INTAKE_CAP is report or enforce on research',t=>{
+test('intake-cap.yml skips before runner allocation unless OPEN_INTAKE_CAP is report or enforce on research (and edited only on base retarget)',t=>{
  for(const policy of policies){
   const condition=jobCondition(render(policy,t)['intake-cap.yml'],'check');
-  const runs=(vars,baseRef='research')=>expressionIsTrue(condition,{
+  const runs=(vars,{baseRef='research',action='opened',changes=null}={})=>expressionIsTrue(condition,{
    vars,
-   github:{event:{pull_request:{base:{ref:baseRef}}}},
+   github:{event:{action,changes,pull_request:{base:{ref:baseRef}}}},
   });
   for(const vars of [{},{OPEN_INTAKE_CAP:''},{OPEN_INTAKE_CAP:'off'},{OPEN_INTAKE_CAP:'0'},{OPEN_INTAKE_CAP:'false'},{OPEN_INTAKE_CAP:'1'}]){
-   assert.equal(runs(vars,'research'),false,JSON.stringify(vars));
+   assert.equal(runs(vars,{baseRef:'research'}),false,JSON.stringify(vars));
   }
-  assert.equal(runs({OPEN_INTAKE_CAP:'report'},'research'),true);
-  assert.equal(runs({OPEN_INTAKE_CAP:'enforce'},'research'),true);
-  assert.equal(runs({OPEN_INTAKE_CAP:'REPORT'},'research'),true);
-  assert.equal(runs({OPEN_INTAKE_CAP:'enforce'},'main'),false);
+  assert.equal(runs({OPEN_INTAKE_CAP:'report'}),true);
+  assert.equal(runs({OPEN_INTAKE_CAP:'enforce'}),true);
+  assert.equal(runs({OPEN_INTAKE_CAP:'REPORT'}),true);
+  assert.equal(runs({OPEN_INTAKE_CAP:'enforce'},{action:'reopened'}),true);
+  assert.equal(runs({OPEN_INTAKE_CAP:'enforce'},{baseRef:'main'}),false);
+  // Title/body edits do not run; retargeting base branch to research does run.
+  assert.equal(runs({OPEN_INTAKE_CAP:'enforce'},{action:'edited',changes:{title:{from:'old'}}}),false);
+  assert.equal(runs({OPEN_INTAKE_CAP:'enforce'},{action:'edited',changes:null}),false);
+  assert.equal(runs({OPEN_INTAKE_CAP:'enforce'},{action:'edited',changes:{base:{ref:{from:'main'}}}}),true);
+  assert.equal(runs({OPEN_INTAKE_CAP:'enforce'},{action:'edited',baseRef:'main',changes:{base:{ref:{from:'research'}}}}),false);
  }
 });
