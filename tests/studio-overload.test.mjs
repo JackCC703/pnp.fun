@@ -26,6 +26,26 @@ test('pinned SDK recognizes exhausted slots, temporary service errors and HTML r
   }
 });
 
+test('pinned SDK -32006 retries only the known slot diagnostics, including the production suffix',async t=>{
+  const log=t.mock.method(console,'error',()=>{});
+  const client=clientFor(),full=busy+', retry later';
+  let message;
+  t.mock.method(globalThis,'fetch',async (_url,{body})=>{
+    const {method,id}=JSON.parse(body);
+    assert.equal(method,'gen_call');
+    return new Response(JSON.stringify({id,jsonrpc:'2.0',error:{code:-32006,message}}));
+  });
+  const call=()=>studioRead(()=>client.readContract({
+    address:'0x'+'2'.repeat(40),functionName:'get_points',args:[],transactionHashVariant:'latest-final',
+  }));
+  for(message of [busy,full])await assert.rejects(call(),expected);
+  assert.equal(log.mock.calls.at(-1).arguments.join(' '),'GenLayer RPC error (gen_call): '+full);
+  for(message of ['Version of JSON-RPC protocol is not supported.', 'Contract rejected: '+full,
+      full+' because of an invalid claim', 'Server busy, retry later']){
+    await assert.rejects(call(),error=>error.code===-32006&&!temporaryResearchFailure(error));
+  }
+});
+
 test('pinned SDK loses gateway status for plain-text 503s but only known responses resume',async t=>{
   t.mock.method(console,'error',()=>{});
   const client=clientFor();
