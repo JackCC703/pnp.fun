@@ -1766,14 +1766,20 @@ test('consecutive settlements retain exact verified artifacts but refresh the fu
   {inFlight:[[0,10_000],[1,15_000]]});
  const listings=[],scans=[],plans=[],downloads=[],prs=[];
  let phase='initial';
- const github={pr(n){return this.request('/pulls/'+n);},request:async path=>{
-  if(path.startsWith('/pulls?')){listings.push(phase);return [];}
-  prs.push([phase,path]);return {number:104};
- }};
+ const github={repository:'MuncleUscles/verified-ethereum',token:true,
+  pr(n){return this.request('/pulls/'+n);},
+  request:async path=>{prs.push([phase,path]);return {number:104};},
+  graphql:async(_query,{cursor})=>{
+   listings.push([phase,cursor]);
+   const nodes=Array.from({length:7},(_,i)=>({number:100+i,databaseId:100+i,createdAt:new Date(1000*i).toISOString(),
+    comments:{nodes:[],pageInfo:{hasNextPage:false}}}));
+   return {repository:{pullRequests:{nodes,pageInfo:{hasNextPage:true,endCursor:'unneeded'}}}};
+  },
+ };
  const result=await drainOpenClaimPipeline({...w.options,github,readAhead:true,env:{OPEN_WORKER_READ_AHEAD:'continuous'},maxClaims:2,
   selectClaim:async args=>{
    const next=await w.options.selectClaim(args);
-   if(next?.id!=='c3')await args.listPulls(args.github,'research',5);
+   for await(const row of await args.listPulls(args.github,'research',10))if(row.number===next?.claim.pr)break;
    if(next?.id==='c5')await args.github.pr(104);
    return next;
   },
@@ -1801,14 +1807,14 @@ test('consecutive settlements retain exact verified artifacts but refresh the fu
  });
  assert.deepEqual(w.order(),['start c3','merge c1','merge c2','start c6','merge c3','merge c6']);
  assert.deepEqual(result.processedIds,[102,105]);
- assert.deepEqual(listings,['during-102','after-101']);
+ assert.deepEqual(listings,[['initial',null],['after-101',null]]);
  assert.deepEqual(plans,['during-102','after-101']);
  assert.deepEqual(prs.map(p=>p[0]),['during-102','after-101']);
  assert.deepEqual(downloads,['during-102']);
  assert.deepEqual(scans,['after-101']);
 });
 
-test('a long settlement replaces aging preparation; a failed step drops it',async()=>{
+test('with no loaded prefix, only the last of two due settlements prepares a new listing',async()=>{
  for(const fail of [false,true]){
   const w=world([{mergeMs:fail?MIN:3*MIN,failMerge:fail?Error('merge failed'):null},{mergeMs:MIN},{}],
    {clock:MIN,inFlight:[[0,10_000],[1,15_000]]});
@@ -1816,7 +1822,7 @@ test('a long settlement replaces aging preparation; a failed step drops it',asyn
   await drainOpenClaimPipeline({...w.options,maxClaims:1,readAhead:true,env:{OPEN_WORKER_READ_AHEAD:'continuous'},
    readAheadReads:()=>{scans.push(w.now());return w.options;},
    executeClaim:async args=>{await new Promise(resolve=>setImmediate(resolve));return w.options.executeClaim(args);}});
-  assert.deepEqual(scans,[MIN,fail?2*MIN:4*MIN]);
+  assert.deepEqual(scans,[fail?2*MIN:4*MIN]);
   assert.deepEqual(w.order().slice(0,3),['merge c1','merge c2','start c3']);
  }
 });
