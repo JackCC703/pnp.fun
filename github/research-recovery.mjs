@@ -34,3 +34,29 @@ export async function recoverResearchOperation(operation, {wait = delay, warn = 
   }
  }
 }
+
+// Only the executor holding the track lock may wait out a long GitHub reset.
+// Retry a complete entry point with a fresh client, live state and the durable
+// journal. Never sleep inside a GitHub write, merge check or signed transaction.
+export async function recoverExecutorOperation(operation, {
+ env=process.env,wait=delay,warn=console.warn,now=Date.now,batch=false,
+}={}){
+ const started=now(),minutes=Number(env.OPEN_WORKER_BUDGET_MINUTES);
+ const run=()=>recoverResearchOperation(operation,{wait,warn});
+ try{return await run();}
+ catch(error){
+  const seconds=error?.retryAfterSeconds;
+  if(error?.code!=='GITHUB_RATE_LIMIT'||!Number.isSafeInteger(seconds)||seconds<=90||seconds>3600||
+    ![120,180,240,300].includes(minutes))throw error;
+  const jobStart=Number(env.OPEN_WORKER_JOB_START_MS);
+  if(!Number.isSafeInteger(jobStart)||jobStart<=0||jobStart>now())throw error;
+  const pause=(seconds+2)*1000;
+  // Keep 20 minutes for actual work. Selection and primary steps have a
+  // 75- or 90-minute timeout. A batch has the full remaining job budget.
+  const deadline=Math.min(batch?Infinity:started+75*60_000,jobStart+minutes*60_000);
+  if(now()+pause+20*60_000>deadline)throw error;
+  warn(`GitHub quota exhausted. Waiting ${pause/1000}s under the executor lock, then resuming from the journal.`);
+  await wait(pause);
+  return run();
+ }
+}

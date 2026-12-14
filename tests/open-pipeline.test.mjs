@@ -370,6 +370,47 @@ function world(specs,{clock=0,inFlight=[]}={}){
   order:()=>events.map(([kind,id])=>`${kind} ${id}`),statuses:()=>Object.fromEntries(index.map(e=>[e.id,e.status]))};
 }
 
+test('a low GitHub balance settles the open window first and reselects new work after reset',async()=>{
+ const w=world([{},{}],{inFlight:[[0,2*MIN]]});
+ const coreQuota=()=>({resource:'core',limit:5000,remaining:100,reset:9*60});
+ let scans=0;
+ await drainOpenClaimPipeline({...w.options,github:{coreQuota},budgetMs:180*MIN,idleMs:0,readAhead:true,
+  selectClaim:args=>{
+   assert.ok(w.now()>=9*MIN+2000);
+   scans++;
+   return w.options.selectClaim(args);
+  }});
+ assert.ok(scans>0);
+ assert.deepEqual(w.order(),['merge c1','start c2','merge c2']);
+ assert.equal(w.events[0][2],2*MIN+1500);
+ assert.equal(w.events[1][2],9*MIN+2000);
+});
+
+test('a scan crossing the quota reserve cannot start stale work or skip it permanently',async()=>{
+ const w=world([{endsAtStart:'rejected'}]);
+ let scans=0;
+ const coreQuota=()=>({resource:'core',limit:5000,remaining:scans?160:450,reset:5*60});
+ await drainOpenClaimPipeline({...w.options,github:{coreQuota},budgetMs:180*MIN,idleMs:0,
+  selectClaim:args=>{scans++;return w.options.selectClaim(args);}});
+ assert.ok(scans>=2);
+ assert.deepEqual(w.events,[['start','c1',5*MIN+2000,0]]);
+});
+
+test('insufficient budget leaves reserved work for a successor without waiting',async()=>{
+ const w=world([{}],{clock:118*MIN});
+ const coreQuota=()=>({resource:'core',limit:5000,remaining:200,reset:140*60});
+ const result=await drainOpenClaimPipeline({...w.options,github:{coreQuota},jobStartMs:0,budgetMs:150*MIN});
+ assert.equal(result.stopReason,'time-budget');
+ assert.deepEqual(w.events,[]);
+ assert.equal(w.now(),118*MIN);
+});
+
+test('a real GitHub quota failure escapes the long batch so its entry point can recover',async()=>{
+ const error=Object.assign(Error('GitHub 403'),{code:'GITHUB_RATE_LIMIT',retryAfterSeconds:500});
+ const w=world([{failStart:error}]);
+ await assert.rejects(drainOpenClaimPipeline({...w.options,budgetMs:180*MIN}),e=>e===error);
+});
+
 test('a deferred credit recheck holds conflicts and lets unrelated claims use the last slot',async()=>{
  const w=world([{creditStatus:'provisional',deferCredit:true},{author:1},{endsAtStart:'rejected'}]);
  await drainOpenClaimPipeline({...w.options,maxDepth:1});

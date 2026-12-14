@@ -1,7 +1,7 @@
 // Execute the reviewed open research protocol for one selected signed claim. All
 // transaction stages use the same exact-call journal as the historical pilot.
 import fs from 'node:fs';
-import {recoverResearchOperation,temporaryResearchFailure} from './research-recovery.mjs';
+import {recoverExecutorOperation,recoverResearchOperation,temporaryResearchFailure} from './research-recovery.mjs';
 import os from 'node:os';
 import path from 'node:path';
 import {execFile} from 'node:child_process';
@@ -1762,7 +1762,7 @@ async function main(){
 }
 
 export async function runOpenWorkerStep(run=main){
- try{await recoverResearchOperation(run);}
+ try{await recoverExecutorOperation(run);}
  catch(error){
   if(error instanceof EvidenceChangedElsewhere)console.warn(error.message);
   else{console.error(safeError(error));return 1;}

@@ -8,7 +8,7 @@ import {digest} from '../src/security.mjs';
 import {verifyOpenCheckout} from '../src/open-research.mjs';
 import {walletIntake} from '../src/wallet-intake.mjs';
 import {EvidenceChangedElsewhere,readEvidenceFile} from './evidence-file.mjs';
-import {recoverResearchOperation,temporaryResearchFailure} from './research-recovery.mjs';
+import {recoverExecutorOperation,recoverResearchOperation,temporaryResearchFailure} from './research-recovery.mjs';
 import {lazyOpenPullRequests,listOpenPullRequests,MAX_OPEN_PR_PAGES,pullRequestComments,loadWorkflowOpenProblem,needsDockerPlan,openIndexScope,positiveId,preverifyWaitEnabled,releaseOnlyClaim,selectOpenClaim,selectedBuildPlan,signedBefore,withChainPolicyGrace} from './open-select.mjs';
 import {createOpenOperatorClients,createOpenPriorCache,executeOpenClaim,openCreditDueAt,openPipelineEnabled,safeError,WINDOW_MARGIN_MS} from './open-worker.mjs';
 import {pathsCollide,requiresUpToDateBranch,submissionSlugCandidatePaths} from '../src/canonical-ancestor.mjs';
@@ -227,6 +227,16 @@ export async function drainOpenClaimBatch({
 // claim's window runs the same lock holder registers and reviews the next claim and
 // merges each claim as its window closes. Exactly one claim step runs at a time.
 export const PIPELINE_MAX_DEPTH=3;
+// In the busiest queues an ordinary start or settlement costs about
+// 100-150 REST calls, sometimes more. Leave room for the open windows.
+export function githubReserveUntil(quota,depth,now){
+ if(quota?.resource!=='core'||!Number.isSafeInteger(quota.limit)||quota.limit<=0||
+    !Number.isSafeInteger(quota.remaining)||quota.remaining<0||!Number.isSafeInteger(quota.reset))return 0;
+ const until=quota.reset*1000+2000;
+ if(until<=now||until-now>3602_000)return 0;
+ const reserve=Math.min(Math.floor(quota.limit*0.6),200+150*depth);
+ return quota.remaining<=reserve?until:0;
+}
 export const PIPELINE_MAX_CLAIMS=12;
 // Budget kept for a claim started now: its review, its window, and a merge pass for every open window.
 export const PIPELINE_START_ALLOWANCE_MS=4*60_000;
@@ -414,6 +424,7 @@ export async function drainOpenClaimPipeline({
  const startMs=Number.isFinite(jobStartMs)?jobStartMs:(Number.isFinite(envStart)&&envStart>0?envStart:now());
  const remaining=()=>effectiveBudgetMs-Math.max(0,now()-startMs);
  const long=longRun??pipelineLongRun(effectiveBudgetMs);
+ const reserveUntil=depth=>long?githubReserveUntil(github?.coreQuota?.(),depth,now()):0;
  maxClaims??=pipelineMaxClaims(effectiveBudgetMs);
  if(long)log.log(`Pipeline: long job, ${Math.round(effectiveBudgetMs/60_000)}m budget, up to ${maxClaims} claims; it waits up to ${Math.round(idleMs/60_000)}m for work before it ends.`);
 
@@ -480,6 +491,9 @@ export async function drainOpenClaimPipeline({
    }
   }catch(error){
    dropMemo();
+   // Let the lock holder recover from a reset instead of reporting a
+   // successful batch when the journal could not be saved.
+   if(long&&error?.code==='GITHUB_RATE_LIMIT')throw error;
    if(isFatalBatchError(error))throw error;
    if(error instanceof EvidenceChangedElsewhere){
     outcomes.push({commentId:item.commentId,id:item.id,kind,status:'deferred'});
@@ -528,7 +542,7 @@ export async function drainOpenClaimPipeline({
  // neither the flight nor any held claim, so claims that compete keep their queue order.
  // Queue scans start by PR age, which can surface a newer signature needing Docker
  // ahead of an older ready signature. A bounded look behind it preserves signed order.
- async function nextStartable(flight,state,reads){
+ async function nextStartable(flight,state,reads,speculative=false){
   const {held,started,skipCommentIds,skipResumableIds,rejectedStarts,sweepWaitLogged,log}=state;
   const {github,readEvidence,intake,selectClaim,planBuild,claimKeys,preverifyPending,awaitingPreverify,sweepCanTake,listComments}=reads;
   // One bounded scan can visit eight candidates. Fetch the queue listing once
@@ -570,10 +584,14 @@ export async function drainOpenClaimPipeline({
     return null;
    }
    const behindDocker=needsDocker&&!signedBefore(selected,needsDocker);
-   // Run list before the plan: a run that ends in between has already uploaded its result.
-   const running=await preverifyPending(selected);
+   // Only the foreground needs the run list. Read it before the plan so a
+   // run ending in between has already uploaded its result.
+   const running=!speculative&&await preverifyPending(selected);
    const plan=await planBuild({github,problem,selected,readEvidence});
    if(needsDockerPlan(plan)){
+    // A real pre-verification hold drops the memo. Leave the live sweep
+    // probe and the look behind this barrier to the foreground scan.
+    if(speculative)return null;
     if(behindDocker){skippedDocker.add(selected.commentId);continue;}
     // Its Lean check is already running outside the lock: leave it and keep going.
     if(running===true){
@@ -663,11 +681,21 @@ export async function drainOpenClaimPipeline({
    if(id===stepped.id||indexed.has(id))return base.readEvidence(file);
    return read(file,()=>base.readEvidence(file),result=>result===null);
   }
+  // A foreground miss is private to this scan. Share a verified result
+  // between the build plan and conflict keys, without extending the life
+  // of speculative entries or hiding a result that arrives after a miss.
+  const verified=new Map();
+  const readVerified=(key,load,keep)=>read(key,async()=>{
+   if(verified.has(key))return verified.get(key);
+   const value=await load();
+   if(keep(value))verified.set(key,value);
+   return value;
+  },keep);
   function candidateRead(kind,fn,keep){
    return args=>{
     const item=args.selected;
     if(item.id===stepped.id)return fn(args);
-    const load=()=>fn({...args,readVerified:read});
+    const load=()=>fn({...args,readVerified:ahead?read:readVerified});
     if(indexed.has(item.id))return load();
     return read(`${kind}:${item.id}:${item.commentId}:${Boolean(item.recoveryOnly)}`,load,keep);
    };
@@ -683,7 +711,8 @@ export async function drainOpenClaimPipeline({
  const quiet={log(){},warn(){}};
  function beginReadAhead(item,flight,depth){
   dropMemo();
-  if(!readAhead||!starting||stopReason||startedCount>=maxClaims||remaining()<=startReserveMs||depth>=maxDepth)return;
+  if(reserveUntil(depth))return;
+  if(!readAhead||!starting||stopReason||startedCount>=maxClaims||remaining()<=startReserveMs||depth>=maxDepth||waitingOnPreverify())return;
   const cache=stepReadMemo({since:now(),now,limitMs:readAheadLimitMs,onTimeout:()=>log.warn('Pipeline: read-ahead failed: step time limit reached.'),onUse:()=>log.log('Pipeline: used read-ahead.')});
   memo=cache;
   cache.stepped=item;
@@ -691,7 +720,7 @@ export async function drainOpenClaimPipeline({
    rejectedStarts:new Set(),sweepWaitLogged:new Set(sweepWaitLogged),log:quiet,stop(){},holdsChanged(){}};
   if(flight.map(f=>f.id).sort().join(',')!==scannedFlight)state.held.clear();
   // Setup is inside the task as well: an unavailable reader must not fail the step.
-  void Promise.resolve().then(()=>nextStartable(flight,state,memoReads(cache,true,item))).catch(error=>{
+  void Promise.resolve().then(()=>nextStartable(flight,state,memoReads(cache,true,item),true)).catch(error=>{
    if(cache.active){cache.drop();log.warn(`Pipeline: read-ahead failed: ${safeError(error).replace(/[\r\n]+/g,' ')}`);}
   });
  }
@@ -714,7 +743,7 @@ export async function drainOpenClaimPipeline({
    }
   }
   // Accounts and points are reconciled at the end of every job; a long job also does it on the way.
-  if(long&&starting&&reconcile&&now()-lastReconcileAt>=reconcileEveryMs){
+  if(long&&starting&&reconcile&&!reserveUntil(maxDepth)&&now()-lastReconcileAt>=reconcileEveryMs){
    lastReconcileAt=now();
    if(busy)throw Object.assign(Error('Pipeline claim steps must not overlap'),{fatal:true});
    busy=true;
@@ -753,7 +782,7 @@ export async function drainOpenClaimPipeline({
    mergePasses.set(passKey(due),{count:(mergePasses.get(passKey(due))?.count||0)+1,at:now()});
    log.log(due.creditPending?`Pipeline: settling merge confirmation for claim ${due.commentId} (${due.id}).`:
     `Pipeline: window closed for claim ${due.commentId} (${due.id}); merging or finalizing.`);
-   if(readAhead&&!pending.some(other=>other!==due&&other.dueAt<=now()))beginReadAhead(due,flight,depth-1);
+   if(readAhead&&!reserveUntil(pending.length)&&!pending.some(other=>other!==due&&other.dueAt<=now()))beginReadAhead(due,flight,depth-1);
    else dropMemo();
    await step('merge',due,{commentId:due.commentId,...(batchIntake?{intake:batchIntake}:{})});
    // Defensive: no idle time is counted while a window is open, so this is already zero.
@@ -766,6 +795,24 @@ export async function drainOpenClaimPipeline({
   if(starting&&remaining()<=startReserveMs){
    starting=false;stopReason='time-budget';
    log.log(`Pipeline stops starting claims: ${Math.floor(remaining()/60_000)}m of job budget left (<= ${Math.ceil(startReserveMs/60_000)}m reserve).`);
+  }
+  // Settle due work above even with a small balance. When waiting for
+  // capacity, wake for the next window first. Re-read the journal and
+  // reselect after waking instead of executing a stale candidate.
+  const resetAt=starting&&reserveUntil(pending.length);
+  if(resetAt){
+   dropMemo();
+   const wakeAt=Math.min(resetAt,...pending.map(item=>item.dueAt));
+   const pause=Math.max(250,wakeAt-now());
+   if(remaining()<pause+(pending.length?PIPELINE_MERGE_ALLOWANCE_MS:startReserveMs)){
+    stopReason='time-budget';
+    log.log('Pipeline: insufficient time to wait for GitHub quota. The next worker resumes from evidence.');
+    break;
+   }
+   log.log(`Pipeline: reserving GitHub requests for ${pending.length} open window(s), waiting ${Math.ceil(pause/1000)}s.`);
+   await wait(pause);
+   lastScanAt=-Infinity;
+   continue;
   }
   const signature=flight.map(item=>item.id).sort().join(',');
   if(signature!==scannedFlight){
@@ -781,6 +828,13 @@ export async function drainOpenClaimPipeline({
    const cache=memo;
    const choice=await nextStartable(flight,scanState,cache?.active?memoReads(cache,false,cache.stepped):scanReads);
    dropMemo();
+   // A scan can itself spend the reserve. Discard its selection (including
+   // a possible artifact miss) before opening a window or yielding to Docker.
+   if(reserveUntil(pending.length)){
+    if(choice?.selected)rejectedStarts.delete(choice.selected.commentId);
+    lastScanAt=-Infinity;
+    continue;
+   }
    lastScanAt=now();scannedFlight=signature;
    dockerBlocker=choice?.needsDocker;
    if(dockerBlocker){
@@ -849,7 +903,10 @@ export async function drainOpenClaimPipeline({
   }
   const until=starting&&depth<maxDepth?Math.min(earliest,lastScanAt+rescanMs):earliest;
   await wait(Math.max(250,Math.min(until-now(),60_000)));
- }}finally{dropMemo();}
+ }}finally{
+  dropMemo();
+  if(github?.requestCounts)log.log('Pipeline GitHub client totals (REST by category, GraphQL calls and cache hits): '+JSON.stringify(github.requestCounts()));
+ }
  return {outcomes,processedIds:[...started],stopReason:stopReason??'queue-empty'};
 }
 
@@ -1057,7 +1114,7 @@ async function main(){
 }
 
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
- recoverResearchOperation(main).catch(error=>{
+ recoverExecutorOperation(main,{batch:true}).catch(error=>{
   console.error(safeError(error));
   process.exitCode=1;
  });

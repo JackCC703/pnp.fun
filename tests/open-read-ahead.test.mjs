@@ -129,13 +129,14 @@ test('the loop never joins a speculative scan hung in a probe it no longer needs
  assert.equal(result.stopReason,'batch-limit');
 });
 
-test('a change to the authoritative pending holds drops reads of later candidates',async()=>{
- const items=[1,2,3].map(n=>({id:'c'+n,commentId:n,claim:{pr:n}}));
+test('read-ahead stops at the first verification barrier and stays off during the hold',async()=>{
+ const items=[1,2,3,4].map(n=>({id:'c'+n,commentId:n,claim:{pr:n}}));
  const github={pr:n=>github.request('/pulls/'+n),request:path=>{trace.push([phase,path]);return {};}};
- const trace=[],held=[];
+ const trace=[],held=[],probes=[];
  let phase='initial';
- const result=await drainOpenClaimPipeline({github,problem:{deployment:{protocolVersion:6}},readAhead:true,maxClaims:2,
-  strictBranch:async()=>false,readEvidence:async()=>null,preverifyIdleMs:0,preverifyPending:async c=>c.commentId===2,
+ const result=await drainOpenClaimPipeline({github,problem:{deployment:{protocolVersion:6}},readAhead:true,maxClaims:3,
+  strictBranch:async()=>false,readEvidence:async()=>null,preverifyIdleMs:0,
+  preverifyPending:async c=>{probes.push([phase,c.commentId]);return c.commentId===2;},
   awaitingPreverify:async()=>true,
   selectClaim:async({github,excludeCommentIds})=>{
    const item=items.find(c=>!excludeCommentIds.has(c.commentId));
@@ -144,10 +145,34 @@ test('a change to the authoritative pending holds drops reads of later candidate
   },
   planBuild:async({selected})=>({needs_lean:selected.commentId===2}),
   claimKeys:async({selected})=>({id:selected.id,rejected:true}),
-  executeClaim:async({commentId})=>{if(commentId===1){phase='step';await tick();phase='gap';}},
+  executeClaim:async({commentId})=>{phase='step'+commentId;await tick();phase='gap';},
   log:{log:s=>{if(s.includes('skips claim'))held.push(s);},warn:s=>assert.fail(s)}});
- assert.deepEqual(result.processedIds,[1,3]);
+ assert.deepEqual(result.processedIds,[1,3,4]);
  assert.equal(held.length,1);
- assert.ok(trace.some(([p,path])=>p==='step'&&path==='/pulls/3'));
- assert.deepEqual(trace.filter(([p])=>p==='gap'),[['gap','/pulls/3']]);
+ assert.deepEqual(trace.filter(([p])=>p.startsWith('step')),[['step1','/pulls/2']]);
+ assert.deepEqual(trace.filter(([p])=>p==='gap'),[['gap','/pulls/3'],['gap','/pulls/4']]);
+ assert.deepEqual(probes,[['initial',1],['gap',2],['gap',3],['gap',4]]);
+});
+
+for(const arrived of [false,true])test('foreground after a read-ahead miss shares only verified results, late arrival='+arrived,async()=>{
+ const items=[1,2,3].map(n=>({id:'c'+n,commentId:n,claim:{pr:n}}));
+ const downloads=[];
+ // c2 needs Docker, so c3 is read only in the foreground. Its plan
+ // needs no Docker. Only a signed rejection may bypass the hold.
+ const signed=({readVerified,selected})=>readVerified('verified:'+selected.id,async()=>{
+  downloads.push(selected.id);
+  return arrived&&downloads.length===1?null:{ok:false};
+ },Boolean);
+ const result=await drainOpenClaimPipeline({github:{},problem:{deployment:{protocolVersion:6}},readAhead:true,maxClaims:2,
+  strictBranch:async()=>false,readEvidence:async()=>null,preverifyIdleMs:0,
+  preverifyPending:async c=>c.commentId===2,awaitingPreverify:async()=>true,
+  selectClaim:async({excludeCommentIds})=>items.find(c=>!excludeCommentIds.has(c.commentId)),
+  planBuild:async args=>{
+   if(args.selected.commentId===3)await signed(args);
+   return {needs_lean:args.selected.commentId===2};
+  },
+  claimKeys:async args=>({rejected:(await signed(args))?.ok===false}),
+  executeClaim:async()=>{await tick();},log:{log(){},warn:s=>assert.fail(s)}});
+ assert.deepEqual(result.processedIds,[1,3]);
+ assert.deepEqual(downloads,arrived?['c3','c3']:['c3']);
 });
