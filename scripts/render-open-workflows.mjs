@@ -320,6 +320,9 @@ ${preflightLean}${preflightRatchet}${preflightVerify}`;
 // separate set of literal Actions steps. Upload before selecting another
 // claim and keep the signing key confined to the isolated verifier steps.
 const warmSweeps=claimFirst&&leanV7;
+// This wrapper is only for hosted, submitted-claim Lean v7 pre-verification.
+// Research, preflight, readiness and mixed checkers keep the normal cleanup.
+const measurePreverifyDisk=claimFirst&&policy.version===7;
 const sweepClock=warmSweeps?`      - name: Start sweep clock
         if: github.event_name == 'schedule' || github.event_name == 'workflow_run'
         working-directory: .
@@ -468,9 +471,9 @@ ${sweepClock}${checkouts}      - name: Select a funded claim for pre-verificatio
           name: open-preverify-started-\${{ steps.prepare.outputs.id }}
           path: /tmp/open-preverify-started/started.json
           retention-days: 1
-${ratchetOnly?'':`${freeDisk("steps.prepare.outputs.ready == 'true' && steps.prepare.outputs.needs_lean == 'true'")}      - name: Build or pull pinned isolated Lean image
+${ratchetOnly?'':`${measurePreverifyDisk?'':freeDisk("steps.prepare.outputs.ready == 'true' && steps.prepare.outputs.needs_lean == 'true'")}      - name: Build or pull pinned isolated Lean image
         if: steps.prepare.outputs.ready == 'true' && steps.prepare.outputs.needs_lean == 'true'
-        run: bash ${buildScript}${buildEnv}
+        run: bash ${measurePreverifyDisk?'github/preverify-build-full-lean-v7.sh':buildScript}${buildEnv}
 `}${v8?`      - name: Build or pull pinned isolated ratchet checker image
         if: steps.prepare.outputs.ready == 'true' && steps.prepare.outputs.needs_ratchet == 'true'
         run: bash github/build-ratchet-v1.sh${ratchetEnv}
