@@ -122,6 +122,78 @@ test('a later admission cannot reuse a rejection listing, even when the pass was
  assert.equal(slow.state.scans,2);
 });
 
+test('an older signed draft made ready between settlements keeps priority over the same author',async()=>{
+ for(const mode of ['off','1','continuous']){
+  const readAhead=mode!=='off';
+  const q=await queue();
+  q.nodes.length=2;
+  q.nodes[0].isDraft=q.prs[0].draft=true;
+  q.nodes[1].author.databaseId=q.comments[1].user.id=q.prs[1].user.id=1;
+  q.options.github.request=async path=>{
+   if(path==='/git/ref/heads/research')return {object:{type:'commit',sha:base}};
+   if(/^\/pulls\/[12]$/.test(path))return structuredClone(q.prs[Number(path.at(-1))-1]);
+   throw Error('Unexpected request '+path);
+  };
+  q.state.clock=60_000;
+  for(const commentId of [101,102]){
+   const entry={...scope,id:'prior-'+commentId,commentId,needsResume:true,status:'provisional'};
+   q.index.entries.push(entry);
+   q.reports.set('reports/'+entry.id+'.json',{...entry,record:{deadline:1}});
+  }
+  const result=await q.run({readAhead,env:{OPEN_WORKER_READ_AHEAD:mode},maxClaims:1,
+   planBuild:args=>selectedBuildPlan({...args,fetchPreverify:async()=>({ok:true})}),
+   claimKeys:async()=>({known:false}),
+   executeClaim:async({candidate,commentId})=>{
+    if(candidate)return;
+    // Let the speculative scan see the draft before the first merge ends.
+    await new Promise(resolve=>setImmediate(resolve));
+    q.state.clock+=15_000;
+    q.index.entries=q.index.entries.filter(entry=>entry.commentId!==commentId);
+    if(commentId===101)q.nodes[0].isDraft=q.prs[0].draft=false;
+   }});
+  assert.deepEqual(result.outcomes.map(o=>[o.kind,o.commentId]),[['merge',101],['merge',102],['start',1]],'mode='+mode);
+  assert.equal(q.state.scans,1,mode);
+ }
+});
+
+test('preparing at full depth reads only loaded rows, then rediscovers the older ready PR before admission',async()=>{
+ const q=await queue(),prepared=[];
+ // The last timestamp stays buffered until the next page resolves ties.
+ q.nodes.length=4;
+ q.nodes[1].isDraft=q.prs[1].draft=true;
+ q.nodes[2].author.databaseId=q.comments[2].user.id=q.prs[2].user.id=2;
+ q.options.github.request=async path=>{
+  if(path==='/git/ref/heads/research')return {object:{type:'commit',sha:base}};
+  if(/^\/pulls\/[123]$/.test(path))return structuredClone(q.prs[Number(path.at(-1))-1]);
+  throw Error('Unexpected request '+path);
+ };
+ function window(commentId,deadline){
+  const entry={...scope,id:'prior-'+commentId,commentId,needsResume:true,status:'provisional'};
+  q.index.entries.push(entry);
+  q.reports.set('reports/'+entry.id+'.json',{...entry,record:{deadline},
+   claim:{claim:{pr:commentId,submission_path:'research/submissions/prior-'+commentId+'.json'}},
+   attestation:{evidence:{github_author_id:commentId,artifact_path:'research/artifacts/prior-'+commentId+'.json'}}});
+ }
+ window(101,10);window(102,12);
+ const result=await q.run({readAhead:true,env:{OPEN_WORKER_READ_AHEAD:'continuous'},maxClaims:2,
+  planBuild:async args=>{
+   if(args.readVerified)prepared.push(args.selected.commentId);
+   return {needs_lean:false};
+  },
+  claimKeys:async({selected})=>({id:selected.id,author:selected.commentId,known:true,ratchet:null,
+   dependencies:[],content:[],paths:[selected.claim.submission_path]}),
+  executeClaim:async({candidate,commentId})=>{
+   await new Promise(resolve=>setImmediate(resolve));
+   q.state.clock+=15_000;
+   if(candidate){if(commentId===1)window(1,300);return;}
+   q.index.entries=q.index.entries.filter(entry=>entry.commentId!==commentId);
+   if(commentId===101)q.nodes[1].isDraft=q.prs[1].draft=false;
+  }});
+ assert.deepEqual(result.processedIds,[1,2]);
+ assert.deepEqual(prepared,[3,2,2]);
+ assert.equal(q.state.scans,2,'two admissions, one fresh listing each');
+});
+
 test('a low GitHub budget during a prefix discards the selection until the reset',async()=>{
  const q=await queue();
  let limited=false;
