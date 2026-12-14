@@ -1439,8 +1439,8 @@ function storedPreverify(id,attestation){
  return Buffer.concat([local,name,data,central,name,end]);
 }
 const duplicateContent='statement or artifact already reserved credited or historical';
-async function duplicatePass(t,{reason=duplicateContent,mutate,fail}={}){
- const w=await acceptedWorld();
+async function duplicatePass(t,{reason=duplicateContent,mutate,fail,large=false}={}){
+ const w=await acceptedWorld({large});
  t.after(w.cleanup);
  const {problem,candidate,files,github,clients,id}=w;
  const attestation=w.saved().attestation,zip=storedPreverify(id,attestation);
@@ -1489,6 +1489,16 @@ async function duplicatePass(t,{reason=duplicateContent,mutate,fail}={}){
   },log:{log:s=>log.push(s),warn:s=>log.push(s)}});
  return {result,w,calls,checks,log};
 }
+test('the first intake decision timestamp is part of the exact duplicate registration entry',async t=>{
+ const before=process.env.OPEN_INTAKE_COOLDOWN;
+ process.env.OPEN_INTAKE_COOLDOWN='report';
+ t.after(()=>{if(before===undefined)delete process.env.OPEN_INTAKE_COOLDOWN;else process.env.OPEN_INTAKE_COOLDOWN=before;});
+ const {w,calls,log}=await duplicatePass(t,{large:true});
+ assert.equal(w.saved().registrationRejection?.reason,duplicateContent,JSON.stringify(log));
+ assert.equal(w.index().decidedAt,w.saved().updatedAt);
+ assert.deepEqual(calls,[COMMENT,COMMENT+1],JSON.stringify(log));
+});
+
 test('a finalized duplicate registration releases the slot after publishing the exact report and index',async t=>{
  const {result,w,calls,checks,log}=await duplicatePass(t);
  assert.equal(w.saved().registrationRejection?.reason,duplicateContent,JSON.stringify(log));
@@ -1505,6 +1515,7 @@ for(const [name,mutate] of [
  ['stale index',(r,i)=>i.updatedAt=CREATED],
  ['missing index',(r,i,files)=>files.get('index.json').entries=[]],
  ['missing index file',(r,i,files)=>files.delete('index.json')],
+ ['wrong decision timestamp',(r,i)=>i.decidedAt=CREATED],
  ['wrong deployment',(r,i,files)=>files.get('index.json').deployment.contract=address('6')],
  ['duplicate entry',(r,i,files)=>files.get('index.json').entries.push(structuredClone(i))],
  ['resumable entry',(r,i)=>i.needsResume=true],
@@ -1520,7 +1531,7 @@ for(const [name,mutate] of [
  ['other stage',r=>r.transactions['adjudicate-r0']={hash:REVIEW}],
  ['unconfirmed response',(r,i,files,outcome)=>({...outcome})],
 ])test('parallel registration stops on '+name,async t=>{
- const {result,calls,w}=await duplicatePass(t,{mutate});
+ const {result,calls,w}=await duplicatePass(t,{mutate,large:name==='wrong decision timestamp'});
  assert.equal(result.stopReason,'concurrent-recovery');
  assert.deepEqual(calls,[COMMENT]);
  assert.deepEqual(w.state.events.filter(e=>e.startsWith('write:')),['write:register']);

@@ -10,7 +10,7 @@ import {walletIntake} from '../src/wallet-intake.mjs';
 import {EvidenceChangedElsewhere,readEvidenceFile} from './evidence-file.mjs';
 import {recoverExecutorOperation,recoverResearchOperation,temporaryResearchFailure} from './research-recovery.mjs';
 import {lazyOpenPullRequests,listOpenPullRequests,MAX_OPEN_PR_PAGES,pullRequestComments,loadWorkflowOpenProblem,needsDockerPlan,exactOpenReport,openIndexScope,positiveId,preverifyWaitEnabled,releaseOnlyClaim,selectOpenClaim,selectedBuildPlan,signedBefore,withChainPolicyGrace} from './open-select.mjs';
-import {createOpenOperatorClients,createOpenPriorCache,executeOpenClaim,confirmedDuplicateRegistration,openIndexEntry,openCreditDueAt,openPipelineEnabled,safeError,WINDOW_MARGIN_MS} from './open-worker.mjs';
+import {createOpenOperatorClients,createOpenPriorCache,executeOpenClaim,confirmedDuplicateRegistration,publishedOpenIndexEntry,openCreditDueAt,openPipelineEnabled,safeError,WINDOW_MARGIN_MS} from './open-worker.mjs';
 import {pathsCollide,requiresUpToDateBranch,submissionSlugCandidatePaths} from '../src/canonical-ancestor.mjs';
 import {PREVERIFY_RUN_MAX_AGE_MS,intakeSince,fetchVerifiedPreverifyArtifact,preverifyArtifactName,preverifyHoldProbe,preverifyPendingReader,preverifyStartedName} from './preverify-cache.mjs';
 import {clientFor,sleep} from './runtime.mjs';
@@ -598,7 +598,7 @@ export async function drainOpenClaimPipeline({
   if(!exactOpenReport(selected,report,d)||report.status!=='rejected'||!report.completedAt||
      report.registrationRejection?.hash!==result.hash||report.transactions?.register?.hash!==result.hash||
      !confirmedDuplicateRegistration(result,writer,report))return false;
-  return digest(entries[0])===digest(openIndexEntry({report,problem,claim,id,commentId}));
+  return digest(entries[0])===digest(publishedOpenIndexEntry({report,problem,claim,id,commentId}));
  }
  async function waitForProgress(pending){
   // A new provisional review or a due settlement is enough to wake us.

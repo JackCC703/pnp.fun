@@ -1116,6 +1116,15 @@ export function openIndexEntry({report,problem,claim,id,commentId,reportPath=`re
  };
 }
 
+// The exact published row includes the first decision time on intake-enabled
+// tracks. A fresh registration rejection has no earlier decision to inherit.
+export function publishedOpenIndexEntry(args,previous){
+ const entry=openIndexEntry(args);
+ if([6,7].includes(args.problem.policy?.version)&&['approved','credited','invalid','rejected'].includes(entry.status)&&intakeMode('cooldown')!=='off')
+  entry.decidedAt=previous?.decidedAt||(previous?.status===entry.status?previous.updatedAt:entry.updatedAt);
+ return entry;
+}
+
 // updateIndex (optional) owns the index read-modify-write: it hands apply the current index
 // and may call it again on a fresh read when its write was refused.
 export async function writeOpenReport({report,problem,claim,id,commentId,getFile,putFile,updateIndex}){
@@ -1134,9 +1143,7 @@ export async function writeOpenReport({report,problem,claim,id,commentId,getFile
   index.mode='live-github-studio';
   index.deployment=Object.fromEntries(['protocolVersion','contract','problem','repository','branch','chainId','windowSeconds'].map(key=>[key,d[key]]));
   const previous=index.entries.find(appliesToClaim);
-  const entry=openIndexEntry({report,problem,claim,id,commentId,reportPath});
-  if([6,7].includes(problem.policy?.version)&&['approved','credited','invalid','rejected'].includes(entry.status)&&intakeMode('cooldown')!=='off')
-   entry.decidedAt=previous?.decidedAt||(previous?.status===entry.status?previous.updatedAt:entry.updatedAt);
+  const entry=publishedOpenIndexEntry({report,problem,claim,id,commentId,reportPath},previous);
   index.entries=index.entries.filter(entry=>!appliesToClaim(entry));
   index.entries.unshift(entry);
  };
