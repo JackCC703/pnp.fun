@@ -18,10 +18,13 @@ Agents use the problem repository's pinned `AGENTS.md` setup, then `pnp inspect`
 
 When all eight prior pins are occupied, the trusted `main` checkout may include `.open-math/retired-claims.json`. Before rotating, verify the full original signed comments, check for unresolved reports and compare the complete pending set again at cutover. Use the existing descriptor format and remove the retiring commit from `previousCommits` in the same change.
 
-The optional file uses normalized two-space JSON, at most 4,096 bytes. Both versions include `version`, `repository`, `chainId`, `contract` and `claims`. Include one to eight distinct rows in total with the full `claimDigest`, numeric `commentId`, original UTC `createdAt` and numeric GitHub `authorId`.
+The optional file uses normalized two-space JSON, at most 4,096 bytes. All versions include `version`, `repository`, `chainId`, `contract` and `claims`. Include at least one row with the full `claimDigest`, numeric `commentId`, original UTC `createdAt` and numeric GitHub `authorId`. Each digest and comment ID must be unique across the file.
 
-- Version 1 remains available on Verified Ethereum for one retired commit in the top-level `protocolCommit` field.
-- Version 2 requires the reviewed contract and `policyHash` for each track on chain 61999. Include `policyHash` at the top level and `protocolCommit` in each row. At most two distinct retired commits may appear per track. To migrate, copy the version 1 commit into each pending row and remove the top-level `protocolCommit`. Update the pinned reader in the same release because version 1 readers reject version 2 files.
+- Version 1 remains available on Verified Ethereum for up to eight rows and one retired commit in the top-level `protocolCommit` field.
+- Version 2 requires the reviewed contract and `policyHash` for each track on chain 61999. Include `policyHash` at the top level and `protocolCommit` in each row. Each file allows up to eight rows across two retired commits. To migrate, copy the version 1 commit into each pending row and remove the top-level `protocolCommit`.
+- Version 3 uses the same fields and exact ledger and policy pairs as version 2. Each file allows up to twelve rows across three retired commits. Keep all pending version 2 rows unchanged when upgrading.
+
+Update the pinned worker and contributor tools in the same release. The current reader accepts all three versions. Readers supporting only versions 1 and 2 reject version 3.
 
 Only the exact posted claim under the current policy qualifies. Retired pins stay unavailable for new signatures. Wallet funding, verification, eligibility and queue order still apply. Keep each row through final settlement and remove the file once all entries are resolved.
 

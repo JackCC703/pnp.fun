@@ -184,7 +184,7 @@ test('v2 bounds apply across both pins and exceptions cannot move to another dep
  const rows=Array.from({length:9},(_,i)=>({...(i%2?a:b),commentId:COMMENT+i,claimDigest:digest(String(i))}));
  check({claims:[a]});
  check({claims:rows.slice(0,8)});
- for(const patch of [{version:1},{version:3},{chainId:1},{policyHash:retiredTracks[0].policyHash},{contract:retiredTracks[0].contract},
+ for(const patch of [{version:1},{version:4},{chainId:1},{policyHash:retiredTracks[0].policyHash},{contract:retiredTracks[0].contract},
   {repository:'MuncleUscles/verified-ethereum'},{protocolCommit:commit('a')},{claims:[]},{claims:rows},
   {claims:[a,b,{...rows[2],protocolCommit:commit('c')}]},{claims:[a,{...b,commentId:a.commentId}]},
   {claims:[a,{...b,claimDigest:a.claimDigest}]},...[undefined,'bad',commit('0'),commit('f'),commit('2')]
@@ -198,6 +198,38 @@ test('v2 bounds apply across both pins and exceptions cannot move to another dep
  const {protocolCommit,...legacyRow}=a;
  const {policyHash,...scope}=data;
  assert.throws(()=>validateRetiredClaims(before,{...scope,version:1,protocolCommit,claims:[legacyRow]}),/retired claim/);
+});
+
+for(const track of retiredTracks)test('v3 binds twelve comments across three retired commits on '+track.name,async()=>{
+ const f=await retiredV2(track);
+ const [first,signed]=f.data.claims;
+ const extra=Array.from({length:10},(_,i)=>({...first,protocolCommit:commit('c'),
+  commentId:COMMENT+1+i,claimDigest:digest(String(i))}));
+ const claims=[first,...extra,signed],data={...f.data,version:3,claims};
+ const check=(patch,p=f.before)=>validateRetiredClaims(p,{...data,...patch});
+ check({});
+ await checkRetiredClaim({...f,problem:{...f.before,retiredClaims:data}});
+ const wide=claims.map((row,i)=>({...row,authorId:Number.MAX_SAFE_INTEGER,commentId:Number.MAX_SAFE_INTEGER-i}));
+ check({claims:wide});
+ assert.equal(Buffer.byteLength(json({...data,claims:wide})),3671);
+ const wrong={...data,claims:[first,...extra,{...signed,claimDigest:digest('different')}]};
+ check(wrong);
+ await assert.rejects(readOpenClaimComment({problem:{...f.before,retiredClaims:wrong},
+  comment:f.comment,commentId:COMMENT}),/worker pin/);
+
+ const replace=change=>({claims:[first,...extra,{...signed,...change}]});
+ for(const patch of [{version:2},{version:'3'},{version:4},{claims:[]},
+  {claims:[...claims,{...signed,commentId:COMMENT+11,claimDigest:digest('thirteenth')}]},
+  replace({commentId:first.commentId}),replace({claimDigest:first.claimDigest}),
+  replace({claimDigest:'a'.repeat(63)}),{claims:[first,{...extra[0],protocolCommit:commit('d')},...extra.slice(1),signed]},
+  replace({protocolCommit:commit('2')}),replace({extra:1}),{protocolCommit:commit('d')}])
+  assert.throws(()=>check(patch),/retired claim/);
+ for(const change of [{contract:address('9')},{policyHash:'c'.repeat(64)},{chainId:1},{protocolVersion:5},
+   {repository:'MuncleUscles/pq-theory',problem:'pq-theory'}]){
+  const deployment={...f.before.deployment,...change};
+  const {repository,chainId,contract,policyHash}=deployment;
+  assert.throws(()=>check({repository,chainId,contract,policyHash},{...f.before,deployment,policyHash}),/retired claim/);
+ }
 });
 
 test('retired VE claims are bounded, normalized, unique and scoped to one retired worker and ledger',async t=>{
