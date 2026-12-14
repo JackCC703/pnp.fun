@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import {privateKeyToAccount} from 'viem/accounts';
 import {GitHub} from '../src/github.mjs';
 import {message,digest} from '../src/security.mjs';
-import {drainOpenClaimPipeline,drainClaimExecutor} from '../github/open-batch-drain.mjs';
+import {createDrainPreverifyCache,drainOpenClaimPipeline,drainClaimExecutor} from '../github/open-batch-drain.mjs';
 import {selectedBuildPlan,readOpenClaimComment} from '../github/open-select.mjs';
-import {recordIsolatedRejection} from '../github/open-worker.mjs';
+import {recordIsolatedRejection,writeOpenReport} from '../github/open-worker.mjs';
 import {signPreverifyRejection,verifyPreverifyEnvelope} from '../github/preverify-cache.mjs';
 
 const repository='MuncleUscles/verified-ethereum',policy='b'.repeat(64),base='a'.repeat(40);
@@ -170,6 +170,49 @@ test('the executor forwards the isolated request and publishes only the freshly 
  assert.deepEqual(writes,['report',['open-mathematics/evidence','failure']]);
  assert.equal(options.report.walletIntake.submitted,true);
  assert.deepEqual(options.report.transactions,{});
+});
+
+test('a transient index failure retries publication without re-entering the now-terminal claim',async()=>{
+ const {options,run,writes}=await worker(),{candidate,report}=options;
+ const {id,claim,commentId}=candidate,files=new Map(),delays=[];
+ let attempts=0,verified=0;
+ const verify=options.fetchPreverify;
+ options.fetchPreverify=args=>{verified++;return verify(args);};
+ options.wait=async ms=>delays.push(ms);
+ options.save=()=>writeOpenReport({report,problem,claim,id,commentId,
+  getFile:async path=>files.get(path),
+  putFile:async(path,data)=>{
+   if(path==='index.json'&&++attempts===1){
+    assert.equal(files.get('reports/'+id+'.json').data.status,'invalid');
+    throw Error('GitHub 503');
+   }
+   files.set(path,{data:structuredClone(data)});
+  }});
+ assert.equal((await run()).status,'invalid');
+ assert.equal(verified,1);
+ assert.equal(attempts,2);
+ assert.deepEqual(delays,[15000]);
+ const {entries}=files.get('index.json').data;
+ assert.equal(entries.length,1);
+ assert.equal(entries[0].id,id);
+ assert.equal(entries[0].status,'invalid');
+ assert.deepEqual(writes,[['open-mathematics/evidence','failure']]);
+});
+
+test('a signed rejection is cached only for its exact comment and timestamp',async()=>{
+ const {options}=await worker(),{candidate,github}=options;
+ let reads=0;
+ const fetchPreverify=createDrainPreverifyCache(args=>{reads++;return options.fetchPreverify(args);});
+ const plan=selected=>selectedBuildPlan({github,problem,selected,isolatedRejections:true,fetchPreverify,
+  readEvidence:async()=>null,buildPlan:async()=>({needs_lean:true})});
+ assert.equal((await plan(candidate)).isolatedRejection,true);
+ assert.equal((await plan(structuredClone(candidate))).isolatedRejection,true);
+ assert.equal(reads,1);
+ const repost={...candidate,commentId:candidate.commentId+10};
+ assert.deepEqual(await plan(repost),{needs_lean:true});
+ assert.deepEqual(await plan({...candidate,createdAt:'2026-02-01T00:00:02.000Z'}),{needs_lean:true});
+ assert.deepEqual(await plan(repost),{needs_lean:true});
+ assert.equal(reads,4);
 });
 
 test('changed signature, head, funding, registration, audit holds and passes never write a rejection',async()=>{

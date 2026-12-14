@@ -688,7 +688,7 @@ async function serviceStep(stage,operation){
 // A shared queue listing may identify a rejection but cannot authorize a
 // verification, registration, retry or recovery. No signing callback here.
 export async function recordIsolatedRejection({selected,candidate,problem,github,pr,report,savedReport,
- intake,readIndex,verifyLedger,save,check,fetchPreverify=fetchVerifiedPreverifyArtifact}){
+ intake,readIndex,verifyLedger,save,check,wait,fetchPreverify=fetchVerifiedPreverifyArtifact}){
  const {id,commentId,claim}=candidate,d=problem.deployment;
  if(d.protocolVersion!==6||github.repository!==d.repository||!selected||canonical(selected)!==canonical(candidate)||
     candidate.recoveryOnly||candidate.retryHash||savedReport||!exactOpenReport(candidate,report,d)||
@@ -709,7 +709,9 @@ export async function recordIsolatedRejection({selected,candidate,problem,github
     current.mergeable===false||current.head?.sha!==claim.head||current.base?.ref!==claim.branch||
     !(await openClaimStillMergeable({github,claim,pr:current})).ok)throw Error('Isolated rejection target changed');
  invalidateUnregisteredOpenReport(report);
- await recordOpenFailure({report,error:Error(cached.error),save,check});
+ // The terminal report can land before the index. Retry with this writer's
+ // saved blob SHA, since a new claim step would refuse the terminal report.
+ await recordOpenFailure({report,error:Error(cached.error),save:()=>recoverResearchOperation(save,{wait}),check});
  return {id,commentId,status:report.status};
 }
 

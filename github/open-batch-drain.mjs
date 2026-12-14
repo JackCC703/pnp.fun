@@ -1072,6 +1072,24 @@ export function drainClaimExecutor(options,execute=executeOpenClaim){
   ...claimOptions,commentId,retryHash,intake,expectPreverifyRejection,...(isolatedRejection!==undefined?{isolatedRejection}:{})});
 }
 
+// The build plan and conflict keys can share a signed result for this pass.
+export function createDrainPreverifyCache(fetchArtifact=fetchVerifiedPreverifyArtifact){
+ const preverified=new Map();
+ return (args,readVerified)=>{
+  // A repost has the same claim ID, but the signature binds the original comment.
+  const {id,commentId,createdAt}=args.candidate;
+  const key=`${id}:${args.authorId}:${commentId}:${createdAt}`;
+  if(readVerified)return readVerified(`verified:${key}`,()=>fetchArtifact(args),Boolean);
+  if(!preverified.has(key)){
+   // Only a result is kept: a claim whose pre-verification lands during the pass must be seen.
+   const fetched=fetchArtifact(args);
+   preverified.set(key,fetched);
+   fetched.then(result=>{if(!result&&preverified.get(key)===fetched)preverified.delete(key);},()=>preverified.delete(key));
+  }
+  return preverified.get(key);
+ };
+}
+
 async function main(){
  const loaded=loadWorkflowOpenProblem(process.env),d=loaded.deployment;
  verifyOpenCheckout(loaded,PROTOCOL_ROOT);
@@ -1108,19 +1126,7 @@ async function main(){
  const jobStart=Number(process.env.OPEN_WORKER_JOB_START_MS)||Date.now();
  let configTree;
  if(longJob){try{configTree=execFileSync('git',['rev-parse','HEAD:.open-math'],{cwd:loaded.root,encoding:'utf8'}).trim();}catch{}}
- // The build plan and the conflict keys both read a claim's signed pre-verification; fetch it once per pass.
- const preverified=new Map();
- const fetchPreverify=(args,readVerified)=>{
-  const key=`${args?.candidate?.id}:${args?.authorId}`;
-  if(readVerified)return readVerified(`verified:${key}:${args.candidate.commentId}:${args.candidate.createdAt}`,()=>fetchVerifiedPreverifyArtifact(args),Boolean);
-  if(!preverified.has(key)){
-   // Only a result is kept: a claim whose pre-verification lands during the pass must be seen.
-   const fetched=fetchVerifiedPreverifyArtifact(args);
-   preverified.set(key,fetched);
-   fetched.then(result=>{if(!result&&preverified.get(key)===fetched)preverified.delete(key);},()=>preverified.delete(key));
-  }
-  return preverified.get(key);
- };
+ const fetchPreverify=createDrainPreverifyCache();
  const plan=args=>selectedBuildPlan({...args,fetchPreverify:req=>fetchPreverify(req,args.readVerified)});
  const keys=args=>pipelineCandidateKeys({...args,fetchPreverify:req=>fetchPreverify(req,args.readVerified)});
  const preverifyPending=preverifyWaitEnabled(process.env)?preverifyPendingReader({github}):async()=>false;
