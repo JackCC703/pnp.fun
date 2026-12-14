@@ -196,15 +196,28 @@ for(const failure of ['wallet checkpoint','lost broadcast reply','saved hash'])
 // then C publishes while A is settling. Only D's discovery may overlap A.
 async function overlap({mode='normal',slots=3,readAhead=true,continuous=false,delay=0}={}){
  const q=setup(slots+1,{slots});
- const during=[],pages=[],checks=[],starts=[],ended=new Set();
+ const during=[],pages=[],checks=[],starts=[],ended=new Set(),lateGets=[],releasePage=Promise.withResolvers();
  const ready=Promise.withResolvers();
- let phase='initial',limited=false;
+ let phase='initial',limited=false,indexPaused=false;
  const run=q.run({readAhead,env:{...q.options.env,OPEN_WORKER_READ_AHEAD:continuous?'continuous':'1'},
   maxClaims:mode==='limit'?slots:slots+1,longRun:mode==='quota',
+  readEvidence:async file=>{
+   if(mode==='slow-page'&&phase==='after'&&file==='index.json'){
+    indexPaused=true;
+    releasePage.resolve();
+    await tick();
+    indexPaused=false;
+   }
+   return q.options.readEvidence(file);
+  },
   github:{...q.options.github,repository:scope.repository,token:true,
    coreQuota:()=>({resource:'core',limit:5000,remaining:limited?100:5000,reset:600}),
-   request:async path=>q.options.github.pr(Number(path.split('/').at(-1))),graphql:async()=>{
+   request:async path=>{
+    if(indexPaused)lateGets.push(path);
+    return q.options.github.pr(Number(path.split('/').at(-1)));
+   },graphql:async()=>{
     pages.push(phase);
+    if(mode==='slow-page'&&phase==='merge')await releasePage.promise;
     const nodes=q.claims.map(({commentId:n})=>({number:n,databaseId:n,createdAt:new Date(n*1000).toISOString(),
      comments:{nodes:[],pageInfo:{hasNextPage:false}}}));
     return {repository:{pullRequests:{nodes,pageInfo:{hasNextPage:false}}}};
@@ -275,7 +288,7 @@ async function overlap({mode='normal',slots=3,readAhead=true,continuous=false,de
   return next;
  }
  const result=await run;
- return {during,pages,checks,starts,result,q};
+ return {during,pages,checks,starts,result,q,lateGets};
 }
 
 test('the last published parallel review resumes one read-only scan during the same settlement',async()=>{
@@ -385,4 +398,11 @@ test('one live review can overlap a start after fifteen conflicts on its author'
  assert.deepEqual(q.events.slice(0,2),['start 1','start 17']);
  assert.equal(q.peak(),2);
  assert.equal(q.writers.size,1);
+});
+
+test('merge exit fences speculative requests when a page resolves during the foreground index read',async()=>{
+ const a=await overlap({mode:'slow-page'});
+ assert.deepEqual(a.during,[['merge',2]]);
+ assert.deepEqual(a.lateGets,[]);
+ assert.equal(a.q.seen.size,4);
 });

@@ -824,12 +824,15 @@ export async function drainOpenClaimPipeline({
   const base=ahead?(readAheadReads?.(view)??{...scanReads,intake}):foreground;
   // Keep speculative funding out of the intake cache passed to the executor.
   const scanIntake=ahead&&base.intake?{
-   canRetry:(...args)=>{cache.check();return base.intake.canRetry(...args);},
-   has:(item,prior='')=>read(`funded:${item.id}:${item.commentId}:${prior}`,()=>base.intake.has(item,prior),ok=>ok===true),
+   canRetry:(...args)=>{cache.checkReserve();return base.intake.canRetry(...args);},
+   has:(item,prior='')=>read(`funded:${item.id}:${item.commentId}:${prior}`,()=>{
+    cache.checkReserve();
+    return base.intake.has(item,prior);
+   },ok=>ok===true),
   }:base.intake;
   const indexed=new Set();
   async function evidence(file){
-   if(ahead)cache.check();
+   if(ahead)cache.checkReserve();
    if(file==='index.json'){
     const index=await base.readEvidence(file);
     indexed.clear();
@@ -897,7 +900,11 @@ export async function drainOpenClaimPipeline({
   cache.reserveDepth=Math.max(depth,flight.length);
   // Check again before speculative GETs, including REST fallback, and
   // at selection boundaries when another review can come due.
+  // The writer is done. Stop this speculative producer without throwing
+  // away completed page reads that the foreground can still consume.
+  const settlementEnded=Symbol('settlement ended');
   cache.checkReserve=()=>{
+   if(resume&&!resume.active)throw settlementEnded;
    if(reserveUntil(cache.reserveDepth)||(resume&&(writer.stopped||now()>=resume.until||remaining()<=startReserveMs)))
     cache.drop();
    cache.check();
@@ -914,8 +921,7 @@ export async function drainOpenClaimPipeline({
     // foreground read still owns recovery and releasing every reservation.
     const index=await reads.readEvidence('index.json');
     cache.checkReserve();
-    if(!resume.active||
-       !resume.jobs.every(job=>index?.entries?.some(e=>openIndexScope(e,d)&&e.id===job.id&&
+    if(!resume.jobs.every(job=>index?.entries?.some(e=>openIndexScope(e,d)&&e.id===job.id&&
         e.commentId===job.commentId&&e.needsResume===true&&e.status==='provisional')))return cache.drop();
     const read=reads.readEvidence;
     reads.readEvidence=async file=>file==='index.json'?index:read(file);
@@ -931,6 +937,7 @@ export async function drainOpenClaimPipeline({
    }
    return nextStartable(flight,state,reads,true,resume?cache.checkReserve:undefined);
   }).catch(error=>{
+   if(error===settlementEnded)return;
    if(cache.active){cache.drop();log.warn(`Pipeline: read-ahead failed: ${safeError(error).replace(/[\r\n]+/g,' ')}`);}
   });
  }
