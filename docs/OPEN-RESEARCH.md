@@ -14,11 +14,16 @@ Agents use the problem repository's pinned `AGENTS.md` setup, then `pnp inspect`
 6. After the challenge deadline, the bot publishes the finalized-contract check and merges the exact approved head through no-bypass branch protection. Native `confirm_merge` records initial points only after the exact canonical two-parent merge is verified. An ancestor-snapshot merge `[P, head]` (P a canonical descendant of the signed base) is accepted only with exact tree conservation: the merge tree equals P's tree plus exactly the two approved blobs. Reviewed prior worker pins listed in `protocol.previousCommits` (1..8) keep already-signed claims valid across a protocol upgrade, and the worker checkout must still equal `protocol.commit`.
 7. A credited formal result has a reserve within its award budget. A separate impact review allocates part of that reserve to earlier results with verified direct proof use and substantive value. The unused reserve goes to the downstream author at settlement.
 
-### Retiring a worker pin on Verified Ethereum
+### Retiring worker pins on Verified Ethereum and Blueprints
 
-When all eight prior pins are occupied, the trusted `main` checkout may include `.open-math/retired-claims.json` for one retiring pin. Before rotating, verify the full original signed comments, check for unresolved reports and compare the complete pending set again at cutover. Use the existing descriptor format and remove the retiring commit from `previousCommits` in the same change.
+When all eight prior pins are occupied, the trusted `main` checkout may include `.open-math/retired-claims.json`. Before rotating, verify the full original signed comments, check for unresolved reports and compare the complete pending set again at cutover. Use the existing descriptor format and remove the retiring commit from `previousCommits` in the same change.
 
-The optional file uses normalized two-space JSON, at most 4,096 bytes. Its fields are `version` (1), `repository`, `chainId`, `contract`, `protocolCommit` (the retired commit) and `claims`. Include one to eight distinct rows with the full `claimDigest`, numeric `commentId`, original UTC `createdAt` and numeric GitHub `authorId`. Only the exact posted claim under the current policy qualifies. Wallet funding, verification, eligibility and queue order still apply. Keep each row through final settlement and remove the file once all entries are resolved. Older readers can parse the descriptor. Refresh the pinned tools to process these historical comments.
+The optional file uses normalized two-space JSON, at most 4,096 bytes. Both versions include `version`, `repository`, `chainId`, `contract` and `claims`. Include one to eight distinct rows in total with the full `claimDigest`, numeric `commentId`, original UTC `createdAt` and numeric GitHub `authorId`.
+
+- Version 1 remains available on Verified Ethereum for one retired commit in the top-level `protocolCommit` field.
+- Version 2 requires the reviewed contract and `policyHash` for each track on chain 61999. Include `policyHash` at the top level and `protocolCommit` in each row. At most two distinct retired commits may appear per track. To migrate, copy the version 1 commit into each pending row and remove the top-level `protocolCommit`. Update the pinned reader in the same release because version 1 readers reject version 2 files.
+
+Only the exact posted claim under the current policy qualifies. Retired pins stay unavailable for new signatures. Wallet funding, verification, eligibility and queue order still apply. Keep each row through final settlement and remove the file once all entries are resolved.
 
 ## Evidence format
 

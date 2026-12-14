@@ -7,7 +7,7 @@ import zlib from 'node:zlib';
 import {privateKeyToAccount} from 'viem/accounts';
 import {canonical,digest,message} from '../src/security.mjs';
 import {readOpenClaimComment,readOpenRecoveryClaim,selectOpenClaim,selectedBuildPlan} from '../github/open-select.mjs';
-import {acceptedOpenProtocolCommits,loadOpenProblem,openNativeConfiguration,validateOpenClaim} from '../src/open-research.mjs';
+import {acceptedOpenProtocolCommits,loadOpenProblem,openNativeConfiguration,validateOpenClaim,validateRetiredClaims} from '../src/open-research.mjs';
 import {FULL_LEAN,V7_LIBRARIES} from '../src/full-lean.mjs';
 import {noteResult} from '../github/open-verify.mjs';
 import {
@@ -33,7 +33,7 @@ const KECCAK={id:'keccak24',metric:'and_gates',direction:'minimize',baseline_val
  checker:'keccak24-circuit-v1',reference_hash:'7dab346df570d4f95eaab6abca9c1b420c47a9f3a8c39c07bb4cd0a01b0afa8e'};
 
 // A signed research-note claim with a valid verifier attestation (mirrors tests/open-worker.test.mjs).
-async function fixture(ve=false){
+async function fixture(ve=false,track,pin=commit('1')){
  const policy={
   version:5,problem:'p-vs-np',repository:'Owner/problem',branch:'research',
   objective:'Explore useful work on either side of the P versus NP research problem.',
@@ -43,14 +43,15 @@ async function fixture(ve=false){
  if(ve)Object.assign(policy,{version:7,problem:'verified-ethereum',repository:'MuncleUscles/verified-ethereum',
   toolchain:FULL_LEAN.toolchain,allowed_axioms:FULL_LEAN.axioms,checker:FULL_LEAN.checker,libraries:V7_LIBRARIES,
   mathlib:{repository:'leanprover-community/mathlib4',commit:FULL_LEAN.mathlibCommit}});
- const policyHash=digest(json(policy));
+ if(track)Object.assign(policy,{problem:track.name,repository:'MuncleUscles/'+track.name});
+ const policyHash=track?.policyHash??digest(json(policy));
  const deployment={
-  protocolVersion:5,problem:policy.problem,repository:policy.repository,branch:policy.branch,chainId:61999,
-  contract:address('9'),origin:'https://example.test',verifier:verifier.address,executor:address('2'),
+  protocolVersion:track?6:5,problem:policy.problem,repository:policy.repository,branch:policy.branch,chainId:61999,
+  contract:track?.contract??address('9'),origin:'https://example.test',verifier:verifier.address,executor:address('2'),
   windowSeconds:300,minimumGitHubAccountAgeDays:30,legacyLedgers:[],policyHash,
  };
  const problem={policy,policyHash,deployment,descriptor:{
-  id:policy.problem,repository:policy.repository,branch:'research',configBranch:'main',protocol:{commit:commit('1')},
+  id:policy.problem,repository:policy.repository,branch:'research',configBranch:'main',protocol:{commit:pin},
  }};
  const artifactPath='research/notes/fixture.md';
  const submission={
@@ -109,7 +110,10 @@ async function retiredFixture(t){
 }
 
 test('one retired VE pin accepts only the original signed comment and exact verifier results',async t=>{
- const {claim,candidate,attestation,comment,before,problem}=await retiredFixture(t);
+ await checkRetiredClaim(await retiredFixture(t));
+});
+
+async function checkRetiredClaim({claim,candidate,attestation,comment,before,problem}){
  assert.deepEqual(openNativeConfiguration(problem),openNativeConfiguration(before));
  assert.deepEqual(acceptedOpenProtocolCommits(problem),acceptedOpenProtocolCommits(before));
  assert.equal(acceptedOpenProtocolCommits(problem).length,9);
@@ -145,6 +149,55 @@ test('one retired VE pin accepts only the original signed comment and exact veri
  assert.equal(await select(false),null);
  pr.user.id++;
  assert.equal(await select(true),null);
+}
+
+const retiredTracks=[
+ {name:'verified-ethereum',contract:'0x10092E065eA4cdbc29Be45Fc832E987b12192899',
+  policyHash:'70093dfc64fbd3586dc6f61b60e143eb2f8cde52a6041531ad22af8082c18d90'},
+ {name:'pq-evm-blueprints',contract:'0xa066dD0c424FEc9dA22B9309dBabd57228d5114c',
+  policyHash:'dc6cc95455727b481bfeec9c98fd4eda9dd5b797de2e347e6db824aea6cc6e04'},
+];
+async function retiredV2(track){
+ const f=await fixture(true,track,commit('b'));
+ const before={...f.problem,descriptor:{...f.problem.descriptor,
+  protocol:{commit:commit('f'),previousCommits:[...'23456789'].map(commit)}}};
+ const row={protocolCommit:f.claim.protocol_commit,claimDigest:digest(f.claim),authorId:AUTHOR,commentId:COMMENT,createdAt:CREATED};
+ const data={version:2,repository:f.claim.repository,chainId:f.claim.chainId,contract:track.contract,policyHash:track.policyHash,
+  claims:[{...row,protocolCommit:commit('a'),claimDigest:digest('earlier'),commentId:COMMENT-1},row]};
+ validateRetiredClaims(before,data);
+ return {...f,before,data,problem:{...before,retiredClaims:data}};
+}
+
+for(const track of retiredTracks)test('v2 matches the exact second pin and original signed comment for '+track.name,async()=>{
+ const f=await retiredV2(track);
+ await checkRetiredClaim(f);
+ const {data,problem,comment}=f;
+ const swapped={...data,claims:data.claims.map((row,i)=>({...row,protocolCommit:data.claims[1-i].protocolCommit}))};
+ validateRetiredClaims(problem,swapped);
+ await assert.rejects(readOpenClaimComment({problem:{...problem,retiredClaims:swapped},comment,commentId:comment.id}),/worker pin/);
+});
+
+test('v2 bounds apply across both pins and exceptions cannot move to another deployment or policy',async()=>{
+ const {data,before}=await retiredV2(retiredTracks[1]);
+ const check=(patch,p=before)=>validateRetiredClaims(p,{...data,...patch});
+ const [a,b]=data.claims;
+ const rows=Array.from({length:9},(_,i)=>({...(i%2?a:b),commentId:COMMENT+i,claimDigest:digest(String(i))}));
+ check({claims:[a]});
+ check({claims:rows.slice(0,8)});
+ for(const patch of [{version:1},{version:3},{chainId:1},{policyHash:retiredTracks[0].policyHash},{contract:retiredTracks[0].contract},
+  {repository:'MuncleUscles/verified-ethereum'},{protocolCommit:commit('a')},{claims:[]},{claims:rows},
+  {claims:[a,b,{...rows[2],protocolCommit:commit('c')}]},{claims:[a,{...b,commentId:a.commentId}]},
+  {claims:[a,{...b,claimDigest:a.claimDigest}]},...[undefined,'bad',commit('0'),commit('f'),commit('2')]
+   .map(protocolCommit=>({claims:[{...a,protocolCommit}]}))])assert.throws(()=>check(patch),/retired claim/);
+ for(const change of [{contract:address('9')},{policyHash:'c'.repeat(64)},{chainId:1},{protocolVersion:5},
+   {repository:'MuncleUscles/pq-theory',problem:'pq-theory'}]){
+  const deployment={...before.deployment,...change};
+  const {repository,chainId,contract,policyHash}=deployment;
+  assert.throws(()=>check({repository,chainId,contract,policyHash},{...before,deployment,policyHash}),/retired claim/);
+ }
+ const {protocolCommit,...legacyRow}=a;
+ const {policyHash,...scope}=data;
+ assert.throws(()=>validateRetiredClaims(before,{...scope,version:1,protocolCommit,claims:[legacyRow]}),/retired claim/);
 });
 
 test('retired VE claims are bounded, normalized, unique and scoped to one retired worker and ledger',async t=>{
