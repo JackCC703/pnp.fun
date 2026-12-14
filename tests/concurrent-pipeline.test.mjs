@@ -67,6 +67,29 @@ for(const slots of [1,2,4,8])test('concurrency '+slots+' processes 16 independen
  assert.equal(r.outcomes.length,32);
  assert.equal(q.index.entries.length,0);
 });
+test('eight parked windows leave all eight execution slots available after restart',async()=>{
+ const q=setup(17);
+ for(const item of q.claims.slice(0,8))q.publish(item);
+ await q.run();
+ assert.equal(q.peak(),8);
+ assert.deepEqual(q.events.slice(0,8),Array.from({length:8},(_,i)=>'start '+(9+i)));
+ assert.match(q.events[8],/^merge /);
+ assert.equal(q.seen.size,17);
+ assert.deepEqual(q.errors,[]);
+});
+test('two active slots keep refilling before any of sixteen independent windows closes',async()=>{
+ const q=setup(16,{slots:2});
+ await q.run();
+ assert.equal(q.peak(),2);
+ assert.equal(q.events.findIndex(e=>e.startsWith('merge ')),16);
+ assert.equal(q.seen.size,16);
+});
+test('concurrent admission budgets for actual settlement debt including the next start',async()=>{
+ const q=setup(5);
+ const r=await q.run({budgetMs:300000+240000+2*150000+1});
+ assert.equal(r.stopReason,'time-budget');
+ assert.deepEqual(q.events,['start 1','start 2','merge 1','merge 2']);
+});
 test('strict branch and malformed settings keep the ordinary single writer',async()=>{
  for(const bad of [undefined,0,-1,'2.5','2x',9,100])assert.equal(pipelineConcurrency({OPEN_WORKER_CONCURRENCY:bad}),1);
  const q=setup(4,{strict:true});
