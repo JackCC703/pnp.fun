@@ -5,8 +5,10 @@ No candidate compiled object, process output claiming success, or PR build scrip
 is trusted. Only bounded serialized proofs cross from compilation into fresh
 kernel containers and the data-only semantic audit. There is no unsandboxed mode.
 """
+from contextlib import ExitStack
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -176,9 +178,20 @@ def format_stderr(raw_bytes, limit=2400):
     return '...[earlier stderr omitted]...\n' + text[-(limit - 31):]
 
 
+class StageTimeout(ValueError):
+    pass
+
+
+def time_left(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise StageTimeout('Full verifier timed out')
+    return remaining
+
+
 def process(command, output, deadline, maximum=MAX_LOG):
     """Stream bounded stdout to a new file; stderr can never become proof data."""
-    require(time.monotonic() < deadline, 'Full verifier timed out')
+    time_left(deadline)
     child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
     size, errors, error_size = 0, [], 0
     try:
@@ -186,15 +199,14 @@ def process(command, output, deadline, maximum=MAX_LOG):
             selector.register(child.stdout, selectors.EVENT_READ, 'out')
             selector.register(child.stderr, selectors.EVENT_READ, 'err')
             while selector.get_map():
-                require(time.monotonic() < deadline, 'Full verifier timed out')
-                for key, _ in selector.select(0.1):
+                for key, _ in selector.select(min(0.1, time_left(deadline))):
                     chunk = os.read(key.fileobj.fileno(), 65536)
                     if not chunk: selector.unregister(key.fileobj); continue
                     if key.data == 'out':
                         size += len(chunk); require(size <= maximum, 'Verifier stdout exceeds bound'); destination.write(chunk)
                     else:
                         error_size += len(chunk); require(error_size <= MAX_LOG, 'Verifier stderr exceeds bound'); errors.append(chunk)
-            status = child.wait(timeout=max(.01, deadline - time.monotonic()))
+            status = child.wait(timeout=time_left(deadline))
         require(status == 0, 'Isolated stage rejected input: ' + format_stderr(b''.join(errors)))
     finally:
         if child.poll() is None:
@@ -211,6 +223,113 @@ def run_container(directory, image, command, output, deadline, maximum=MAX_LOG, 
             subprocess.run(['docker', 'rm', '--force', name], stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL, timeout=10, check=False)
         except (OSError, subprocess.SubprocessError): pass
+
+
+# Retain only the root compiler's private tmpfs for optional diagnostics. Stream
+# the unmodified export through the usual stdout bound. Kernel/audit containers
+# never mount this tmpfs. The probe only runs AFTER the mandatory work finishes.
+class RootCompiler:
+    def __init__(self, cleanup):
+        self.name = 'open-intake-' + os.urandom(8).hex()
+        self.cleanup = cleanup
+        self.paused = False
+
+    def close(self):
+        try:
+            subprocess.run(['docker', 'rm', '--force', self.name], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=5, check=False)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    def compile(self, inputs, image, command, output, deadline, maximum, writable, policy_version):
+        start = docker_command(inputs, image, self.name, ['sleep', str(V7_TOTAL_TIMEOUT + 60)],
+                               writable=True, trusted_code=True, policy_version=policy_version)
+        start.insert(2, '--detach')
+        self.cleanup.callback(self.close)
+        process(start, output.with_suffix('.cid'), deadline, 128)
+        process(['docker', 'exec', self.name] + command, output, deadline, maximum)
+        # Freeze the candidate namespace while independent containers run. A
+        # background child of the compiler must not compete with kernel stages.
+        try:
+            process(['docker', 'pause', self.name], output.with_suffix('.paused'), min(deadline, time.monotonic()+3), 128)
+            self.paused = True
+        except (OSError, ValueError, subprocess.SubprocessError):
+            self.close()
+            self.paused = False
+
+    def observe(self, root, statement_hash, output, deadline):
+        if not self.paused:
+            return None
+        command = ['docker', 'exec', '--env', 'PNP_ROOT=' + theorem(root),
+                   '--env', 'PNP_TRIVIAL=' + ('off' if os.environ.get('OPEN_INTAKE_TRIVIAL') == 'off' else 'report'),
+                   '--env', 'PNP_STATEMENT_HASH=' + statement_hash, self.name, 'sh', '-ec',
+                   "cd /opt/full-lean; exec lake env sh -ec '"
+                   'export LEAN_PATH="/workspace:/input/modules:$LEAN_PATH:/opt/extra-lean/lib"; '
+                   "exec lean --trust=0 /trusted/full_lean/IntakeProbe.lean'"]
+        try:
+            # Leave cleanup time inside the original verifier deadline. No
+            # optional process can consume time reserved for the six kernels.
+            setting = os.environ.get('OPEN_INTAKE_PROBE_SECONDS', '').strip()
+            try:
+                seconds = float(setting)
+            except ValueError:
+                seconds = 90
+            if not math.isfinite(seconds) or seconds < 0:
+                seconds = 90
+            probe_deadline = min(time.monotonic() + seconds, deadline - 6)
+            process(['docker', 'unpause', self.name], output.with_suffix('.unpaused'), probe_deadline, 128)
+            trivial_off = os.environ.get('OPEN_INTAKE_TRIVIAL') == 'off'
+            try:
+                process(command, output, probe_deadline, 16384)
+                time_left(probe_deadline)
+            except (StageTimeout, subprocess.TimeoutExpired):
+                # Discard any partial tactic output after the first newline.
+                first, newline, _ = output.read_bytes().partition(b'\n')
+                require(newline, 'Incomplete target record')
+                lines = [first]
+            else:
+                *lines, tail = output.read_bytes().split(b'\n')
+                require(tail == b'' and len(lines) == (1 if trivial_off else 2), 'Unexpected probe lines')
+            target = json.loads(lines[0], object_pairs_hook=unique)
+            require(isinstance(target, dict) and set(target) == {'statement_hash', 'target'}, 'Unexpected target record')
+            parts = None
+            if len(lines) == 2:
+                record = json.loads(lines[1], object_pairs_hook=unique)
+                require(isinstance(record, dict) and set(record) == {'parts'} and isinstance(record['parts'], dict),
+                        'Expected tactic observations')
+                parts = record['parts']
+            return validate_intake_probe({**target, 'parts': parts}, statement_hash)
+        except (OSError, ValueError, TypeError, KeyError, RecursionError, subprocess.SubprocessError):
+            return None
+
+
+def validate_intake_probe(probe, statement_hash):
+    require(isinstance(probe, dict) and set(probe) == {'statement_hash', 'target', 'parts'}
+            and probe['statement_hash'] == statement_hash, 'Unexpected probe identity')
+    target, parts = probe['target'], probe['parts']
+    require(isinstance(target, dict) and set(target) == {'roots', 'declarations', 'truncated'}
+            and (parts is None or isinstance(parts, dict) and set(parts) == {'total', 'fallen', 'by_tactic'}), 'Unexpected probe fields')
+    roots, names = target['roots'], target['declarations']
+    require(isinstance(roots, dict) and len(roots) <= 128 and all(
+            re.fullmatch(r'[A-Za-z][A-Za-z0-9_]{0,79}', key) and type(n) is int and 0 < n <= 400000
+            for key, n in roots.items()), 'Invalid module counts')
+    require(isinstance(names, list) and len(names) <= 200 and type(target['truncated']) is bool
+            and all(isinstance(n, str) and n.isprintable() and 0 < len(n) <= 512 for n in names)
+            and len(set(names)) == len(names), 'Invalid declarations')
+    # The evidence writer rejects token-shaped text anywhere in a report.
+    # Treat a diagnostic that cannot be persisted as unavailable.
+    require(not any(re.search(r'glk_[A-Za-z0-9._~-]{8,}', n) for n in [*roots, *names]),
+            'Unpublishable diagnostic name')
+    if parts is None:
+        return probe
+    tactics = parts['by_tactic']
+    require(type(parts['fallen']) is int and type(parts['total']) is int and
+            0 <= parts['fallen'] <= parts['total'] <= 400000 and parts['total'] > 0 and
+            isinstance(tactics, dict) and set(tactics) <=
+            {'rfl', 'simp_all', 'simp_all+defs', 'decide', 'omega', 'defs+split', 'grind'} and
+            all(type(n) is int and n > 0 for n in tactics.values()) and
+            sum(tactics.values()) == parts['fallen'], 'Invalid tactic counts')
+    return probe
 
 
 def file_hash(path):
@@ -258,7 +377,7 @@ def verify_kernels(export_path, image, directory, deadline, policy_version=6):
             raise ValueError('Kernel ' + CHECKERS[index] + ' rejected serialized proof: ' + str(error)) from error
 
 
-def export_candidate(items, image, directory, deadline, maximum=None, policy_version=6, check_kernels=True):
+def export_candidate(items, image, directory, deadline, maximum=None, policy_version=6, check_kernels=True, run=None):
     stage_max = V7_MAX_EXPORT if policy_version >= 7 else MAX_EXPORT
     if maximum is None:
         maximum = stage_max
@@ -282,7 +401,7 @@ def export_candidate(items, image, directory, deadline, maximum=None, policy_ver
                   'exec /opt/lean/bin/leanexport Candidate -- ' + ' '.join(targets) + "'\n")
     output = directory / 'proof.ndjson'
     try:
-        run_container(inputs, image, ['sh', '-eu', '-c', script], output, deadline, min(stage_max, maximum), writable=True, policy_version=policy_version)
+        (run or run_container)(inputs, image, ['sh', '-eu', '-c', script], output, deadline, min(stage_max, maximum), writable=True, policy_version=policy_version)
     except ValueError as error:
         raise ValueError('Compiler/exporter rejected source: ' + str(error)) from error
     if check_kernels:
@@ -378,7 +497,7 @@ def mount_modules(inputs, oleans, names):
         os.link(oleans[name], folder / (name + '.olean'))
 
 
-def export_modular_candidate(root, artifacts, order, plan, oleans, image, directory, deadline, maximum, policy_version=7):
+def export_modular_candidate(root, artifacts, order, plan, oleans, image, directory, deadline, maximum, policy_version=7, run=None):
     """Compile only the root block against read-only stage modules, then run all six kernels."""
     inputs = directory / 'source-input'; inputs.mkdir(mode=0o755)
     write_input(inputs, 'Candidate.lean', assemble_root_module(root, artifacts, order, plan['root']['imports'], policy_version=policy_version))
@@ -390,7 +509,7 @@ def export_modular_candidate(root, artifacts, order, plan, oleans, image, direct
               'exec /opt/lean/bin/leanexport Candidate -- ' + ' '.join(targets) + "'\n")
     output = directory / 'proof.ndjson'
     try:
-        run_container(inputs, image, ['sh', '-eu', '-c', script], output, deadline, min(V7_MAX_EXPORT, maximum),
+        (run or run_container)(inputs, image, ['sh', '-eu', '-c', script], output, deadline, min(V7_MAX_EXPORT, maximum),
                       writable=True, policy_version=policy_version)
     except ValueError as error:
         raise ValueError('Compiler/exporter rejected source: ' + str(error)) from error
@@ -457,7 +576,10 @@ def verify(args):
     max_total_export = V7_MAX_TOTAL_EXPORT if version >= 7 else MAX_TOTAL_EXPORT
     stage_max_export = V7_MAX_EXPORT if version >= 7 else MAX_EXPORT
     deadline = time.monotonic() + (V7_TOTAL_TIMEOUT if version >= 7 else TOTAL_TIMEOUT)
-    with tempfile.TemporaryDirectory(prefix='open-full-lean-') as temp:
+    with tempfile.TemporaryDirectory(prefix='open-full-lean-') as temp, ExitStack() as cleanup:
+        compiler = (RootCompiler(cleanup) if root['bundle']['version'] == 2 and
+                    os.environ.get('OPEN_RUN_INTAKE_PROBE') == '1' else None)
+        root_options = {'run': compiler.compile} if compiler else {}
         directory = Path(temp); directory.chmod(0o755)
         audit_inputs = directory / 'audit-input'; audit_inputs.mkdir(mode=0o755)
         if version < 7:
@@ -482,7 +604,7 @@ def verify(args):
                                          'ancestors': [k for k in order if k in ancestors]})
             stage = directory / 'candidate'; stage.mkdir(mode=0o755)
             export_path, actual_source, _ = export_candidate([artifacts[key] for key in order] + [root], image, stage, deadline,
-                                                             max_total_export - export_bytes, policy_version=version, check_kernels=True)
+                                                             max_total_export - export_bytes, policy_version=version, check_kernels=True, **root_options)
             require(actual_source == source, 'Source assembly changed')
             link_readonly(export_path, audit_inputs / 'candidate.ndjson')
             baseline_plan = {'imports': imports, 'exports': ['/input/candidate.ndjson'] +
@@ -502,10 +624,10 @@ def verify(args):
             stage = directory / 'candidate'; stage.mkdir(mode=0o755)
             if plan['root']['kind'] == 'modular':
                 export_path = export_modular_candidate(root, artifacts, order, plan, oleans, image, stage, deadline,
-                                                       max_total_export - export_bytes, policy_version=version)
+                                                       max_total_export - export_bytes, policy_version=version, **root_options)
             else:
                 export_path, actual_source, _ = export_candidate([artifacts[key] for key in order] + [root], image, stage, deadline,
-                                                                 max_total_export - export_bytes, policy_version=version, check_kernels=True)
+                                                                 max_total_export - export_bytes, policy_version=version, check_kernels=True, **root_options)
                 require(actual_source == source, 'Source assembly changed')
             export_bytes += export_path.stat().st_size
             require(export_bytes <= max_total_export, 'Total serialized export exceeds bound')
@@ -629,6 +751,8 @@ def verify(args):
                        **({'libraries': policy['libraries']} if version == 7 else {}),
                        'export_hash': file_hash(export_path), 'baseline_hash': file_hash(baseline_path),
                        'checker_set': CHECKERS}
+        probe_fields = ({'intake_probe': compiler.observe(root, statement_hash, directory / 'probe.json', deadline)}
+                        if compiler else {})
     proof = root['bundle']['source'] if root['bundle']['version'] == 2 else root['bundle']['proof']
     return {'result': 'pass', 'mode': 'isolated', 'verified': True, 'production_verified': True,
             'verification': 'verified', 'checker': 'open-mathematics-v5', 'problem': policy['problem'],
@@ -641,7 +765,7 @@ def verify(args):
             'proof_body_uses': used, 'verified_dependencies': verified_dependencies,
             'dependency_bundle_hashes': {key: artifacts[key]['bundle_hash'] for key in order},
             'dependency_artifact_hashes': {key: artifacts[key]['artifact_hash'] for key in order},
-            **v7_closure_fields,
+            **v7_closure_fields, **probe_fields,
             'dependency_theorems': {key: theorem(artifacts[key]) for key in order},
             'definition_closure_hash': definition_hash, 'full_kernel': full_kernel, 'log': '',
             'legacy_adapters': applied_adapters([artifacts[key] for key in order] + [root]),

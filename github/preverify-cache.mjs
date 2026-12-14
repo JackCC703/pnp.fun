@@ -135,15 +135,30 @@ async function downloadArtifactZip({repository,artifactId,token,fetchImpl}){
 }
 
 /** List live preverify artifacts for one contribution, newest first. Never throws. */
-export async function listPreverifyArtifacts({github,id}){
+export async function listPreverifyArtifacts({github,id,unavailable=[]}){
  try{
   const listed=await github.request(`/actions/artifacts?name=${encodeURIComponent(preverifyArtifactName(id))}&per_page=5`);
-  if(!Array.isArray(listed?.artifacts))return [];
+  if(!Array.isArray(listed?.artifacts))return unavailable;
   return listed.artifacts.filter(a=>a&&a.name===preverifyArtifactName(id)&&a.expired!==true&&
    Number.isSafeInteger(a.id)&&a.id>0&&Number.isSafeInteger(a.size_in_bytes)&&a.size_in_bytes>0&&a.size_in_bytes<=MAX_PREVERIFY_BYTES)
    .sort((a,b)=>Date.parse(b.created_at||0)-Date.parse(a.created_at||0)||b.id-a.id);
- }catch{return [];}
+ }catch{return unavailable;}
 }
+
+// GitHub timestamps are absolute. Reject calendar rollovers and Date.parse's
+// non-ISO shortcuts so an invalid repository variable cannot change admission.
+export function intakeSince(problem,env=process.env){
+ const value=env.OPEN_INTAKE_SINCE?.trim();
+ if(![6,7].includes(problem?.policy?.version)||!value)return null;
+ const parts=/^(\d{4}-\d{2}-\d{2})T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.(\d+))?)?(?:Z|[+-]\d{2}:?\d{2})$/.exec(value);
+ const time=Date.parse(value);
+ if(!parts||!Number.isFinite(time)||new Date(parts[1]).toISOString().slice(0,10)!==parts[1])return null;
+ // The listing has millisecond precision at most. Preserve strict ordering
+ // when the configured instant falls between two milliseconds.
+ return time+Number(/[1-9]/.test(parts[2]?.slice(3)??''));
+}
+const beforeIntake=(artifact,since)=>since!==null&&!(Date.parse(artifact.created_at)>=since);
+export const WAIT_FOR_PREVERIFY=Symbol('wait for pre-verification');
 
 const SWEEP_RETRY_COOLDOWN_MS=5*60_000;
 // Retry only in the first six hours of a one-day marker. If the first marker later
@@ -159,9 +174,9 @@ const freshSweepMarker=(created,now)=>Number.isFinite(created)&&
  * One request per 100 artifacts instead of one per queued claim.
  * Only a first filter for the sweep, which confirms its pick by name. Null when unreadable.
  */
-export async function listPreverifyArtifactState({github,maxPages=30,now=Date.now()}){
+export async function listPreverifyArtifactState({github,maxPages=30,now=Date.now(),since=null}){
  const verified=new Set(),attempted=new Set(),prefix=preverifyArtifactName(''),started=preverifyStartedName('');
- const markers=new Map();
+ const markers=new Map(),listedMarkers=[],older=new Set();
  try{
   for(let page=1;page<=maxPages;page++){
    const listed=await github.request(`/actions/artifacts?per_page=100&page=${page}`);
@@ -169,25 +184,30 @@ export async function listPreverifyArtifactState({github,maxPages=30,now=Date.no
    for(const a of listed.artifacts){
     if(!a||typeof a.name!=='string'||a.expired===true||!a.name.startsWith(prefix))continue;
     if(!a.name.startsWith(started)){
-     verified.add(a.name.slice(prefix.length));
+     (beforeIntake(a,since)?older:verified).add(a.name.slice(prefix.length));
      continue;
     }
-    const id=a.name.slice(started.length),created=Date.parse(a.created_at),seen=markers.get(id);
-    attempted.add(id);
-    if(!Number.isSafeInteger(a.id)||a.id<=0||!freshSweepMarker(created,now)||
-     (seen!==undefined&&(seen?.id!==a.id||seen.created!==created)))markers.set(id,null);
-    else markers.set(id,{id:a.id,created});
+    listedMarkers.push(a);
    }
    if(listed.artifacts.length<100)break;
   }
+  for(const a of listedMarkers){
+   const id=a.name.slice(started.length),created=Date.parse(a.created_at),seen=markers.get(id);
+   // The sweep which produced an old pass is not an attempt at its replacement.
+   if(older.has(id)&&beforeIntake(a,since))continue;
+   attempted.add(id);
+   if(!Number.isSafeInteger(a.id)||a.id<=0||!freshSweepMarker(created,now)||
+    (seen!==undefined&&(seen?.id!==a.id||seen.created!==created)))markers.set(id,null);
+   else markers.set(id,{id:a.id,created});
+  }
   const retryable=new Set([...markers].filter(([,marker])=>marker).map(([id])=>id));
-  return {verified,attempted,retryable};
+  return {verified,attempted,retryable,older};
  }catch{return null;}
 }
 export const listPreverifiedIds=async options=>(await listPreverifyArtifactState(options))?.verified??null;
 
 /** A single fresh marker from a trusted sweep that conclusively failed. No artifact body is read. */
-export async function failedPreverifySweep({github,id,branch,now=Date.now()}){
+export async function failedPreverifySweep({github,id,branch,now=Date.now(),since=null}){
  if(!github?.repository||!branch)return false;
  try{
   const name=preverifyStartedName(id);
@@ -196,7 +216,7 @@ export async function failedPreverifySweep({github,id,branch,now=Date.now()}){
   const markers=new Map();
   for(const marker of listed.artifacts){
    if(marker?.name!==name||typeof marker.expired!=='boolean'||!Number.isSafeInteger(marker.id)||marker.id<=0)return false;
-   if(marker.expired)continue;
+   if(marker.expired||beforeIntake(marker,since))continue;
    const runId=marker.workflow_run?.id,created=Date.parse(marker.created_at);
    if(!Number.isSafeInteger(runId)||runId<=0||!Number.isFinite(created))return false;
    const prior=markers.get(marker.id);
@@ -216,23 +236,41 @@ export async function failedPreverifySweep({github,id,branch,now=Date.now()}){
   const resultName=preverifyArtifactName(id);
   const results=await github.request(`/actions/artifacts?name=${encodeURIComponent(resultName)}&per_page=5`);
   return Array.isArray(results?.artifacts)&&results.total_count===results.artifacts.length&&
-   results.artifacts.length<5&&results.artifacts.every(artifact=>artifact?.name===resultName&&artifact.expired===true);
+   results.artifacts.length<5&&results.artifacts.every(artifact=>artifact?.name===resultName&&(artifact.expired===true||beforeIntake(artifact,since)));
  }catch{return false;}
 }
 
-export async function fetchVerifiedPreverifyArtifact({github,problem,candidate,authorId,token=process.env.GITHUB_TOKEN,fetchImpl=globalThis.fetch}){
+export async function fetchVerifiedPreverifyArtifact({github,problem,candidate,authorId,token=process.env.GITHUB_TOKEN,fetchImpl=globalThis.fetch,
+ since=intakeSince(problem),staleResult=null,unavailableResult=null}){
  try{
   if(!candidate?.id||!candidate.claim||typeof fetchImpl!=='function')return null;
-  for(const art of await listPreverifyArtifacts({github,id:candidate.id})){
+  const listed=await listPreverifyArtifacts({github,id:candidate.id,unavailable:null});
+  if(!listed)return unavailableResult;
+  for(const art of listed){
    try{
-    const zip=await downloadArtifactZip({repository:problem.deployment.repository,artifactId:art.id,token,fetchImpl});
-    if(!zip)continue;
+    const zip=await downloadArtifactZip({repository:problem.deployment.repository,artifactId:art.id,token,fetchImpl}).catch(()=>null);
+    if(!zip){
+     // An unreadable newer result cannot authorize using its predecessor.
+     if(since!==null)return unavailableResult;
+     continue;
+    }
     const result=await verifyPreverifyEnvelope(extractSingleJsonFromZip(zip,PREVERIFY_FILE),{problem,candidate,authorId});
+    if(result?.ok&&beforeIntake(art,since)&&result.attestation.evidence.evidence_kind==='formal'&&
+       JSON.parse(result.attestation.evidence.proof).version===2)return staleResult;
     if(result)return result;
    }catch{/* try the next artifact, then fail open */}
   }
  }catch{}
  return null;
+}
+
+// Check before creating a worker report. Undefined preserves the ordinary cache
+// lookup for an existing report or a track without a cutoff.
+export async function preverifyBeforeStart({savedReport,env,github,problem,candidate,authorId}){
+ const since=intakeSince(problem,env);
+ if(!savedReport&&since!==null)
+  return fetchVerifiedPreverifyArtifact({github,problem,candidate,authorId,since,
+   staleResult:WAIT_FOR_PREVERIFY,unavailableResult:WAIT_FOR_PREVERIFY});
 }
 
 export const PREVERIFY_WORKFLOW_FILE='preverify.yml';

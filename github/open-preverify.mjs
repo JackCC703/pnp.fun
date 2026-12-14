@@ -15,7 +15,7 @@ import {verifyOpenCheckout} from '../src/open-research.mjs';
 import {readEvidenceFile} from './evidence-file.mjs';
 import {openBuildPlan} from './open-build-plan.mjs';
 import {MAX_COMMENT_PAGES,openQueuePageLimit,listOpenPullRequests,loadWorkflowOpenProblem,openIndexScope,positiveId,pullRequestComments,readOpenClaimComment,requestPages,requireClaimAuthor,withChainPolicyGrace} from './open-select.mjs';
-import {PREVERIFY_SWEEP_EVENTS,failedPreverifySweep,fetchVerifiedPreverifyArtifact,listPreverifyArtifactState,listPreverifyArtifacts,preverifyArtifactName,preverifyPendingReader,preverifyStartedName,signPreverifyRejection,PREVERIFY_FILE} from './preverify-cache.mjs';
+import {PREVERIFY_SWEEP_EVENTS,WAIT_FOR_PREVERIFY,intakeSince,failedPreverifySweep,fetchVerifiedPreverifyArtifact,listPreverifyArtifactState,listPreverifyArtifacts,preverifyArtifactName,preverifyPendingReader,preverifyStartedName,signPreverifyRejection,PREVERIFY_FILE} from './preverify-cache.mjs';
 import {redactStudioSecrets,verifierRun} from './open-worker.mjs';
 import {clientFor} from './runtime.mjs';
 import {openClaimStillMergeable} from '../src/canonical-ancestor.mjs';
@@ -110,13 +110,13 @@ async function readCandidate({github,problem,comment,commentId}){
  * ask about, the window over them starts one step further each tick, so claims that
  * were signed and never funded cannot hold the head of the line.
  */
-export async function sweepPreverifyCandidate({github,problem,entries,readEvidence,intake,slot=0,slots=1,
+export async function sweepPreverifyCandidate({github,problem,entries,readEvidence,intake,since=intakeSince(problem),slot=0,slots=1,
  state=listPreverifyArtifactState,pending=preverifyPendingReader({github,markers:async()=>new Set()}),
  mergeable=openClaimStillMergeable,retry=failedPreverifySweep,now=Date.now,log=console}){
  const d=problem.deployment;
  if(!(slot<slots)){log.log(`Sweep: slot ${slot} is past the limit of ${slots}; nothing to do.`);return null;}
  const observedAt=now();
- const known=await state({github,now:observedAt});
+ const known=await state({github,now:observedAt,since});
  if(!known){log.log('Sweep: the artifact list could not be read; nothing selected this time.');return null;}
  const prs=await listOpenPullRequests(github,d.branch,openQueuePageLimit(d.repository));
  if(!prs)throw Error('Malformed PR queue');
@@ -134,7 +134,8 @@ export async function sweepPreverifyCandidate({github,problem,entries,readEviden
    try{parsed=await readOpenClaimComment({comment,problem,commentId:comment.id});}catch{continue;}
    if(parsed.commentId%slots!==slot)continue;
    // Results and worker-owned claims stay out of the sweep; a moved head cannot run.
-   if(known.verified.has(parsed.id)||entries.some(e=>e.id===parsed.id))continue;
+   if(entries.some(e=>e.id===parsed.id))continue;
+   if(known.verified.has(parsed.id)&&!known.older?.has(parsed.id))continue;
    if(typeof item.head?.sha==='string'&&item.head.sha!==parsed.claim.head)continue;
    const retrying=known.attempted.has(parsed.id);
    if(retrying&&!known.retryable.has(parsed.id))continue;
@@ -154,7 +155,7 @@ export async function sweepPreverifyCandidate({github,problem,entries,readEviden
   // slots take other comment ids, so their markers are not read here.
   const active=await pending(parsed);
   if(active===true){leave('its own run is in flight');continue;}
-  if(retrying&&(active!==false||!await retry({github,id:parsed.id,branch:problem.descriptor.configBranch,now:observedAt}))){
+  if(retrying&&(active!==false||!await retry({github,id:parsed.id,branch:problem.descriptor.configBranch,now:observedAt,since:known.older?.has(parsed.id)?since:null}))){
    leave('earlier sweep is not eligible for retry');continue;
   }
   if(!await intake.has(parsed)){leave('not funded');continue;}
@@ -163,7 +164,7 @@ export async function sweepPreverifyCandidate({github,problem,entries,readEviden
   try{requireClaimAuthor(parsed,comment,pr,d);}catch{leave('comment not by the pull request author');continue;}
   canonicalHead??=await github.branchHead(d.branch);
   if(!(await mergeable({github,claim:parsed.claim,pr,canonicalHead})).ok){leave('the worker would not select it');continue;}
-  if(!await needsPreverify({github,problem,candidate:parsed,authorId:pr.user.id,entries,readEvidence})){leave('already attested or verified');continue;}
+  if(!await needsPreverify({github,problem,candidate:parsed,authorId:pr.user.id,entries,readEvidence,since,listed:known.older?.has(parsed.id)})){leave('already attested or verified');continue;}
   if(await wrongParent(github,parsed,log)){leave('signed base is not the sole parent');continue;}
   if(retrying)log.log(`Sweep: retrying failed verification for ${parsed.id} (claim comment ${parsed.commentId}).`);
   else log.log(`Sweep: taking ${parsed.id} (claim comment ${parsed.commentId}), one of ${waiting.length} unverified claims.`);
@@ -179,17 +180,21 @@ export async function sweepPreverifyCandidate({github,problem,entries,readEviden
 }
 
 /** Fresh work only: a saved attestation, terminal entry or valid cached result needs nothing. */
-async function needsPreverify({github,problem,candidate,authorId,entries,readEvidence,checkCache=true}){
+async function needsPreverify({github,problem,candidate,authorId,entries,readEvidence,since,listed=false,checkCache=true}){
  if(entries.some(e=>e.id===candidate.id&&blocked(e)))return false;
  const report=await readEvidence(`reports/${candidate.id}.json`);
  if(report?.attestation||report?.completedAt||report?.transactions?.register)return false;
- if(checkCache&&await fetchVerifiedPreverifyArtifact({github,problem,candidate,authorId}))return false;
+ if(checkCache){
+  const cached=await fetchVerifiedPreverifyArtifact({github,problem,candidate,authorId,since:report?null:since,staleResult:WAIT_FOR_PREVERIFY});
+  // A name-only shortcut can be overridden only by an authenticated old pass.
+  return cached===WAIT_FOR_PREVERIFY||(!listed&&!cached);
+ }
  return true;
 }
 
 export async function resolvePreverifyCandidate({github,problem,env=process.env,event={},eventName=env.GITHUB_EVENT_NAME,
  readEvidence,intake,wait=delay,sweep={}}){
- const d=problem.deployment;
+ const d=problem.deployment,since=intakeSince(problem,env);
  let commentId,poll=false;
  if(env.COMMENT_ID){
   if(!/^[1-9][0-9]*$/.test(env.COMMENT_ID))return null;
@@ -207,7 +212,7 @@ export async function resolvePreverifyCandidate({github,problem,env=process.env,
  const index=await readEvidence('index.json');
  const entries=(Array.isArray(index?.entries)?index.entries:[]).filter(e=>e&&openIndexScope(e,d));
  if(commentId===undefined&&PREVERIFY_SWEEP_EVENTS.includes(eventName))
-  return sweepPreverifyCandidate({github,problem,entries,readEvidence,intake,...sweepSlot(env),...sweep});
+  return sweepPreverifyCandidate({github,problem,entries,readEvidence,intake,since,...sweepSlot(env),...sweep});
  if(commentId!==undefined){
   if(!positiveId(commentId))return null;
   let comment;
@@ -217,7 +222,7 @@ export async function resolvePreverifyCandidate({github,problem,env=process.env,
   if(!found)return null;
   const {candidate,pr}=found;
   if(poll&&event.issue?.number!==candidate.claim.pr)return null;
-  if(!await needsPreverify({github,problem,candidate,authorId:pr.user.id,entries,readEvidence}))return null;
+  if(!await needsPreverify({github,problem,candidate,authorId:pr.user.id,entries,readEvidence,since}))return null;
   let ready=await intake.has(candidate),waited=false;
   // The contributor may broadcast just after posting the signed comment.
   for(let attempt=0;poll&&!ready&&attempt<4;attempt++){
@@ -262,9 +267,10 @@ export async function resolvePreverifyCandidate({github,problem,env=process.env,
    pr??=await github.pr(item.number);
    if(!openOnClaim(pr,parsed.claim,d.branch))continue;
    try{requireClaimAuthor(parsed,comment,pr,d);}catch{continue;}
-   // Any live artifact (even one still being uploaded by a sibling job) means skip.
-   if((await listPreverifyArtifacts({github,id:parsed.id})).length)continue;
-   if(!await needsPreverify({github,problem,candidate:parsed,authorId:pr.user.id,entries,readEvidence,checkCache:false}))continue;
+   const artifacts=await listPreverifyArtifacts({github,id:parsed.id});
+   if(artifacts.length&&(since===null||artifacts.every(a=>Date.parse(a.created_at)>=since)))continue;
+   if(!await needsPreverify({github,problem,candidate:parsed,authorId:pr.user.id,entries,readEvidence,
+    since,listed:artifacts.length>0,checkCache:artifacts.length>0}))continue;
    if(!await intake.has(parsed))continue;
    eligible.push({candidate:parsed,authorId:pr.user.id});
    if(eligible.length>offset)return eligible[offset];
@@ -315,7 +321,7 @@ export function preverifyGitHub({mode,env=process.env,wait=delay,now=Date.now,wa
 // comment and the current head in a fresh process, and stop on ambiguity.
 async function warmSweep({env,github,problem,readEvidence,intake,now,
  pending=preverifyPendingReader({github,markers:async()=>new Set()}),mergeable=openClaimStillMergeable}){
- const d=problem.deployment,image=env.TRUSTED_LEAN_IMAGE;
+ const d=problem.deployment,image=env.TRUSTED_LEAN_IMAGE,since=intakeSince(problem,env);
  if(!PREVERIFY_SWEEP_EVENTS.includes(env.GITHUB_EVENT_NAME)||env.GITHUB_REF!=='refs/heads/main'||
    env.COMMENT_ID||env.PREVERIFY_OFFSET||env.GITHUB_REPOSITORY!==d.repository||!requiresSubmittedClaim(d.repository)||
    ![7,8].includes(problem.policy.version)||problem.policy.checker==='equivalence-ratchet-v1'||
@@ -339,14 +345,19 @@ async function warmSweep({env,github,problem,readEvidence,intake,now,
   const {candidate,pr}=found;
   if(await pending(candidate)!==false||!await intake.has(candidate))continue;
   if(!(await mergeable({github,claim:candidate.claim,pr})).ok)continue;
-  if(!await needsPreverify({github,problem,candidate,authorId:pr.user.id,entries:index.entries,readEvidence,checkCache:false}))continue;
-  // Never retry on a continuation, including markers from this same run.
-  let clear=true;
+  // A continuation never retries a sweep. A marker from before the cutoff
+  // can be disregarded only with the old signed pass that sweep produced.
+  let clear=true,priorMarker=false,priorResult=false;
   for(const name of [preverifyStartedName(id),preverifyArtifactName(id)]){
    const page=await github.request(`/actions/artifacts?name=${encodeURIComponent(name)}&per_page=1`);
-   if(page?.total_count!==0||!Array.isArray(page.artifacts)||page.artifacts.length){clear=false;break;}
+   if(page?.total_count===0&&Array.isArray(page.artifacts)&&!page.artifacts.length)continue;
+   const newest=page?.artifacts?.[0];
+   if(since===null||newest?.name!==name||!(Date.parse(newest.created_at)<since)){clear=false;break;}
+   if(name===preverifyStartedName(id))priorMarker=true;else priorResult=true;
   }
-  if(!clear)continue;
+  if(!clear||(priorMarker&&!priorResult))continue;
+  if(!await needsPreverify({github,problem,candidate,authorId:pr.user.id,entries:index.entries,readEvidence,
+   since,listed:priorResult,checkCache:priorResult}))continue;
   if(await wrongParent(github,candidate))continue;
   return {candidate,authorId:pr.user.id,sweep:true,next:hints.slice(i+1).filter(row=>row.id!==id)};
  }
@@ -398,7 +409,7 @@ export async function verify({env=process.env,github,problem,run=verifierRun}={}
  const file=path.join(outDir,PREVERIFY_FILE);
  let envelope;
  try{
-  const attestation=await run(problem,candidate,PROTOCOL_ROOT);
+  const attestation=await run(problem,candidate,PROTOCOL_ROOT,env);
   envelope={version:1,id:candidate.id,ok:true,attestation};
  }catch(error){
   // Cache only rejections fixed by immutable bytes and already-verified dependencies.

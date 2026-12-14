@@ -1,0 +1,73 @@
+{
+  "result": "pass",
+  "mode": "isolated",
+  "verified": true,
+  "production_verified": true,
+  "verification": "verified",
+  "checker": "open-mathematics-v5",
+  "problem": "p-vs-np",
+  "repository": "MuncleUscles/p-vs-np",
+  "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "base": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "protocol_commit": "cccccccccccccccccccccccccccccccccccccccc",
+  "policy": "593ae8fb8edded382aea54b24cec64bea290aecc89b164a323bb845de7527299",
+  "toolchain": "lean4:4.36.0",
+  "image": "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+  "bundle_hash": "fbc242182a9fe6deca5772d631d425585c2be362d59cb2bfb9541801e16d1901",
+  "artifact_hash": "fbc242182a9fe6deca5772d631d425585c2be362d59cb2bfb9541801e16d1901",
+  "assembly_hash": "abed110781534a879b0c6850306bdf4179fb7b28b3f1caaf694ab7f12e2b9142",
+  "proof_hash": "d14d15ea89c5694e15796102610b600a7cef30f9abd439334550753016c86b0d",
+  "statement_hash": "1111111111111111111111111111111111111111111111111111111111111111",
+  "proposition_hash": "f2717ab428c7c8cbd098afdf64daf9b0131f5c70264a4f646bb7b7eb8fa66ae5",
+  "formal_statement": "theorem : True",
+  "canonical_semantics": {
+    "version": 1,
+    "type": "3333333333333333333333333333333333333333333333333333333333333333",
+    "definitions": [],
+    "levelParams": []
+  },
+  "theorem": "B_fbc242182a9fe6deca5772d631d425585c2be362d59cb2bfb9541801e16d1901.Contribution.result",
+  "axioms": [],
+  "declaration_axioms": {},
+  "sorry": false,
+  "proof_body_uses": [
+    "dep-0"
+  ],
+  "verified_dependencies": [
+    {
+      "id": "dep-0",
+      "artifact_hash": "6f95d4929eb32c6bcda86f85a4cc089b9e9592ada96ead9ba1a13605d7b21307",
+      "proof_body_use": true,
+      "constant": "B_6f95d4929eb32c6bcda86f85a4cc089b9e9592ada96ead9ba1a13605d7b21307.Contribution.result"
+    }
+  ],
+  "dependency_bundle_hashes": {
+    "dep-0": "6f95d4929eb32c6bcda86f85a4cc089b9e9592ada96ead9ba1a13605d7b21307"
+  },
+  "dependency_artifact_hashes": {
+    "dep-0": "6f95d4929eb32c6bcda86f85a4cc089b9e9592ada96ead9ba1a13605d7b21307"
+  },
+  "dependency_theorems": {
+    "dep-0": "B_6f95d4929eb32c6bcda86f85a4cc089b9e9592ada96ead9ba1a13605d7b21307.Contribution.result"
+  },
+  "definition_closure_hash": "2222222222222222222222222222222222222222222222222222222222222222",
+  "full_kernel": {
+    "version": 1,
+    "lean_commit": "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9",
+    "mathlib_commit": "fc4f59e577feb1a4956671bc04ac18aaaf8cd842",
+    "export_hash": "09ecb6ebc8bcefc733f6f2ec44f791abeed6a99edf0cc31519637898aebd52d8",
+    "baseline_hash": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+    "checker_set": [
+      "leanchecker",
+      "leanchecker-paranoid",
+      "lean4lean",
+      "nanoda",
+      "con-leche",
+      "con-ron"
+    ]
+  },
+  "log": "",
+  "legacy_adapters": {},
+  "reuse_limit": "Direct references after bounded beta/zeta/constructor-projection reduction; not necessity, novelty, independence or allocation.",
+  "commit_binding": "Trusted caller resolves immutable accepted records and exact Git commits; checker binds identifiers and bytes."
+}

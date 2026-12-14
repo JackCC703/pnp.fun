@@ -1,3 +1,4 @@
+import {cooldownUntil} from '../src/formal-intake.mjs';
 // Select one eligible signed comment using reviewed problem data. The worker
 // and verifier independently enforce the submission, receipt and merge gates.
 import fs from 'node:fs';
@@ -12,7 +13,7 @@ import {clearEvidence,deploymentCatchup,deploymentSuccessor} from './open-handof
 import {readEvidenceFile} from './evidence-file.mjs';
 import {walletIntake} from '../src/wallet-intake.mjs';
 import {openBuildPlan} from './open-build-plan.mjs';
-import {fetchVerifiedPreverifyArtifact,isolatedProofRejection,preverifyHoldProbe,preverifyPendingReader} from './preverify-cache.mjs';
+import {fetchVerifiedPreverifyArtifact,isolatedProofRejection,preverifyBeforeStart,WAIT_FOR_PREVERIFY,preverifyHoldProbe,preverifyPendingReader} from './preverify-cache.mjs';
 import {canonical,digest,message} from '../src/security.mjs';
 import {loadOpenProblem,validateOpenClaim,verifyOpenCheckout,withPolicyGrace} from '../src/open-research.mjs';
 import {isCanonicalAncestor,openClaimStillMergeable,pathsAbsentFromTree,readCommitTree,requiresUpToDateBranch,submissionSlugCandidatePaths} from '../src/canonical-ancestor.mjs';
@@ -497,6 +498,7 @@ async function scanOpenClaim({github,problem,event={},eventName,readEvidence,int
   return ready;
  }
 
+ let waitingForIntake;
  async function candidate(comment,pr,{commentId=comment?.id,requireSaved=false,explicit=false}={}){
   if(excluded?.has(commentId))return null;
   checkBudget?.();
@@ -555,6 +557,14 @@ async function scanOpenClaim({github,problem,event={},eventName,readEvidence,int
   }
   // Only the checked PR supplies this identity. The map belongs to the
   // current selection and is never part of a candidate or executor call.
+  if(!report&&[6,7].includes(problem.policy?.version)){
+   if(await preverifyBeforeStart({github,problem,candidate:item,authorId:pr.user.id})===WAIT_FOR_PREVERIFY){
+    waitingForIntake=commentId;
+    return null;
+   }
+   const until=cooldownUntil(entries,item.claim.wallet);
+   if(until)console.log(`Intake cooldown (report only): would delay ${item.id} until ${until}.`);
+  }
   if(positiveId(pr.user?.id))selectedAuthors?.set(item,pr.user.id);
   return item;
  }
@@ -699,7 +709,8 @@ async function scanOpenClaim({github,problem,event={},eventName,readEvidence,int
    if(pr.state!=='open'||pr.draft===true||pr.mergeable===false||pr.base?.ref!==d.branch){skipCommentIds?.add(comment.id);break;}
    const selected=await candidate(comment,pr);
    if(selected)return selected;
-   skipCommentIds?.add(comment.id);
+   // A replacement may arrive during this same batch.
+   if(waitingForIntake!==comment.id)skipCommentIds?.add(comment.id);
   }
  }
  return firstResumable(resumable.filter(entry=>waiting.has(entry.commentId)||entry.status==='credited'));
@@ -878,7 +889,7 @@ export async function selectedBuildPlan({github,problem,selected,readEvidence,is
   const saved=await readEvidence(`reports/${selected.id}.json`);
   if(saved?.attestation||selected.recoveryOnly===true)return NO_BUILD;
   authorId=selectedAuthors?.get(selected)??(await github.pr(selected.claim.pr))?.user?.id;
-  const cached=await fetchPreverify({github,problem,candidate:selected,authorId});
+  const cached=await fetchPreverify({github,problem,candidate:selected,authorId,...(saved?{since:null}:{})});
   // A claim using the preceding policy still needs the ordinary grace checks.
   if(isolatedRejections&&!saved&&!selected.retryHash&&selected.claim.policy===problem.policyHash&&
      isolatedProofRejection(cached))

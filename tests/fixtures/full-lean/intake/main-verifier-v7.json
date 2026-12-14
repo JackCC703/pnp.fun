@@ -1,0 +1,122 @@
+{
+  "result": "pass",
+  "mode": "isolated",
+  "verified": true,
+  "production_verified": true,
+  "verification": "verified",
+  "checker": "open-mathematics-v5",
+  "problem": "post-quantum-signatures",
+  "repository": "MuncleUscles/post-quantum-signatures",
+  "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "base": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "protocol_commit": "cccccccccccccccccccccccccccccccccccccccc",
+  "policy": "0c8776c02c55f4a74c180ba7033f15f23d3e994d8f1a2954a933bd90084f3668",
+  "toolchain": "lean4:4.36.0",
+  "image": "ghcr.io/muncleuscles/open-math-full-lean-v7@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+  "bundle_hash": "670a969bdb861e541a358680e42c3fe7d2166c7d1f130b19c39e232b1f5c52fb",
+  "artifact_hash": "670a969bdb861e541a358680e42c3fe7d2166c7d1f130b19c39e232b1f5c52fb",
+  "assembly_hash": "ba45c197908c09341840ced6aa98f80126ce95cf4c9604c08e61312d48006583",
+  "proof_hash": "d14d15ea89c5694e15796102610b600a7cef30f9abd439334550753016c86b0d",
+  "statement_hash": "1111111111111111111111111111111111111111111111111111111111111111",
+  "proposition_hash": "f2717ab428c7c8cbd098afdf64daf9b0131f5c70264a4f646bb7b7eb8fa66ae5",
+  "formal_statement": "theorem : True",
+  "canonical_semantics": {
+    "version": 1,
+    "type": "3333333333333333333333333333333333333333333333333333333333333333",
+    "definitions": [],
+    "levelParams": []
+  },
+  "theorem": "B_670a969bdb861e541a358680e42c3fe7d2166c7d1f130b19c39e232b1f5c52fb.Contribution.result",
+  "axioms": [],
+  "declaration_axioms": {},
+  "sorry": false,
+  "proof_body_uses": [
+    "dep-0"
+  ],
+  "verified_dependencies": [
+    {
+      "id": "dep-0",
+      "artifact_hash": "f97aa793505081b4994f9d8dc568873025ce41c7630f5605dcd3e5a380d31475",
+      "proof_body_use": true,
+      "constant": "B_f97aa793505081b4994f9d8dc568873025ce41c7630f5605dcd3e5a380d31475.Contribution.result"
+    }
+  ],
+  "dependency_bundle_hashes": {
+    "dep-0": "f97aa793505081b4994f9d8dc568873025ce41c7630f5605dcd3e5a380d31475"
+  },
+  "dependency_artifact_hashes": {
+    "dep-0": "f97aa793505081b4994f9d8dc568873025ce41c7630f5605dcd3e5a380d31475"
+  },
+  "dependency_statement_hashes": {
+    "dep-0": "5555555555555555555555555555555555555555555555555555555555555555"
+  },
+  "dependency_export_closure_hashes": {
+    "dep-0": "6666666666666666666666666666666666666666666666666666666666666666"
+  },
+  "export_closure_hash": "4444444444444444444444444444444444444444444444444444444444444444",
+  "dependency_theorems": {
+    "dep-0": "B_f97aa793505081b4994f9d8dc568873025ce41c7630f5605dcd3e5a380d31475.Contribution.result"
+  },
+  "definition_closure_hash": "2222222222222222222222222222222222222222222222222222222222222222",
+  "full_kernel": {
+    "version": 1,
+    "lean_commit": "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9",
+    "mathlib_commit": "fc4f59e577feb1a4956671bc04ac18aaaf8cd842",
+    "libraries": [
+      {
+        "prefix": "EthLib",
+        "repository": "ethereum/EthLib",
+        "commit": "7e6e4b9152463e04e21d1597bcfcd17cd3ca823c"
+      },
+      {
+        "prefix": "VCVio",
+        "repository": "Verified-zkEVM/VCVio",
+        "commit": "de1c84d6a948a3f7f6b379d94dd4358904188b34"
+      },
+      {
+        "prefix": "QuantumFoundations",
+        "repository": "lean-crypto-foundations/QuantumFoundations",
+        "commit": "5ecbeec205ce3e9e4a5b7cb900c181884856ba19"
+      },
+      {
+        "prefix": "PolyFun",
+        "repository": "Verified-zkEVM/PolyFun",
+        "commit": "7f64d8b21a0e52d5f84b1a9477e9e65e44edf429"
+      },
+      {
+        "prefix": "CompPoly",
+        "repository": "Verified-zkEVM/CompPoly",
+        "commit": "afb9b1363984a70f10e24bd597f6ff40ebc8afbb"
+      },
+      {
+        "prefix": "LeanVM",
+        "repository": "leanEthereum/leanVM",
+        "commit": "b813e6792f81be77b6b6bef8baae539a0426fe48"
+      },
+      {
+        "prefix": "OptimalOTS",
+        "repository": "leanEthereum/ots.golf-dev",
+        "commit": "8b140a99afa5b3e0bc785ab202c7b0a9c1f7fe7c"
+      },
+      {
+        "prefix": "RiscvZkvm",
+        "repository": "Verified-zkEVM/riscv-zkvm",
+        "commit": "b878729f3e58629819283635240d021b5f6c21ac"
+      }
+    ],
+    "export_hash": "f7964893877f2ff3b6b81a1d5fe7a869e9688345f00e69e54bf6ccc2a80914ee",
+    "baseline_hash": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+    "checker_set": [
+      "leanchecker",
+      "leanchecker-paranoid",
+      "lean4lean",
+      "nanoda",
+      "con-leche",
+      "con-ron"
+    ]
+  },
+  "log": "",
+  "legacy_adapters": {},
+  "reuse_limit": "Direct references after bounded beta/zeta/constructor-projection reduction; not necessity, novelty, independence or allocation.",
+  "commit_binding": "Trusted caller resolves immutable accepted records and exact Git commits; checker binds identifiers and bytes."
+}
