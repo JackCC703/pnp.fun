@@ -551,27 +551,7 @@ ${freeDisk('')}      - name: Build pinned Lean image
         working-directory: protocol
         run: python3 ../problem/.github/check-verifier.py ../problem
 `;
-const intakeCap=`name: Intake Cap
-on:
-  pull_request_target:
-    types: [opened, reopened, edited]
-    branches: [${targetBranch}]
-permissions:
-  contents: read
-  pull-requests: write
-concurrency:
-  group: intake-cap-\${{ github.repository }}
-  cancel-in-progress: false
-jobs:
-  check:
-    if: >-
-      github.event.pull_request.base.ref == '${targetBranch}' &&
-      (github.event.action != 'edited' || github.event.changes.base != null) &&
-      (vars.OPEN_INTAKE_CAP == 'report' || vars.OPEN_INTAKE_CAP == 'enforce')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - name: Read reviewed problem configuration from main
+const intakeCapSteps=`      - name: Read reviewed problem configuration from main
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: main
@@ -593,12 +573,54 @@ jobs:
           cache-dependency-path: protocol/package-lock.json
       - working-directory: protocol
         run: npm ci --ignore-scripts
-      - name: Check contributor in-flight cap
+`;
+const intakeCap=`name: Intake Cap
+on:
+  pull_request_target:
+    types: [opened, reopened, edited]
+    branches: [${targetBranch}]
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  check:
+    if: >-
+      github.event_name == 'pull_request_target' &&
+      github.event.pull_request.base.ref == '${targetBranch}' &&
+      (github.event.action != 'edited' || github.event.changes.base != null) &&
+      (vars.OPEN_INTAKE_CAP == 'report' || vars.OPEN_INTAKE_CAP == 'enforce')
+    concurrency:
+      group: intake-cap-\${{ github.repository }}-author-\${{ github.event.pull_request.user.id }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+${intakeCapSteps}      - name: Check contributor in-flight cap
         run: node protocol/github/open-intake-cap.mjs
         env:
           GITHUB_TOKEN: \${{ secrets.GITHUB_TOKEN }}
           OPEN_PROBLEM_DIR: problem
 ${capEnv('          ')}
+  sweep:
+    if: >-
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+      (vars.OPEN_INTAKE_CAP == 'report' || vars.OPEN_INTAKE_CAP == 'enforce')
+    concurrency:
+      group: intake-cap-sweep-\${{ github.repository }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+${intakeCapSteps}      - name: Sweep unclaimed over-cap pull requests
+        run: node protocol/github/open-intake-cap.mjs --sweep
+        env:
+          GITHUB_TOKEN: \${{ secrets.GITHUB_TOKEN }}
+          OPEN_PROBLEM_DIR: problem
+${capEnv('          ')}
+          OPEN_INTAKE_SWEEP_MAX_CLOSE: \${{ vars.OPEN_INTAKE_SWEEP_MAX_CLOSE || '' }}
 `;
 const outputs={'research.yml':research,'federation.yml':federation,...(v7?{'preflight.yml':preflight}:{}),'preverify.yml':preverify,'intake-cap.yml':intakeCap,...(ratchetOnly?{}:{'verify-readiness.yml':verifyReadiness})};
 fs.mkdirSync(path.join(directory,'.github/workflows'),{recursive:true});for(const [name,value]of Object.entries(outputs))fs.writeFileSync(path.join(directory,'.github/workflows',name),value);

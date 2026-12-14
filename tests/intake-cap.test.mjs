@@ -354,20 +354,22 @@ test('classifyOpenPrsForCap enforces Tier 1/2/3, oldest-first slot allocation, s
  assert.equal(d13.eligibleForSelection, true);
  assert.equal(d13.holdReason, null);
 
- // PR #14: pool Tier 2 budget exhausted -> held by uncredited-pool
+ // PR #14: pool Tier 2 budget exhausted -> held by uncredited-pool in selection, NEVER closed at open (D2)
  const d14 = result.byPrNumber.get(14);
  assert.equal(d14.tier, 2);
  assert.equal(d14.eligibleForSelection, false);
  assert.equal(d14.holdReason, 'uncredited-pool');
- assert.equal(d14.overCapAtOpen, true);
- assert.equal(d14.openCloseReason, 'uncredited-pool');
+ assert.equal(d14.overCapAtOpen, false);
+ assert.equal(d14.openCloseReason, null);
+ assert.deepEqual(d14.openCloseReasons, []);
 
- // PR #15: Tier 3 unsigned, over uncredited pool
+ // PR #15: Tier 3 unsigned newcomer (1 PR <= cap 1) -> NEVER closed as uncredited-pool (D2)
  const d15 = result.byPrNumber.get(15);
  assert.equal(d15.tier, 3);
  assert.equal(d15.eligibleForSelection, false);
- assert.equal(d15.overCapAtOpen, true);
- assert.equal(d15.openCloseReason, 'uncredited-pool');
+ assert.equal(d15.overCapAtOpen, false);
+ assert.equal(d15.openCloseReason, null);
+ assert.deepEqual(d15.openCloseReasons, []);
 
  // PR #16: credited author unaffected by full uncredited pool
  const d16 = result.byPrNumber.get(16);
@@ -389,32 +391,20 @@ test('isTerminalDecisionForPr and isTier1Entry match exact status sets', () => {
  assert.equal(isTier1Entry(entries[0]), false);
 });
 
-test('formatCapCloseComment matches approved Section 3A copy word-for-word without time estimates', () => {
+test('formatCapCloseComment matches approved copy word-for-word without time estimates', () => {
  const repo = 'MuncleUscles/pq-evm-blueprints';
 
  const capBody = formatCapCloseComment({
-  decision: { openCloseReason: 'account-cap', authorLogin: 'alice', accountInFlight: 3, sharedInFlight: 3, cap: 1 },
+  decision: { openCloseReason: 'account-cap', authorLogin: 'alice', accountInFlight: 3, sharedInFlight: 5, cap: 1 },
   repo,
  });
  assert.equal(capBody, [
   '<!-- open-mathematics-cap-close -->',
-  'Closed without queuing: GitHub account `@alice` currently has **3 / 1** in-flight research submissions on this track (counting undecided open research PRs and active claims across linked wallets).',
+  'Closed: this account has **3** open submissions on this track and its limit is **1**.',
   '',
-  '**How room opens:** wait for an undecided submission to receive a final decision, or close an existing **undecided, unregistered** open PR of yours on this track, then open a new PR or reopen this one (including if you want a milestone submission to enter pre-verification). PRs already registered on-chain still count toward your limit until settled.',
+  'To submit this one, wait for an open submission to be decided, or close one that has no registered claim, then reopen this pull request.',
   '',
-  '**How your cap grows:** new accounts start at **1** in flight (shared uncredited pool). After your first credited result on this track, your cap is `min(50, 2 + round(credited_14d * share_credited))`, recomputed from the public `evidence/index.json` ledger.',
- ].join('\n'));
-
- const poolBody = formatCapCloseComment({
-  decision: { openCloseReason: 'uncredited-pool', activePoolCount: 100, uncreditedPoolCount: 905, uncreditedPoolLimit: 100 },
-  config: capConfig({ OPEN_INTAKE_CAP: 'enforce', OPEN_INTAKE_UNCREDITED_POOL: '100' }),
-  repo,
- });
- assert.equal(poolBody, [
-  '<!-- open-mathematics-cap-close -->',
-  'Closed without queuing: this track\'s shared queue pool for contributors without a credited result is currently full (**100 / 100** in flight).',
-  '',
-  '**How room opens:** try opening your PR again once space clears in the shared pool. If you already have an undecided, unregistered PR open on this track, closing it frees your slot. Once you earn your first credited result on this track, your account moves out of the shared pool with a base cap of 2 that grows with credited results.',
+  'The limit starts at 1 and grows with credited results: `min(50, 2 + credited² / decided)` over the last 14 days, from the public `evidence/index.json`.',
  ].join('\n'));
 
  const lockoutBody = formatCapCloseComment({
@@ -666,10 +656,10 @@ test('A3: held excess PRs from flood accounts do not inflate activePoolCount or 
  assert.equal(res.byPrNumber.get(52).activePoolRank, 3);
  assert.equal(res.byPrNumber.get(52).overCapAtOpen, false);
 
- // 4th distinct uncredited account exceeds pool limit 3
+ // 4th distinct uncredited account is still NOT closed at open (D2: pool only limits concurrent selection)
  assert.equal(res.byPrNumber.get(53).activePoolRank, 4);
- assert.equal(res.byPrNumber.get(53).overCapAtOpen, true);
- assert.equal(res.byPrNumber.get(53).openCloseReason, 'uncredited-pool');
+ assert.equal(res.byPrNumber.get(53).overCapAtOpen, false);
+ assert.equal(res.byPrNumber.get(53).openCloseReason, null);
 });
 
 test('C7: isTerminalDecisionForPr and isTier1Claim bind to exact claimId/commentId when provided', () => {
@@ -850,4 +840,103 @@ test('C12: openIndexEntry and publishedOpenIndexEntry preserve previous.githubAu
   previous
  );
  assert.equal('githubAuthorId' in offEntry, false);
+ assert.equal('prCreatedAt' in offEntry, false);
+});
+
+test('R2 Item 1 (Decision D2): 150 no-credit accounts with 1 PR each and pool 100 produce 0 overCapAtOpen while pool still limits concurrent selection', () => {
+ const prs = Array.from({ length: 150 }, (_, i) => ({
+  number: i + 1,
+  headSha: `h${i + 1}`,
+  authorId: 1000 + i,
+  signedWallet: `0x${(i + 1).toString(16).padStart(40, '0')}`,
+  createdAt: isoAgo((200 - i) * 60_000),
+ }));
+ const config = capConfig({ OPEN_INTAKE_CAP: 'enforce', OPEN_INTAKE_UNCREDITED_POOL: '100' });
+ const res = classifyOpenPrsForCap({ prs, indexEntries: [], config, now: NOW });
+
+ let overCapCount = 0;
+ let eligibleCount = 0;
+ let poolHeldCount = 0;
+ for (const decision of res.byPrNumber.values()) {
+  if (decision.overCapAtOpen) overCapCount++;
+  assert.equal(decision.enforcedOpenClose, false, `PR #${decision.pr} must not be closed at open`);
+  assert.equal(decision.openCloseReasons.includes('uncredited-pool'), false);
+  if (decision.eligibleForSelection) eligibleCount++;
+  if (decision.holdReason === 'uncredited-pool') poolHeldCount++;
+ }
+ assert.equal(overCapCount, 0, 'D2: 0 newcomers closed at open');
+ assert.equal(eligibleCount, 100, 'pool still limits concurrent selection to 100');
+ assert.equal(poolHeldCount, 50, 'remaining 50 signed newcomers wait in selection under uncredited-pool');
+
+ // Also verify unsigned (Tier 3) newcomers are never closed as uncredited-pool
+ const unsignedPrs = Array.from({ length: 150 }, (_, i) => ({
+  number: i + 1,
+  headSha: `hu${i + 1}`,
+  authorId: 2000 + i,
+  createdAt: isoAgo((200 - i) * 60_000),
+ }));
+ const resUnsigned = classifyOpenPrsForCap({ prs: unsignedPrs, indexEntries: [], config, now: NOW });
+ assert.equal([...resUnsigned.byPrNumber.values()].filter(d => d.overCapAtOpen).length, 0);
+});
+
+test('R2 Item 3 & 5: prCreatedAt before OPEN_INTAKE_LOCKOUT_SINCE never counts even if decided after; penaltyFailures and index prCreatedAt persisted only when enabled', () => {
+ const cutoff = NOW - 2 * HOUR_MS;
+ const entries = [
+  // Opened 5h ago (before cutoff), decided 1h ago (after cutoff) -> MUST NOT count!
+  { pr: 101, status: 'rejected', failureKind: 'jury-rejection', prCreatedAt: isoAgo(5 * HOUR_MS), decidedAt: isoAgo(HOUR_MS) },
+  { pr: 102, status: 'invalid', failureKind: 'intake-target', prCreatedAt: isoAgo(4 * HOUR_MS), decidedAt: isoAgo(50 * 60_000) },
+  // Opened 1h ago (after cutoff), decided 30m ago -> counts
+  { pr: 103, status: 'invalid', failureKind: 'intake-trivial', prCreatedAt: isoAgo(HOUR_MS), decidedAt: isoAgo(30 * 60_000) },
+  // Opened 45m ago (after cutoff), decided 15m ago -> counts
+  { pr: 104, status: 'rejected', failureKind: 'jury-rejection', prCreatedAt: isoAgo(45 * 60_000), decidedAt: isoAgo(15 * 60_000) },
+ ];
+ const stats = computeIdentityStats(entries, { now: NOW, lockoutSinceMs: cutoff });
+ assert.equal(stats.penaltyStreak, 2, 'only PRs opened at/after lockoutSinceMs count');
+ assert.equal(stats.zeroUntilMs, 0, '2 < threshold 3 -> not paused');
+ assert.deepEqual(
+  stats.penaltyFailures.map(f => ({ pr: f.pr, failureKind: f.failureKind, prCreatedAt: f.prCreatedAt })),
+  [
+   { pr: 104, failureKind: 'jury-rejection', prCreatedAt: isoAgo(45 * 60_000) },
+   { pr: 103, failureKind: 'intake-trivial', prCreatedAt: isoAgo(HOUR_MS) },
+  ]
+ );
+
+ // 3rd PR opened at/after cutoff triggers pause
+ const stats3 = computeIdentityStats([
+  ...entries,
+  { pr: 105, status: 'invalid', failureKind: 'intake-static', prCreatedAt: isoAgo(20 * 60_000), decidedAt: isoAgo(5 * 60_000) },
+ ], { now: NOW, lockoutSinceMs: cutoff });
+ assert.equal(stats3.penaltyStreak, 3);
+ assert.equal(stats3.zeroUntilMs, NOW - 5 * 60_000 + 6 * HOUR_MS);
+
+ // openIndexEntry persists prCreatedAt from report or previous ONLY when cap is enabled
+ const problem = {
+  policy: { version: 7 },
+  deployment: { contract: CONTRACT_A, chainId: 61999, repository: 'MuncleUscles/pq-evm-blueprints' },
+ };
+ const claim = { pr: 105, head: 'h105', wallet: WALLET_1, policy: 'p', protocol_commit: 'c' };
+ const reportWithCreated = {
+  status: 'invalid',
+  githubAuthorId: 4242,
+  prCreatedAt: '2026-12-14T17:40:00.000Z',
+  transactions: {},
+  updatedAt: '2026-12-14T17:55:00.000Z',
+  completedAt: '2026-12-14T17:55:00.000Z',
+ };
+ const off = openIndexEntry({ report: reportWithCreated, problem, claim, id: 'id-105', commentId: 1, env: {} });
+ assert.equal('prCreatedAt' in off, false, 'off-mode omits prCreatedAt');
+ const on = openIndexEntry({ report: reportWithCreated, problem, claim, id: 'id-105', commentId: 1, env: { OPEN_INTAKE_CAP: 'enforce' } });
+ assert.equal(on.prCreatedAt, '2026-12-14T17:40:00.000Z');
+ const reportWithoutCreated = { ...reportWithCreated };
+ delete reportWithoutCreated.prCreatedAt;
+ const preserved = openIndexEntry({
+  report: reportWithoutCreated,
+  problem,
+  claim,
+  id: 'id-105',
+  commentId: 1,
+  env: { OPEN_INTAKE_CAP: 'report' },
+  previous: { prCreatedAt: '2026-12-14T17:40:00.000Z' },
+ });
+ assert.equal(preserved.prCreatedAt, '2026-12-14T17:40:00.000Z');
 });

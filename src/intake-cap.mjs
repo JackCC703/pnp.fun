@@ -208,12 +208,23 @@ export function computeIdentityStats(entries, { now = Date.now(), windowDays = I
  dated.sort((a, b) => b.ts - a.ts);
  let penaltyStreak = 0;
  let latestPenaltyMs = null;
+ const penaltyFailures = [];
  for (const { entry, ts } of dated) {
   if (CREDITED_STATUSES.has(entry.status)) break;
   if (PENALTY_FAILURE_KINDS.has(entry.failureKind)) {
-   if (lockoutSinceMs !== null && ts < lockoutSinceMs) continue;
+   if (lockoutSinceMs !== null) {
+    const prOpenedTs = Date.parse(entry.prCreatedAt ?? '');
+    const effectiveTs = Number.isFinite(prOpenedTs) ? prOpenedTs : ts;
+    if (effectiveTs < lockoutSinceMs) continue;
+   }
    if (latestPenaltyMs === null) latestPenaltyMs = ts;
    penaltyStreak++;
+   penaltyFailures.push({
+    pr: entry.pr ?? null,
+    failureKind: entry.failureKind,
+    ts,
+    prCreatedAt: entry.prCreatedAt ?? null,
+   });
   }
  }
 
@@ -233,6 +244,7 @@ export function computeIdentityStats(entries, { now = Date.now(), windowDays = I
   lockoutThreshold,
   zeroUntilMs,
   latestPenaltyMs,
+  penaltyFailures,
  };
 }
 
@@ -635,9 +647,6 @@ export function classifyOpenPrsForCap({
 
    if (stats.lockedOut) openCloseReasons.push('failure-lockout');
    if (accountRank !== null && accountRank > stats.cap) openCloseReasons.push('account-cap');
-   if (stats.inUncreditedPool && config.uncreditedPool != null && activePoolRank !== null && activePoolRank > config.uncreditedPool) {
-    openCloseReasons.push('uncredited-pool');
-   }
    overCapAtOpen = openCloseReasons.length > 0;
    openCloseReason = pickPrimaryReason(openCloseReasons, config);
    enforcedOpenClose = hasEnforcedReason(openCloseReasons, config);
@@ -810,7 +819,9 @@ function formatUtcDateTime(ms) {
  * and contains no time estimates.
  */
 export function formatCapCloseComment({ decision, config = capConfig(), repo, authorLogin }) {
+ void config;
  void repo;
+ void authorLogin;
  const reason = decision?.openCloseReason;
 
  if (reason === 'failure-lockout') {
@@ -826,27 +837,14 @@ export function formatCapCloseComment({ decision, config = capConfig(), repo, au
   ].join('\n');
  }
 
- if (reason === 'uncredited-pool') {
-  const limit = config?.uncreditedPool ?? decision?.uncreditedPoolLimit ?? INTAKE_CAP_DEFAULT_UNCREDITED_POOL;
-  const current = decision?.activePoolCount ?? decision?.uncreditedPoolCount ?? limit;
-  return [
-   '<!-- open-mathematics-cap-close -->',
-   `Closed without queuing: this track's shared queue pool for contributors without a credited result is currently full (**${current} / ${limit}** in flight).`,
-   '',
-   '**How room opens:** try opening your PR again once space clears in the shared pool. If you already have an undecided, unregistered PR open on this track, closing it frees your slot. Once you earn your first credited result on this track, your account moves out of the shared pool with a base cap of 2 that grows with credited results.',
-  ].join('\n');
- }
-
- const login = authorLogin ?? decision?.authorLogin ?? null;
- const accountRef = login ? `GitHub account \`@${login}\`` : 'this GitHub account';
- const count = decision?.sharedInFlight ?? decision?.accountInFlight ?? 0;
+ const count = decision?.accountInFlight ?? 0;
  const cap = decision?.cap ?? 1;
  return [
   '<!-- open-mathematics-cap-close -->',
-  `Closed without queuing: ${accountRef} currently has **${count} / ${cap}** in-flight research submissions on this track (counting undecided open research PRs and active claims across linked wallets).`,
+  `Closed: this account has **${count}** open submissions on this track and its limit is **${cap}**.`,
   '',
-  '**How room opens:** wait for an undecided submission to receive a final decision, or close an existing **undecided, unregistered** open PR of yours on this track, then open a new PR or reopen this one (including if you want a milestone submission to enter pre-verification). PRs already registered on-chain still count toward your limit until settled.',
+  'To submit this one, wait for an open submission to be decided, or close one that has no registered claim, then reopen this pull request.',
   '',
-  `**How your cap grows:** new accounts start at **1** in flight (shared uncredited pool). After your first credited result on this track, your cap is \`min(${INTAKE_CAP_MAX}, 2 + round(credited_14d * share_credited))\`, recomputed from the public \`evidence/index.json\` ledger.`,
+  'The limit starts at 1 and grows with credited results: `min(50, 2 + credited² / decided)` over the last 14 days, from the public `evidence/index.json`.',
  ].join('\n');
 }

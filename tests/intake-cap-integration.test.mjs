@@ -968,3 +968,80 @@ test('C14: with all cap vars unset and 6 recent failures, open-select emits exac
  });
  assert.equal(logsCap.some(l=>l.includes('Intake cooldown (report only):')),false,'legacy cooldown diagnostic is suppressed when cap is enabled');
 });
+
+test('R2 Item 5 & 6: missing reports/<id>.json is memoized across repeated scans and report-mode logs streak once per account per scan',async()=>{
+ const problem=problemFixture();
+ // Author 1001 (cap 1) has Tier 1 active PR #50 and 2 held signed PRs (#1, #2) + 2 recent penalty failures.
+ // Author 1002 has eligible PR #3.
+ const c1=await signedClaim({pr:1,commentId:9001,wallet:WALLETS[0],authorId:1001,createdAt:'2026-12-14T10:00:00Z'});
+ const c2=await signedClaim({pr:2,commentId:9002,wallet:WALLETS[0],authorId:1001,createdAt:'2026-12-14T10:01:00Z'});
+ const c3=await signedClaim({pr:3,commentId:9003,wallet:WALLETS[1],authorId:1002,createdAt:'2026-12-14T10:02:00Z'});
+ const prs=[
+  prItem({number:1,authorId:1001,createdAt:'2026-12-14T10:00:00Z',comments:[c1.comment]}),
+  prItem({number:2,authorId:1001,createdAt:'2026-12-14T10:01:00Z',comments:[c2.comment]}),
+  prItem({number:3,authorId:1002,createdAt:'2026-12-14T10:02:00Z',comments:[c3.comment]}),
+ ];
+ const indexEntries=[
+  {id:'pr-50-aaaaaaaaaaaa-111111111111',contract:CONTRACT,chainId:61999,repository:REPO,pr:50,head:'c'.repeat(40),
+   githubAuthorId:1001,wallet:WALLETS[0].address,status:'submitted',updatedAt:'2026-12-14T17:00:00Z'},
+  {id:'pr-41-aaaaaaaaaaaa-222222222222',contract:CONTRACT,chainId:61999,repository:REPO,pr:41,
+   githubAuthorId:1001,wallet:WALLETS[0].address,status:'invalid',failureKind:'intake-target',
+   prCreatedAt:'2026-12-14T16:00:00Z',decidedAt:'2026-12-14T17:10:00Z'},
+  {id:'pr-42-aaaaaaaaaaaa-333333333333',contract:CONTRACT,chainId:61999,repository:REPO,pr:42,
+   githubAuthorId:1001,wallet:WALLETS[0].address,status:'rejected',failureKind:'jury-rejection',
+   prCreatedAt:'2026-12-14T16:30:00Z',decidedAt:'2026-12-14T17:20:00Z'},
+ ];
+ const env={OPEN_INTAKE_CAP:'enforce',OPEN_INTAKE_FAILURE_LOCKOUT:'report'};
+ const reportReads=[];
+ const readEvidence=async file=>{
+  if(file==='index.json')return {entries:indexEntries};
+  if(file.startsWith('reports/'))reportReads.push(file);
+  return null;
+ };
+
+ // Run 3 repeated scans sharing missingReportIds (and verify logs on scan 1)
+ const missingReportIds=new Set();
+ const scan1Logs=[];
+ for(let scan=0;scan<3;scan++){
+  const logs=scan===0?scan1Logs:[];
+  const sel=await selectOpenClaim({
+   github:mockGitHub({prs}),problem,eventName:'schedule',env,now:()=>NOW_MS,
+   missingReportIds,readEvidence,intake:{has:async()=>true},
+   log:{log:line=>logs.push(line),warn(){}},
+  });
+  assert.equal(sel?.commentId,9003);
+ }
+ assert.deepEqual(
+  reportReads.filter(f=>f===`reports/${c1.id}.json`).length,1,
+  'held claim #1 missing report is read once across 3 scans'
+ );
+ assert.deepEqual(
+  reportReads.filter(f=>f===`reports/${c2.id}.json`).length,1,
+  'held claim #2 missing report is read once across 3 scans'
+ );
+
+ // Item 5: report-mode streak diagnostic logged ONCE per account per scan with authorId, streak, threshold, and failures
+ const streakLogs=scan1Logs.filter(l=>l.includes('Intake lockout (report only):'));
+ assert.equal(streakLogs.length,1,'streak diagnostic logged once per account per scan');
+ assert.match(streakLogs[0],/authorId=1001/);
+ assert.match(streakLogs[0],/streak=2\/3/);
+ assert.match(streakLogs[0],/#42:jury-rejection/);
+ assert.match(streakLogs[0],/#41:intake-target/);
+
+ // Also verify session memoization via shared skipResumableIds when missingReportIds is omitted
+ const reportReads2=[];
+ const skipResumableIds=new Set();
+ for(let scan=0;scan<3;scan++){
+  await selectOpenClaim({
+   github:mockGitHub({prs}),problem,eventName:'schedule',env,now:()=>NOW_MS,
+   skipResumableIds,
+   readEvidence:async file=>{
+    if(file==='index.json')return {entries:indexEntries};
+    if(file.startsWith('reports/'))reportReads2.push(file);
+    return null;
+   },
+   intake:{has:async()=>true},log:{log(){},warn(){}},
+  });
+ }
+ assert.equal(reportReads2.filter(f=>f===`reports/${c1.id}.json`).length,1,'shared skipResumableIds memoizes missing reports across scans');
+});

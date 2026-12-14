@@ -6,7 +6,7 @@ import path from 'node:path';
 import {privateKeyToAccount} from 'viem/accounts';
 import {digest,message} from '../src/security.mjs';
 import {capConfig} from '../src/intake-cap.mjs';
-import {evaluateOpenPrCap,isResearchSubmissionPr,loadIntakeCapProblem,MIN_GRAPHQL_RATE_LIMIT_REMAINING} from '../github/open-intake-cap.mjs';
+import {evaluateOpenPrCap,isResearchSubmissionPr,loadIntakeCapProblem,MIN_GRAPHQL_RATE_LIMIT_REMAINING,runIntakeCapSweep} from '../github/open-intake-cap.mjs';
 import {backfillCapIndexEntries,extractAuthorIdFromReport,lookupPrAuthorIdsGraphQL,writeBackfilledIndexWithCas} from '../scripts/backfill-cap-index.mjs';
 import {analyzeTrackBacklog,BACKLOG_PR_QUERY,executeBacklogCloses,fetchOpenPrsForBacklog,parseArgs,resolveLocalEvidenceIndex,WORK_CONSERVING_MIN_ELIGIBLE} from '../scripts/intake-cap-backlog.mjs';
 
@@ -203,33 +203,61 @@ test('evaluateOpenPrCap comments and closes in enforce mode when over account ca
  assert.equal(writes[0].method,'POST');
  assert.equal(writes[0].url,'/issues/22/comments');
  assert.match(writes[0].body.body,/open-mathematics-cap-close/);
+ assert.match(writes[0].body.body,/Closed: this account has \*\*2\*\* open submissions on this track and its limit is \*\*1\*\*\./);
  assert.equal(writes[1].method,'PATCH');
  assert.equal(writes[1].url,'/pulls/22');
  assert.deepEqual(writes[1].body,{state:'closed'});
 });
 
-test('evaluateOpenPrCap closes when shared uncredited pool is full',async()=>{
+test('Decision D2: 150 newcomers with 1 PR each and pool 100 are NOT closed at the gate or in backlog, and distinctUncreditedAccounts24h is logged',async()=>{
  const github=makeMockGitHub();
- const config=capConfig({OPEN_INTAKE_CAP:'enforce',OPEN_INTAKE_UNCREDITED_POOL:'2'});
+ const log=makeLog();
+ const config=capConfig({OPEN_INTAKE_CAP:'enforce',OPEN_INTAKE_UNCREDITED_POOL:'100'});
+ const existingNewcomers=Array.from({length:149},(_,i)=>({
+  number:1000+i,
+  id:(1000+i)*100,
+  createdAt:'2026-12-14T17:00:00Z',
+  updatedAt:'2026-12-14T17:00:00Z',
+  lastActivityAt:'2026-12-14T17:00:00Z',
+  headSha:String(i+1).padStart(40,'0'),
+  authorId:30000+i,
+  authorLogin:`newcomer-${i}`,
+  isDraft:false,
+  isSubmission:true,
+  hasSignedClaim:false,
+  signedWallet:null,
+ }));
+ const newcomer150=makeEventPr({number:1149,authorId:30149,authorLogin:'newcomer-149',createdAt:'2026-12-14T17:59:00Z'});
  const res=await evaluateOpenPrCap({
   github,
   problem,
-  pr:makeEventPr({number:33,authorId:3003,authorLogin:'charlie',createdAt:'2026-12-14T17:59:00Z'}),
+  pr:newcomer150,
   config,
-  listOpenPrs:async()=>({
-   prs:[
-    {number:31,id:3100,createdAt:'2026-12-14T17:00:00Z',headSha:'1'.repeat(40),authorId:3001,authorLogin:'a',isDraft:false,isSubmission:true},
-    {number:32,id:3200,createdAt:'2026-12-14T17:10:00Z',headSha:'2'.repeat(40),authorId:3002,authorLogin:'b',isDraft:false,isSubmission:true},
-   ],
-   truncated:false,
-  }),
+  listOpenPrs:async()=>({prs:existingNewcomers,truncated:false}),
   readIndex:async()=>({entries:[]}),
   now:NOW,
-  log:makeLog(),
+  log,
  });
- assert.equal(res.action,'closed');
- assert.equal(res.reason,'uncredited-pool');
- assert.match(res.comment,/shared queue pool/);
+ assert.equal(res.action,'allow');
+ assert.equal(res.distinctUncreditedAccounts24h,150);
+ assert.equal(github.calls.filter(c=>c.method!=='GET').length,0);
+ assert.ok(log.logs.some(line=>JSON.parse(line).distinctUncreditedAccounts24h===150));
+
+ const backlogReport=analyzeTrackBacklog({
+  repo:REPO,
+  prs:[
+   ...existingNewcomers,
+   {number:1149,id:114900,createdAt:'2026-12-14T17:59:00Z',updatedAt:'2026-12-14T17:59:00Z',lastActivityAt:'2026-12-14T17:59:00Z',headSha:'a'.repeat(40),authorId:30149,authorLogin:'newcomer-149',isDraft:false,isSubmission:true,hasSignedClaim:false,signedWallet:null},
+  ],
+  indexEntries:[],
+  deployment:problem.deployment,
+  config,
+  now:NOW,
+ });
+ assert.equal(backlogReport.totals.wouldClose,0);
+ assert.equal(backlogReport.totals.untouched,150);
+ assert.equal(backlogReport.distinctUncreditedAccounts24h,150);
+ assert.equal(backlogReport.uncredited.distinctAccounts24h,150);
 });
 
 test('evaluateOpenPrCap respects separate OPEN_INTAKE_FAILURE_LOCKOUT mode (report vs enforce)',async()=>{
@@ -322,10 +350,13 @@ test('evaluateOpenPrCap fails open on truncated listing when PR is not provably 
  assert.deepEqual(github.calls.map(c=>c.method),['GET','GET']);
 });
 
-test('loadIntakeCapProblem requires GITHUB_REF to match refs/heads/research',t=>{
- const dir=fs.mkdtempSync(path.join(os.tmpdir(),'intake-cap-prob-'));
- t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+test('loadIntakeCapProblem validates GITHUB_REF for PR-open (research) and sweep (main) modes',()=>{
  assert.throws(()=>loadIntakeCapProblem({}),/OPEN_PROBLEM_DIR/);
+ const loadProblem=()=>problem;
+ assert.throws(()=>loadIntakeCapProblem({OPEN_PROBLEM_DIR:'/tmp/p',GITHUB_REF:'refs/heads/main'},{loadProblem}),/refs\/heads\/research/);
+ assert.throws(()=>loadIntakeCapProblem({OPEN_PROBLEM_DIR:'/tmp/p',GITHUB_REF:'refs/heads/research'},{sweep:true,loadProblem}),/refs\/heads\/main/);
+ assert.equal(loadIntakeCapProblem({OPEN_PROBLEM_DIR:'/tmp/p',GITHUB_REF:'refs/heads/research'},{loadProblem}).descriptor.branch,'research');
+ assert.equal(loadIntakeCapProblem({OPEN_PROBLEM_DIR:'/tmp/p',GITHUB_REF:'refs/heads/main'},{sweep:true,loadProblem}).descriptor.branch,'research');
 });
 
 test('backfillCapIndexEntries populates missing githubAuthorId and failureKind',async()=>{
@@ -897,4 +928,103 @@ test('intake-cap-backlog supports --evidence-dir, reports top20 eligible/held/cl
  assert.equal(report.workConserving.eligibleTier2Count,2);
  assert.equal(report.workConserving.heldNonLockedCount,1);
  assert.equal(report.workConserving.wouldFireWorkConserving,true);
+});
+
+test('runIntakeCapSweep closes unclaimed over-cap PRs in enforce mode, skips claimed PRs, and respects maxClose',async()=>{
+ const head2='2'.repeat(40);
+ const head3='3'.repeat(40);
+ const head4='4'.repeat(40);
+ const validClaim=await makeSignedClaimBody({pr:602,head:head2});
+ const github=makeMockGitHub({
+  pullsByPr:{
+   602:makeEventPr({number:602,authorId:6101,headSha:head2}),
+   603:makeEventPr({number:603,authorId:6101,headSha:head3}),
+   604:makeEventPr({number:604,authorId:6101,headSha:head4}),
+  },
+  commentsByPr:{
+   602:[{id:7001,body:validClaim,user:{id:6101}}],
+   603:[],
+   604:[],
+  },
+ });
+ const log=makeLog();
+ const config=capConfig({OPEN_INTAKE_CAP:'enforce'});
+ const openPrs=[
+  {number:601,id:6010,createdAt:'2026-12-14T16:00:00Z',headSha:'1'.repeat(40),authorId:6101,authorLogin:'spammer',isDraft:false,isSubmission:true},
+  {number:602,id:6020,createdAt:'2026-12-14T16:05:00Z',headSha:head2,authorId:6101,authorLogin:'spammer',isDraft:false,isSubmission:true},
+  {number:603,id:6030,createdAt:'2026-12-14T16:10:00Z',headSha:head3,authorId:6101,authorLogin:'spammer',isDraft:false,isSubmission:true},
+  {number:604,id:6040,createdAt:'2026-12-14T16:15:00Z',headSha:head4,authorId:6101,authorLogin:'spammer',isDraft:false,isSubmission:true},
+ ];
+ const res=await runIntakeCapSweep({
+  github,
+  problem,
+  config,
+  listOpenPrs:async()=>({prs:openPrs,truncated:false}),
+  readIndex:async()=>({entries:[]}),
+  maxClose:1,
+  now:NOW,
+  log,
+ });
+ assert.equal(res.action,'enforce');
+ assert.deepEqual(res.closed,[603]);
+ assert.equal(res.skippedClaimed,1);
+ assert.equal(res.skippedByLimit,1);
+ assert.equal(res.distinctUncreditedAccounts24h,1);
+ const posts=github.calls.filter(c=>c.method==='POST');
+ assert.equal(posts.length,1);
+ assert.equal(posts[0].url,'/issues/603/comments');
+ assert.match(posts[0].body.body,/open-mathematics-cap-close/);
+ assert.match(posts[0].body.body,/Closed: this account has \*\*4\*\* open submissions on this track and its limit is \*\*1\*\*\./);
+ const patches=github.calls.filter(c=>c.method==='PATCH');
+ assert.equal(patches.length,1);
+ assert.equal(patches[0].url,'/pulls/603');
+ assert.ok(log.logs.some(line=>{
+  const parsed=JSON.parse(line);
+  return parsed.event==='intake-cap-sweep'&&parsed.distinctUncreditedAccounts24h===1&&parsed.closed===1;
+ }));
+});
+
+test('runIntakeCapSweep logs only in report mode and skips on low GraphQL rate limit',async()=>{
+ const openPrs=[
+  {number:701,id:7010,createdAt:'2026-12-14T16:00:00Z',headSha:'1'.repeat(40),authorId:7101,authorLogin:'u1',isDraft:false,isSubmission:true},
+  {number:702,id:7020,createdAt:'2026-12-14T16:05:00Z',headSha:'2'.repeat(40),authorId:7101,authorLogin:'u1',isDraft:false,isSubmission:true},
+ ];
+
+ // Report mode: no comments, no closes.
+ const ghReport=makeMockGitHub();
+ const logReport=makeLog();
+ const reportRes=await runIntakeCapSweep({
+  github:ghReport,
+  problem,
+  config:capConfig({OPEN_INTAKE_CAP:'report'}),
+  listOpenPrs:async()=>({prs:openPrs,truncated:false}),
+  readIndex:async()=>({entries:[]}),
+  now:NOW,
+  log:logReport,
+ });
+ assert.equal(reportRes.action,'report');
+ assert.deepEqual(reportRes.closed,[]);
+ assert.equal(reportRes.reported.length,1);
+ assert.equal(reportRes.reported[0].pr,702);
+ assert.equal(reportRes.distinctUncreditedAccounts24h,1);
+ assert.equal(ghReport.calls.length,0);
+
+ // Low GraphQL rate limit: fail open immediately before listing PRs.
+ const ghLow=makeMockGitHub();
+ ghLow.token='test-token';
+ ghLow.graphql=async()=>({rateLimit:{remaining:MIN_GRAPHQL_RATE_LIMIT_REMAINING-1,limit:5000,resetAt:'2026-12-14T19:00:00Z'}});
+ const logLow=makeLog();
+ const lowRes=await runIntakeCapSweep({
+  github:ghLow,
+  problem,
+  config:capConfig({OPEN_INTAKE_CAP:'enforce'}),
+  listOpenPrs:async()=>{throw Error('should not list PRs when GraphQL budget is low');},
+  readIndex:async()=>{throw Error('should not read index when GraphQL budget is low');},
+  now:NOW,
+  log:logLow,
+ });
+ assert.equal(lowRes.action,'skip-rate-limit');
+ assert.equal(lowRes.rateLimit.remaining,499);
+ assert.equal(ghLow.calls.length,0);
+ assert.ok(logLow.warns.some(w=>w.includes('remaining=499')));
 });

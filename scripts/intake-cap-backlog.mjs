@@ -386,7 +386,11 @@ export function analyzeTrackBacklog({repo,prs,truncated=false,indexEntries=[],de
    else uncreditedByTier.tier3++;
   }
 
-  const overCap=Boolean(decision?.overCapAtOpen||decision?.holdReason||(decision?.tier===2&&decision.eligibleForSelection===false));
+  const closeReasons=(Array.isArray(decision?.openCloseReasons)?decision.openCloseReasons:(decision?.openCloseReason?[decision.openCloseReason]:[]))
+   .filter(r=>r&&r!=='uncredited-pool');
+  const overCapForClose=Boolean(decision?.overCapAtOpen&&closeReasons.length>0);
+  const heldForSelection=Boolean(isTier2&&(decision?.holdReason||decision?.eligibleForSelection===false));
+  const overCap=isTier2?(overCapForClose||heldForSelection):overCapForClose;
   if(overCap&&pr.authorId!==null)accountsOverCap.add(pr.authorId);
 
   if(isTier1||!overCap){
@@ -397,7 +401,7 @@ export function analyzeTrackBacklog({repo,prs,truncated=false,indexEntries=[],de
    held.push({pr,tier:2,decision});
    prOutcomes.set(pr.number,'held');
   }else{
-   // Tier 3 (unclaimed) and over cap / pool / lockout: eligible for close.
+   // Tier 3 (unclaimed) and over account cap / lockout (never uncredited-pool): eligible for close.
    wouldClose.push({pr,tier:3,decision});
    prOutcomes.set(pr.number,'would-close');
   }
@@ -418,6 +422,11 @@ export function analyzeTrackBacklog({repo,prs,truncated=false,indexEntries=[],de
   const ts=Date.parse(pr.createdAt||'');
   return Number.isFinite(ts)&&now-ts<=DAY_MS;
  });
+ const uncreditedAccounts24h=new Set();
+ for(const pr of recent24h){
+  if(pr.authorId!==null&&!creditedAuthorIds.has(pr.authorId))uncreditedAccounts24h.add(pr.authorId);
+ }
+ const distinctUncreditedAccounts24h=uncreditedAccounts24h.size;
  const recentImpacted=recent24h.filter(pr=>prOutcomes.get(pr.number)!=='untouched').length;
  const recentClosed=recent24h.filter(pr=>prOutcomes.get(pr.number)==='would-close').length;
  const recentHeld=recent24h.filter(pr=>prOutcomes.get(pr.number)==='held').length;
@@ -456,10 +465,12 @@ export function analyzeTrackBacklog({repo,prs,truncated=false,indexEntries=[],de
   },
   uncredited:{
    distinctAccounts:uncreditedAccounts.size,
+   distinctAccounts24h:distinctUncreditedAccounts24h,
    openPrs:uncreditedPrCount,
    byTier:uncreditedByTier,
    configuredPool:config.uncreditedPool,
   },
+  distinctUncreditedAccounts24h,
   heldIdleAge,
   arrivalsImpact24h:{
    observedSubmissions24h:recent24h.length,
@@ -486,7 +497,7 @@ function formatTextReport(report,closedResults=null){
  lines.push(`  Accounts over cap: ${report.totals.accountsOverCap}`);
  lines.push(`  Submissions: ${report.totals.untouched} untouched (${report.totals.untouchedTier1} Tier 1 registered), ${report.totals.held} held (Tier 2 claimed, never closed), ${report.totals.wouldClose} would close (Tier 3 unclaimed)`);
  lines.push(`  Work-conserving release (threshold=${report.workConserving.threshold}): eligibleTier2=${report.workConserving.eligibleTier2Count}, heldNonLocked=${report.workConserving.heldNonLockedCount}, wouldFire=${report.workConserving.wouldFireWorkConserving}`);
- lines.push(`  Uncredited pool (configured=${report.uncredited.configuredPool}): ${report.uncredited.distinctAccounts} distinct uncredited accounts holding ${report.uncredited.openPrs} open PRs (T1=${report.uncredited.byTier.tier1}, T2=${report.uncredited.byTier.tier2}, T3=${report.uncredited.byTier.tier3})`);
+ lines.push(`  Uncredited pool (configured=${report.uncredited.configuredPool}): ${report.uncredited.distinctAccounts} distinct uncredited accounts holding ${report.uncredited.openPrs} open PRs (T1=${report.uncredited.byTier.tier1}, T2=${report.uncredited.byTier.tier2}, T3=${report.uncredited.byTier.tier3}; ${report.distinctUncreditedAccounts24h} distinct opened in last 24h)`);
  lines.push(`  Held PR idle age: <=3d: ${report.heldIdleAge.le3d}, >3d: ${report.heldIdleAge.gt3d}, >7d: ${report.heldIdleAge.gt7d}, >14d: ${report.heldIdleAge.gt14d}`);
  lines.push(`  Observed 24h arrivals impact: ${report.arrivalsImpact24h.observedSubmissions24h} submissions -> ${report.arrivalsImpact24h.wouldBeUntouched} untouched, ${report.arrivalsImpact24h.wouldBeHeld} held, ${report.arrivalsImpact24h.wouldBeClosed} closed (${Math.round(report.arrivalsImpact24h.reductionShare*100)}% capped)`);
  lines.push(`  Top 20 credited wallets (0 closed confirmed: ${report.top20ZeroClosedConfirmed}):`);
@@ -507,16 +518,17 @@ export async function executeBacklogCloses({github,repo,wouldClose,config,maxClo
  for(const item of wouldClose){
   // Hard safety invariant: NEVER close Tier 1 or Tier 2 PRs, and never close non-submissions or incomplete-file PRs.
   if(item.tier!==3||item.pr.hasSignedClaim||item.pr.isSubmission!==true)continue;
+  const reasons=(Array.isArray(item.decision?.openCloseReasons)?item.decision.openCloseReasons:(item.decision?.openCloseReason?[item.decision.openCloseReason]:[]))
+   .filter(reason=>reason&&reason!=='uncredited-pool');
   const enforced=item.decision
-   ?(item.decision.enforcedOpenClose??hasEnforcedReason(item.decision.openCloseReasons??(item.decision.openCloseReason?[item.decision.openCloseReason]:[]),config))
+   ?hasEnforcedReason(reasons,config)
    :config?.mode==='enforce';
   if(!enforced)continue;
   if(closed.length>=maxClose){skippedByLimit++;continue;}
   try{
    if((await isResearchSubmissionPr(github,item.pr.number))!==true||!await currentResearchHead(github,item.pr,branch))continue;
    if(await hasVerifiedAuthorClaim(github,item.pr,{repository:repo})){skippedClaimed++;continue;}
-   const reasons=Array.isArray(item.decision?.openCloseReasons)?item.decision.openCloseReasons:(item.decision?.openCloseReason?[item.decision.openCloseReason]:[]);
-   const enforcedReason=reasons.find(reason=>isReasonEnforced(reason,config))??item.decision?.openCloseReason??null;
+   const enforcedReason=reasons.find(reason=>isReasonEnforced(reason,config))??reasons[0]??null;
    const commentDecision=item.decision?{...item.decision,openCloseReason:enforcedReason}:item.decision;
    const body=formatCapCloseComment({decision:commentDecision,config,repo});
    await github.request(`/issues/${item.pr.number}/comments`,{method:'POST',body:{body}});

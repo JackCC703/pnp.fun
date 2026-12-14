@@ -58,9 +58,13 @@ for(const [name,implementationCommit] of [['matching account pin',protocolCommit
    }
    for(const file of ['research.yml','federation.yml'])assert.match(fs.readFileSync(path.join(directory,'.github/workflows',file),'utf8'),/run: node github\/sync-accounts\.mjs \.\.\/problem/);
    const cap=fs.readFileSync(path.join(directory,'.github/workflows/intake-cap.yml'),'utf8');
-   assert.match(cap,/pull_request_target:\n    types: \[opened, reopened, edited\]\n    branches: \[research\]/);
-   assert.match(cap,/concurrency:\n  group: intake-cap-\$\{\{ github\.repository \}\}\n  cancel-in-progress: false\n/);
+   assert.match(cap,/pull_request_target:\n    types: \[opened, reopened, edited\]\n    branches: \[research\]\n  schedule:\n    - cron: '\*\/30 \* \* \* \*'\n  workflow_dispatch:/);
+   assert.doesNotMatch(cap,/^concurrency:/m);
+   assert.match(cap,/    concurrency:\n      group: intake-cap-\$\{\{ github\.repository \}\}-author-\$\{\{ github\.event\.pull_request\.user\.id \}\}\n      cancel-in-progress: false\n/);
+   assert.match(cap,/    concurrency:\n      group: intake-cap-sweep-\$\{\{ github\.repository \}\}\n      cancel-in-progress: false\n/);
+   assert.match(cap,/run: node protocol\/github\/open-intake-cap\.mjs --sweep\n/);
    assert.match(cap,/OPEN_INTAKE_LOCKOUT_SINCE: \$\{\{ vars\.OPEN_INTAKE_LOCKOUT_SINCE \|\| '' \}\}/);
+   assert.match(cap,/OPEN_INTAKE_SWEEP_MAX_CLOSE: \$\{\{ vars\.OPEN_INTAKE_SWEEP_MAX_CLOSE \|\| '' \}\}/);
    assert.match(cap,/ref: main\n          path: problem\n          persist-credentials: false\n          fetch-depth: 1/);
    assert.doesNotMatch(cap,/pull_request\.head|github\.head_ref|SIGNING_KEY|STUDIO_API_KEY|docker|build-full-lean/);
   }finally{fs.rmSync(directory,{recursive:true,force:true});}

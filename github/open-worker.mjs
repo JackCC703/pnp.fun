@@ -1102,6 +1102,9 @@ export function openIndexEntry({report,problem,claim,id,commentId,reportPath=`re
  const d=problem.deployment,creditDueAt=openCreditDueAt(report),cap=capConfig(env);
  const failureKind=cap.enabled?classifyIntakeFailure(report):null;
  const authorId=positiveId(report?.githubAuthorId)?report.githubAuthorId:previous?.githubAuthorId;
+ const prCreatedAt=typeof report?.prCreatedAt==='string'&&report.prCreatedAt
+  ?report.prCreatedAt
+  :(typeof previous?.prCreatedAt==='string'&&previous.prCreatedAt?previous.prCreatedAt:undefined);
  return {
   id,contract:d.contract,chainId:d.chainId,repository:d.repository,
   pr:claim.pr,head:claim.head,wallet:claim.wallet,policy:claim.policy,protocolCommit:claim.protocol_commit,
@@ -1116,6 +1119,7 @@ export function openIndexEntry({report,problem,claim,id,commentId,reportPath=`re
   ...(report.registrationPendingSince?{registrationPendingSince:report.registrationPendingSince}:{}),
   ...(creditDueAt!==undefined?{creditDueAt,...(report.transactions.merge.finalityDeferredAt?{creditFinalityDeferred:true}:{})}:{}),
   ...(cap.enabled&&positiveId(authorId)?{githubAuthorId:authorId}:{}),
+  ...(cap.enabled&&prCreatedAt?{prCreatedAt}:{}),
   ...(failureKind?{failureKind}:{}),
   needsResume:!report.completedAt&&!report.blockedConsensus&&!report.operatorStop&&!terminal.has(report.status)&&report.status!=='dependency-audit-pending',
  };
@@ -1448,7 +1452,10 @@ async function main(){
   head:claim.head,base:claim.base,claim:envelope,commentId,commentCreatedAt:createdAt,transactions:{},
   startedAt:new Date().toISOString(),status:'verifying',
  };
- if(capConfig(env).enabled&&positiveId(pr?.user?.id)&&!report.githubAuthorId)report.githubAuthorId=pr.user.id;
+ if(capConfig(env).enabled){
+  if(positiveId(pr?.user?.id)&&!report.githubAuthorId)report.githubAuthorId=pr.user.id;
+  if(typeof pr?.created_at==='string'&&pr.created_at&&!report.prCreatedAt)report.prCreatedAt=pr.created_at;
+ }
  if(!exactOpenReport(candidate,report,d)||!report.transactions||typeof report.transactions!=='object'||
   Array.isArray(report.transactions))throw Error('Report binding mismatch');
  if(terminal.has(report.status)||(report.status==='rejected'&&report.completedAt))throw Error('This exact claim has a terminal outcome');

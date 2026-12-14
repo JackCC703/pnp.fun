@@ -16,6 +16,8 @@ const positiveId=value=>Number.isSafeInteger(value)&&value>0;
 const oneLine=err=>String(err?.message||err).replace(/[\r\n%]+/g,' ').slice(0,240);
 const CLAIM_PREFIX=/^Open-Mathematics-Claim: ([a-f0-9]{64})\r?\n```json\r?\n([\s\S]+?)\r?\n```\s*$/;
 const MAX_CLAIM_COMMENT_PAGES=3;
+const DAY_MS=24*60*60*1000;
+export const DEFAULT_SWEEP_MAX_CLOSE=50;
 export const MIN_GRAPHQL_RATE_LIMIT_REMAINING=500;
 const RATE_LIMIT_QUERY='query{rateLimit{remaining limit resetAt}}';
 
@@ -104,16 +106,32 @@ export async function hasVerifiedAuthorClaim(github,pr,{repository=null,maxPages
  return true;
 }
 
-export function loadIntakeCapProblem(env=process.env){
+export function loadIntakeCapProblem(env=process.env,{sweep=false,loadProblem=loadOpenProblem}={}){
  const dir=env.OPEN_PROBLEM_DIR||env.OPEN_MATH_PROBLEM_DIR;
  if(!dir)throw Error('Reviewed problem directory required (OPEN_PROBLEM_DIR)');
- const problem=loadOpenProblem(dir);
- const expectedRef=`refs/heads/${problem.descriptor.branch}`;
+ const problem=loadProblem(dir);
+ const expectedRef=sweep?'refs/heads/main':`refs/heads/${problem.descriptor.branch}`;
  if(env.GITHUB_REF!==expectedRef)
-  throw Error(`Intake cap requires GITHUB_REF=${expectedRef}, got ${env.GITHUB_REF||'(unset)'}`);
+  throw Error(`Intake cap${sweep?' sweep':''} requires GITHUB_REF=${expectedRef}, got ${env.GITHUB_REF||'(unset)'}`);
  if(env.GITHUB_REPOSITORY&&env.GITHUB_REPOSITORY!==problem.descriptor.repository)
   throw Error(`Intake cap repository mismatch: expected ${problem.descriptor.repository}, got ${env.GITHUB_REPOSITORY}`);
  return problem;
+}
+
+function countDistinctUncreditedAccounts24h(prs,classification,now){
+ const seen=new Set();
+ for(const pr of prs){
+  const authorId=pr?.authorId??pr?.user?.id??null;
+  if(!positiveId(authorId))continue;
+  const ts=Date.parse(pr.createdAt??pr.created_at??'');
+  if(!Number.isFinite(ts)||now-ts>DAY_MS)continue;
+  const decision=decisionForPr(classification?.byPrNumber,pr.number);
+  const inUncreditedPool=decision!==null
+   ?Boolean(decision.inUncreditedPool)
+   :(classification?.capIndex?.accountStats(authorId,now)?.creditedAllTime===0);
+  if(inUncreditedPool)seen.add(authorId);
+ }
+ return seen.size;
 }
 
 function normalizeEventPr(pr,now){
@@ -221,8 +239,9 @@ export async function evaluateOpenPrCap({
   now,
  });
  const decision=decisionForPr(classification?.byPrNumber,currentPr.number);
+ const distinctUncreditedAccounts24h=countDistinctUncreditedAccounts24h(prs,classification,now);
 
- // Fail-open: when not provably over cap / pool / locked out (including on truncated listings), never close.
+ // Fail-open: when not provably over cap / locked out (including on truncated listings), never close.
  if(!decision?.overCapAtOpen){
   const summary={
    event:'intake-cap',
@@ -230,11 +249,12 @@ export async function evaluateOpenPrCap({
    pr:currentPr.number,
    authorId:currentPr.authorId,
    authorLogin:currentPr.authorLogin,
+   distinctUncreditedAccounts24h,
    truncated:Boolean(truncated),
    ...(rateLimit?{rateLimit}:{}),
   };
   log.log(JSON.stringify(summary));
-  return {action:'allow',pr:currentPr.number,truncated:Boolean(truncated),...(rateLimit?{rateLimit}:{}),decision};
+  return {action:'allow',pr:currentPr.number,distinctUncreditedAccounts24h,truncated:Boolean(truncated),...(rateLimit?{rateLimit}:{}),decision};
  }
 
  // Count and act on research submissions only; maintenance/pin-rotation PRs are never closed.
@@ -247,11 +267,12 @@ export async function evaluateOpenPrCap({
     pr:currentPr.number,
     authorId:currentPr.authorId,
     authorLogin:currentPr.authorLogin,
+    distinctUncreditedAccounts24h,
     truncated:Boolean(truncated),
     ...(rateLimit?{rateLimit}:{}),
    };
    log.log(JSON.stringify(summary));
-   return {action:'skip-incomplete-files',pr:currentPr.number,truncated:Boolean(truncated),...(rateLimit?{rateLimit}:{}),decision};
+   return {action:'skip-incomplete-files',pr:currentPr.number,distinctUncreditedAccounts24h,truncated:Boolean(truncated),...(rateLimit?{rateLimit}:{}),decision};
   }
   if(!isSubmission){
    const summary={
@@ -260,28 +281,41 @@ export async function evaluateOpenPrCap({
     pr:currentPr.number,
     authorId:currentPr.authorId,
     authorLogin:currentPr.authorLogin,
+    distinctUncreditedAccounts24h,
     truncated:Boolean(truncated),
     ...(rateLimit?{rateLimit}:{}),
    };
    log.log(JSON.stringify(summary));
-   return {action:'skip-non-submission',pr:currentPr.number,truncated:Boolean(truncated),...(rateLimit?{rateLimit}:{}),decision};
+   return {action:'skip-non-submission',pr:currentPr.number,distinctUncreditedAccounts24h,truncated:Boolean(truncated),...(rateLimit?{rateLimit}:{}),decision};
   }
  }
 
- const isReasonEnforced=r=>r==='failure-lockout'?config.lockoutMode==='enforce':config.mode==='enforce';
- const reasons=Array.isArray(decision.openCloseReasons)&&decision.openCloseReasons.length
+ const isReasonEnforced=r=>r==='failure-lockout'?config.lockoutMode==='enforce':r==='account-cap'?config.mode==='enforce':false;
+ const reasons=(Array.isArray(decision.openCloseReasons)&&decision.openCloseReasons.length
   ?decision.openCloseReasons
   :[
    ...(decision.lockedOut?['failure-lockout']:[]),
    ...(decision.accountRank!=null&&decision.cap!=null&&decision.accountRank>decision.cap?['account-cap']:[]),
-   ...(decision.inUncreditedPool&&config.uncreditedPool!=null&&decision.poolRank!=null&&decision.poolRank>config.uncreditedPool?['uncredited-pool']:[]),
-  ];
- if(!reasons.length)reasons.push(decision.openCloseReason??'cap');
+  ]).filter(r=>r!=='uncredited-pool');
+ if(!reasons.length){
+  const summary={
+   event:'intake-cap',
+   action:'allow',
+   pr:currentPr.number,
+   authorId:currentPr.authorId,
+   authorLogin:currentPr.authorLogin,
+   distinctUncreditedAccounts24h,
+   truncated:Boolean(truncated),
+   ...(rateLimit?{rateLimit}:{}),
+  };
+  log.log(JSON.stringify(summary));
+  return {action:'allow',pr:currentPr.number,distinctUncreditedAccounts24h,truncated:Boolean(truncated),...(rateLimit?{rateLimit}:{}),decision};
+ }
  const enforcedReasons=reasons.filter(isReasonEnforced);
  const shouldEnforce=decision.enforcedOpenClose!==undefined
-  ?Boolean(decision.enforcedOpenClose)
+  ?Boolean(decision.enforcedOpenClose)&&enforcedReasons.length>0
   :enforcedReasons.length>0;
- const reason=(shouldEnforce?enforcedReasons[0]:null)??decision.openCloseReason??reasons[0]??'cap';
+ const reason=(shouldEnforce?enforcedReasons[0]:null)??(decision.openCloseReason!=='uncredited-pool'?decision.openCloseReason:null)??reasons[0]??'account-cap';
 
  if(shouldEnforce){
   if(!headVerified&&!await currentResearchHead(github,currentPr,targetBranch))return {action:'skip-stale',pr:currentPr.number};
@@ -292,10 +326,11 @@ export async function evaluateOpenPrCap({
     pr:currentPr.number,
     authorId:currentPr.authorId,
     authorLogin:currentPr.authorLogin,
+    distinctUncreditedAccounts24h,
     truncated:Boolean(truncated),
     ...(rateLimit?{rateLimit}:{}),
    }));
-   return {action:'skip-claimed',pr:currentPr.number,truncated:Boolean(truncated),...(rateLimit?{rateLimit}:{}),decision};
+   return {action:'skip-claimed',pr:currentPr.number,distinctUncreditedAccounts24h,truncated:Boolean(truncated),...(rateLimit?{rateLimit}:{}),decision};
   }
   const closeDecision=reason!==decision.openCloseReason?{...decision,openCloseReason:reason}:decision;
   const comment=formatCapCloseComment({decision:closeDecision,config,repo:repository});
@@ -308,10 +343,11 @@ export async function evaluateOpenPrCap({
     pr:currentPr.number,
     authorId:currentPr.authorId,
     authorLogin:currentPr.authorLogin,
+    distinctUncreditedAccounts24h,
     truncated:Boolean(truncated),
     ...(rateLimit?{rateLimit}:{}),
    }));
-   return {action:'skip-claimed',pr:currentPr.number,truncated:Boolean(truncated),...(rateLimit?{rateLimit}:{}),decision};
+   return {action:'skip-claimed',pr:currentPr.number,distinctUncreditedAccounts24h,truncated:Boolean(truncated),...(rateLimit?{rateLimit}:{}),decision};
   }
   await github.request(`/pulls/${currentPr.number}`,{method:'PATCH',body:{state:'closed'}});
   log.log(JSON.stringify({
@@ -321,10 +357,11 @@ export async function evaluateOpenPrCap({
    authorId:currentPr.authorId,
    authorLogin:currentPr.authorLogin,
    reason,
+   distinctUncreditedAccounts24h,
    truncated:Boolean(truncated),
    ...(rateLimit?{rateLimit}:{}),
   }));
-  return {action:'closed',pr:currentPr.number,reason,comment,truncated:Boolean(truncated),...(rateLimit?{rateLimit}:{}),decision};
+  return {action:'closed',pr:currentPr.number,reason,comment,distinctUncreditedAccounts24h,truncated:Boolean(truncated),...(rateLimit?{rateLimit}:{}),decision};
  }
 
  log.log(JSON.stringify({
@@ -334,24 +371,198 @@ export async function evaluateOpenPrCap({
   authorId:currentPr.authorId,
   authorLogin:currentPr.authorLogin,
   reason,
+  distinctUncreditedAccounts24h,
   truncated:Boolean(truncated),
   ...(rateLimit?{rateLimit}:{}),
   decision,
  }));
- return {action:'report',pr:currentPr.number,reason,truncated:Boolean(truncated),...(rateLimit?{rateLimit}:{}),decision};
+ return {action:'report',pr:currentPr.number,reason,distinctUncreditedAccounts24h,truncated:Boolean(truncated),...(rateLimit?{rateLimit}:{}),decision};
 }
 
-export async function main(env=process.env,log=console){
- const config=capConfig(env);
- if(!config.enabled){
-  log.log(JSON.stringify({event:'intake-cap',action:'disabled'}));
+export async function runIntakeCapSweep({
+ github,
+ problem,
+ config,
+ listOpenPrs,
+ readIndex,
+ checkSubmissionFiles,
+ checkClaimed,
+ checkRateLimit,
+ maxClose=DEFAULT_SWEEP_MAX_CLOSE,
+ now=Date.now(),
+ log=console,
+}){
+ if(!config?.enabled){
+  log.log(JSON.stringify({event:'intake-cap-sweep',action:'disabled'}));
   return {action:'disabled'};
  }
- const problem=loadIntakeCapProblem(env);
+ const limit=Number.isSafeInteger(maxClose)&&maxClose>=0?maxClose:DEFAULT_SWEEP_MAX_CLOSE;
+ const targetBranch=problem.descriptor.branch;
+ const repository=problem.descriptor.repository;
+ const [owner,repo]=repository.split('/');
+ const maxPrs=openQueuePageLimit(repository)*100;
+ const fetchPrs=listOpenPrs??(()=>listOpenPrSummaries(github,{owner,repo,baseRefName:targetBranch,maxPrs}));
+ const fetchIndex=readIndex??(async()=>(await readEvidenceFile(github,'index.json'))?.data??null);
+ const verifySubmission=checkSubmissionFiles??(prNumber=>isResearchSubmissionPr(github,prNumber));
+ const isClaimed=checkClaimed??(targetPr=>hasVerifiedAuthorClaim(github,targetPr,{repository}));
+ const fetchRateLimit=checkRateLimit??(()=>readGraphqlRateLimit(github));
+
+ let rateLimit=await fetchRateLimit(github);
+ if(rateLimit&&Number.isSafeInteger(rateLimit.remaining)&&rateLimit.remaining<MIN_GRAPHQL_RATE_LIMIT_REMAINING){
+  log.warn(`::warning::Intake cap sweep skipped to protect worker GraphQL quota (remaining=${rateLimit.remaining}, min=${MIN_GRAPHQL_RATE_LIMIT_REMAINING})`);
+  log.log(JSON.stringify({event:'intake-cap-sweep',action:'skip-rate-limit',rateLimit}));
+  return {action:'skip-rate-limit',rateLimit};
+ }
+
+ const [listedResult,indexData]=await Promise.all([fetchPrs(),fetchIndex()]);
+ const {prs:listedPrs,truncated,rateLimit:listedRateLimit}=listedResult||{};
+ if(listedRateLimit&&Number.isSafeInteger(listedRateLimit.remaining)){
+  rateLimit=listedRateLimit;
+ }
+ if(rateLimit&&Number.isSafeInteger(rateLimit.remaining)&&rateLimit.remaining<MIN_GRAPHQL_RATE_LIMIT_REMAINING){
+  log.warn(`::warning::Intake cap sweep skipped after listing to protect worker GraphQL quota (remaining=${rateLimit.remaining}, min=${MIN_GRAPHQL_RATE_LIMIT_REMAINING})`);
+  log.log(JSON.stringify({event:'intake-cap-sweep',action:'skip-rate-limit',rateLimit}));
+  return {action:'skip-rate-limit',rateLimit};
+ }
+
+ const all=Array.isArray(listedPrs)?listedPrs:[];
+ const prs=all.filter(item=>item?.isSubmission===true);
+ const indexEntries=Array.isArray(indexData?.entries)?indexData.entries:Array.isArray(indexData)?indexData:[];
+ const classification=classifyOpenPrsForCap({
+  prs,
+  indexEntries,
+  deployment:problem.deployment,
+  config,
+  now,
+ });
+ const distinctUncreditedAccounts24h=countDistinctUncreditedAccounts24h(prs,classification,now);
+ const isReasonEnforced=r=>r==='failure-lockout'?config.lockoutMode==='enforce':r==='account-cap'?config.mode==='enforce':false;
+
+ const inFlight=Array.isArray(classification?.inFlightPrs)?classification.inFlightPrs:prs;
+ const closed=[];
+ const reported=[];
+ const errors=[];
+ let candidates=0;
+ let skippedClaimed=0;
+ let skippedStale=0;
+ let skippedNonSubmission=0;
+ let skippedByLimit=0;
+
+ for(const pr of inFlight){
+  const decision=decisionForPr(classification?.byPrNumber,pr.number);
+  // Hard invariant: never close Tier 1 (registered) or Tier 2 (signed claim), and never close for uncredited-pool.
+  if(!decision||decision.tier===1||decision.tier===2||!decision.overCapAtOpen)continue;
+  const reasons=(Array.isArray(decision.openCloseReasons)?decision.openCloseReasons:[]).filter(r=>r!=='uncredited-pool');
+  if(!reasons.length)continue;
+  const enforcedReasons=reasons.filter(isReasonEnforced);
+  const shouldEnforce=decision.enforcedOpenClose!==undefined
+   ?Boolean(decision.enforcedOpenClose)&&enforcedReasons.length>0
+   :enforcedReasons.length>0;
+
+  if(!shouldEnforce){
+   reported.push({pr:pr.number,reason:decision.openCloseReason??reasons[0]});
+   continue;
+  }
+
+  candidates++;
+  if(closed.length>=limit){
+   skippedByLimit++;
+   continue;
+  }
+
+  try{
+   const isSubmission=await verifySubmission(pr.number);
+   if(isSubmission!==true){
+    skippedNonSubmission++;
+    continue;
+   }
+   if(!await currentResearchHead(github,pr,targetBranch)){
+    skippedStale++;
+    continue;
+   }
+   if(await isClaimed(pr)){
+    skippedClaimed++;
+    continue;
+   }
+   const reason=enforcedReasons[0]??decision.openCloseReason??reasons[0]??'account-cap';
+   const closeDecision=reason!==decision.openCloseReason?{...decision,openCloseReason:reason}:decision;
+   const comment=formatCapCloseComment({decision:closeDecision,config,repo:repository});
+   await github.request(`/issues/${pr.number}/comments`,{method:'POST',body:{body:comment}});
+   if(!await currentResearchHead(github,pr,targetBranch)){
+    skippedStale++;
+    continue;
+   }
+   if(await isClaimed(pr)){
+    skippedClaimed++;
+    continue;
+   }
+   await github.request(`/pulls/${pr.number}`,{method:'PATCH',body:{state:'closed'}});
+   closed.push(pr.number);
+  }catch(error){
+   errors.push({pr:pr.number,error:oneLine(error)});
+  }
+ }
+
+ const action=config.mode==='enforce'||config.lockoutMode==='enforce'?'enforce':'report';
+ const summary={
+  event:'intake-cap-sweep',
+  action,
+  mode:config.mode,
+  lockoutMode:config.lockoutMode,
+  openSubmissionPrs:prs.length,
+  candidates,
+  closed:closed.length,
+  closedPrs:closed,
+  reported:reported.length,
+  skippedClaimed,
+  skippedStale,
+  skippedNonSubmission,
+  skippedByLimit,
+  errors:errors.length,
+  maxClose:limit,
+  distinctUncreditedAccounts24h,
+  truncated:Boolean(truncated),
+  ...(rateLimit?{rateLimit}:{}),
+ };
+ log.log(JSON.stringify(summary));
+ return {
+  action,
+  closed,
+  reported,
+  skippedClaimed,
+  skippedStale,
+  skippedNonSubmission,
+  skippedByLimit,
+  errors,
+  distinctUncreditedAccounts24h,
+  truncated:Boolean(truncated),
+  ...(rateLimit?{rateLimit}:{}),
+ };
+}
+
+export async function main(env=process.env,log=console,argv=process.argv.slice(2)){
+ const sweep=Array.isArray(argv)&&argv.includes('--sweep');
+ const config=capConfig(env);
+ if(!config.enabled){
+  log.log(JSON.stringify({event:sweep?'intake-cap-sweep':'intake-cap',action:'disabled'}));
+  return {action:'disabled'};
+ }
+ const problem=loadIntakeCapProblem(env,{sweep});
+ const github=new GitHub({repository:problem.descriptor.repository,token:env.GITHUB_TOKEN});
+ if(sweep){
+  const rawMax=typeof env.OPEN_INTAKE_SWEEP_MAX_CLOSE==='string'?env.OPEN_INTAKE_SWEEP_MAX_CLOSE.trim():'';
+  const parsedMax=rawMax?Number(rawMax):NaN;
+  const maxClose=Number.isSafeInteger(parsedMax)&&parsedMax>=0?parsedMax:DEFAULT_SWEEP_MAX_CLOSE;
+  try{
+   return await runIntakeCapSweep({github,problem,config,maxClose,log});
+  }catch(error){
+   log.warn(`::warning::Intake cap sweep failed open: ${oneLine(error)}`);
+   return {action:'fail-open',error:oneLine(error)};
+  }
+ }
  if(!env.GITHUB_EVENT_PATH)throw Error('GITHUB_EVENT_PATH is required');
  const event=JSON.parse(fs.readFileSync(env.GITHUB_EVENT_PATH,'utf8'));
  const pr=event?.pull_request;
- const github=new GitHub({repository:problem.descriptor.repository,token:env.GITHUB_TOKEN});
  try{
   return await evaluateOpenPrCap({github,problem,pr,config,log});
  }catch(error){

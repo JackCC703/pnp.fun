@@ -736,13 +736,25 @@ export async function selectOpenClaim(args){
  }
 }
 
+// Memoize absent reports/<id>.json across repeated scans in the same selection session.
+const sessionMissingReportIds=new WeakMap();
+
 // pollIntake:false never waits for a wallet submission (the gate job already waited
 // outside the executor lock). skipResumableIds remembers saved claims this pass
 // found unselectable, so a repeated scan does not re-read them.
-async function scanOpenClaim({github,problem,event={},eventName,readEvidence,intake,wait=delay,excludeCommentIds,skipCommentIds,pollIntake=true,skipResumableIds,
+async function scanOpenClaim({github,problem,event={},eventName,readEvidence,intake,wait=delay,excludeCommentIds,skipCommentIds,pollIntake=true,skipResumableIds,missingReportIds,
  listPulls=listOpenPullRequests,listComments=pullRequestComments,checkBudget,selectedAuthors,capHoldState,
  env=process.env,now=Date.now,log=console,listArtifactState=listPreverifyArtifactState,fetchPreverify=fetchVerifiedPreverifyArtifact},stats,time=(_key,read)=>read()){
  const excluded=excludeCommentIds?new Set(Array.from(excludeCommentIds,Number).filter(positiveId)):null;
+ let absentReports=missingReportIds;
+ if(!absentReports){
+  const sessionKey=skipResumableIds||skipCommentIds;
+  if(sessionKey&&typeof sessionKey==='object'){
+   absentReports=sessionMissingReportIds.get(sessionKey);
+   if(!absentReports){absentReports=new Set();sessionMissingReportIds.set(sessionKey,absentReports);}
+  }else absentReports=new Set();
+ }
+ const loggedStreakAccounts=new Set();
  const {deployment:d}=problem;
  if(![5,6].includes(d.protocolVersion)||github.repository!==d.repository)throw Error('Reviewed open research deployment required');
  const index=await readEvidence('index.json');
@@ -751,6 +763,15 @@ async function scanOpenClaim({github,problem,event={},eventName,readEvidence,int
  const cap=capConfig(env);
  const trackEntries=cap.enabled?(index?.entries||[]).filter(capTrackScope(d)):null;
  const capState=cap.enabled?createSelectionCapState({indexEntries:trackEntries,deployment:d,config:cap,now:now()}):null;
+ const logReportModeStreak=authorId=>{
+  if(cap.lockoutMode!=='report'||!capState||!positiveId(authorId)||loggedStreakAccounts.has(authorId))return;
+  loggedStreakAccounts.add(authorId);
+  const acctStats=capState.capIndex.accountStats(authorId,now());
+  if(acctStats.penaltyStreak>0){
+   const feed=(acctStats.penaltyFailures||[]).map(f=>`${f.pr!=null?`#${f.pr}`:'?'}:${f.failureKind}`).join(', ');
+   log.log(`Intake lockout (report only): authorId=${authorId} streak=${acctStats.penaltyStreak}/${acctStats.lockoutThreshold}${acctStats.zeroUntilMs>now()?' (would pause)':''} failures=[${feed}].`);
+  }
+ };
  const milestoneHashes=cap.enabled?activeMilestoneHashes(problem.policy,{liveMilestones:problem.liveMilestones}):new Set();
  const since=intakeSince(problem,env);
  let artifactStatePromise,byCommentCapPromise,claimedStatementsPromise;
@@ -905,6 +926,7 @@ async function scanOpenClaim({github,problem,event={},eventName,readEvidence,int
    }
   }
   if(cap.enabled&&!capChecked&&!report&&!item.retryHash&&!item.recoveryOnly){
+   logReportModeStreak(pr.user?.id);
    const decision=await classifyForByComment(pr,item.claim.wallet,item);
    if(shouldHoldForCap(decision,cap)){
     if(await isMilestoneExempt({candidate:item,authorId:pr.user.id})){
@@ -1086,6 +1108,7 @@ async function scanOpenClaim({github,problem,event={},eventName,readEvidence,int
      continue;
     }
     if(!skipCapForNonSubmission){
+     logReportModeStreak(item.user?.id);
      const evalResult=evaluateCandidateForSelection({
       authorId:item.user?.id,
       wallet:parsed.claim.wallet,
@@ -1099,7 +1122,11 @@ async function scanOpenClaim({github,problem,event={},eventName,readEvidence,int
      });
      if(evalResult.enforcedHold){
       // C6: an exact saved worker journal is never held even if its index write failed.
-      const saved=await readEvidence(`reports/${parsed.id}.json`);
+      let saved=null;
+      if(!absentReports.has(parsed.id)){
+       saved=await readEvidence(`reports/${parsed.id}.json`);
+       if(!saved)absentReports.add(parsed.id);
+      }
       const hasSavedJournal=Boolean(saved&&exactOpenReport(parsed,saved,d));
       if(!hasSavedJournal){
        const canCheckExempt=evalResult.tier===2&&milestoneHashes.size>0&&item.mergeable!==false&&
@@ -1438,7 +1465,10 @@ export async function selectOpenClaimOrQueue({github,problem,eventName,event,rea
  let sharedListing;
  const sharePulls=capConfig(primaryScan?.env??process.env).enabled&&pinnedTrigger(eventName,event);
  const baseListPulls=primaryScan?.listPulls??primaryListing;
- const sharedScan=sharePulls?{...primaryScan,listPulls:(...args)=>sharedListing??=baseListPulls(...args)}:primaryScan;
+ const missingReportIds=primaryScan?.missingReportIds??new Set();
+ const sharedScan=sharePulls
+  ?{...primaryScan,missingReportIds,listPulls:(...args)=>sharedListing??=baseListPulls(...args)}
+  :{...primaryScan,missingReportIds};
  const selected=await select({github,problem,eventName,event,readEvidence:read,intake,pollIntake,primaryScan:sharedScan});
  const queue=()=>scan({github,problem,eventName:'schedule',event:{},readEvidence,intake,pollIntake:false,listPulls:primaryListing,...sharedScan});
  if(!selected&&pinnedTrigger(eventName,event)){
@@ -1504,7 +1534,7 @@ export function primaryQueueWindow(now=Date.now){
   return load();
  }});
  const previous=new WeakMap();
- const options={listPulls,skipCommentIds:new Set(),skipResumableIds:new Set(),
+ const options={listPulls,skipCommentIds:new Set(),skipResumableIds:new Set(),missingReportIds:new Set(),
   listComments:async(gh,pr)=>{
    const comments=await pullRequestComments(gh,pr);
    if(Array.isArray(comments))previous.set(pr,comments);
@@ -1822,7 +1852,7 @@ async function main(){
  }
  const pending=preverifyWaitEnabled(process.env)?preverifyPendingReader({github}):async()=>false;
  // Scans behind a held claim share what earlier scans ruled out.
- const skipCommentIds=new Set(),skipResumableIds=new Set();
+ const skipCommentIds=new Set(),skipResumableIds=new Set(),missingReportIds=new Set();
  const {selected,fallback,plan,passed,preceded,successor,commentId}=await selectReadyClaim({
   selectFirst:selectQueued,preferVerified,
   // Require the same absence of unresolved registration or settlement
@@ -1836,7 +1866,7 @@ async function main(){
   handoff:selected=>deploymentSuccessor({github,problem,event,selected,env:process.env,readEvidence,
    maxPulls:openQueuePageLimit(github.repository)*PAGE_SIZE}),
   scan:(excludeCommentIds,listPulls=primaryListing,until)=>selectOpenClaim({github,problem,eventName:'schedule',event:{},readEvidence,intake,pollIntake:false,
-   excludeCommentIds,trace,...(until===undefined?{listPulls,skipCommentIds,skipResumableIds}:window.probe(until))}),
+   excludeCommentIds,trace,...(until===undefined?{listPulls,skipCommentIds,skipResumableIds,missingReportIds}:window.probe(until))}),
   plan:candidate=>selectedBuildPlan({github,problem,selected:candidate,readEvidence,isolatedRejections:preferVerified}),
   pending,
   awaiting:preverifyHoldProbe({github,pending}),
