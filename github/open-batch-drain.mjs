@@ -551,7 +551,7 @@ export async function drainOpenClaimPipeline({
   let listing;
   const listPulls=(gh,branch,pages)=>{
    if(pages<=MAX_OPEN_PR_PAGES)return listing??=(reads.listPulls??listOpenPullRequests)(gh,branch,pages);
-   // Only the two large queues opt in. Each scan owns its iterator and
+   // Larger queues opt in. Each scan owns its iterator and
    // hold set. Share individual, validated page reads across the prior
    // step, never a cursor, selection or an iterator that may be suspended.
    return listing??=lazyOpenPullRequests(gh,branch,pages,{log,readPage:reads.readPage});

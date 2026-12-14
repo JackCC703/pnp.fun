@@ -28,9 +28,12 @@ export const positiveId=value=>Number.isSafeInteger(value)&&value>0;
 export const botComment=c=>typeof c?.body==='string'&&c?.user?.type==='Bot';
 const oldest=(a,b)=>Date.parse(a.created_at)-Date.parse(b.created_at)||a.id-b.id;
 export const MAX_OPEN_PR_PAGES=5,MAX_COMMENT_PAGES=3;
-// Both queues are approaching 1,000 open PRs. Allow up to 2,000 over GraphQL
-// there. REST, other tracks and the separate notification pass stay at 500.
-const largeQueues=new Set(['muncleuscles/verified-ethereum','muncleuscles/pq-evm-blueprints']);
+// Scan up to 2,000 PRs over GraphQL on the five formal ETHPQ tracks.
+// REST, other tracks and the separate notification pass stay at 500.
+const largeQueues=new Set([
+ 'muncleuscles/verified-ethereum','muncleuscles/pq-evm-blueprints',
+ 'muncleuscles/post-quantum-signatures','muncleuscles/keccak-proving','muncleuscles/pq-theory',
+]);
 export const openQueuePageLimit=repository=>largeQueues.has(repository?.toLowerCase())?20:MAX_OPEN_PR_PAGES;
 const PAGE_SIZE=100;
 // Bounded REST pagination: keeps fetching while GitHub returns full pages.
@@ -812,7 +815,7 @@ export async function selectedBuildPlan({github,problem,selected,readEvidence,
 }
 
 // Primary selection, like the batch drain, can stop once it reaches a claim.
-// Only the two large queues opt in. Sweeps still need the complete listing.
+// Larger queues opt in. Sweeps still need the complete listing.
 const primaryListing=(github,branch,pages)=>pages>MAX_OPEN_PR_PAGES?
  lazyOpenPullRequests(github,branch,pages):listOpenPullRequests(github,branch,pages);
 
