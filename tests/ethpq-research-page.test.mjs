@@ -347,7 +347,7 @@ test('the research page opens on headline figures, and results merged upstream w
   assert.ok(researchBriefMarkup(bounties, {parts: {headline: [['<b>', 'a"b'], ['2', 'c']]}}).includes('<li><b>&lt;b&gt;</b><span>a&quot;b</span></li>'));
   // Every ported result names a track pull request, a merged upstream pull request and its commit in the same repository.
   const goals = JSON.parse(fs.readFileSync(new URL('../public/open/research-goals.json', import.meta.url), 'utf8'));
-  assert.equal(goals.ported.length, 91);
+  assert.equal(goals.ported.length, 143);
   for (const item of goals.ported) {
     assert.ok(/^(pq-evm-blueprints|keccak-proving|verified-ethereum|pq-ratchets)$/.test(item.track) && Number.isSafeInteger(item.pr) && item.short.endsWith('.'));
     assert.match(item.upstream, /^https:\/\/github\.com\/(ethereum\/EthLib|ZKNoxHQ\/ETHDILITHIUM)\/pull\/\d+$/);
