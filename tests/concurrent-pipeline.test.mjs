@@ -67,6 +67,29 @@ for(const slots of [1,2,4,8])test('concurrency '+slots+' processes 16 independen
  assert.equal(r.outcomes.length,32);
  assert.equal(q.index.entries.length,0);
 });
+test('eight parked windows leave all eight execution slots available after restart',async()=>{
+ const q=setup(17);
+ for(const item of q.claims.slice(0,8))q.publish(item);
+ await q.run();
+ assert.equal(q.peak(),8);
+ assert.deepEqual(q.events.slice(0,8),Array.from({length:8},(_,i)=>'start '+(9+i)));
+ assert.match(q.events[8],/^merge /);
+ assert.equal(q.seen.size,17);
+ assert.deepEqual(q.errors,[]);
+});
+test('two active slots keep refilling before any of sixteen independent windows closes',async()=>{
+ const q=setup(16,{slots:2});
+ await q.run();
+ assert.equal(q.peak(),2);
+ assert.equal(q.events.findIndex(e=>e.startsWith('merge ')),16);
+ assert.equal(q.seen.size,16);
+});
+test('concurrent admission budgets for actual settlement debt including the next start',async()=>{
+ const q=setup(5);
+ const r=await q.run({budgetMs:300000+240000+2*150000+1});
+ assert.equal(r.stopReason,'time-budget');
+ assert.deepEqual(q.events,['start 1','start 2','merge 1','merge 2']);
+});
 test('strict branch and malformed settings keep the ordinary single writer',async()=>{
  for(const bad of [undefined,0,-1,'2.5','2x',9,100])assert.equal(pipelineConcurrency({OPEN_WORKER_CONCURRENCY:bad}),1);
  const q=setup(4,{strict:true});
@@ -191,3 +214,255 @@ for(const failure of ['wallet checkpoint','lost broadcast reply','saved hash'])
   assert.deepEqual(writes,['register']);
   assert.equal(q.reports.get(file).transactions.register.receipt?.hash,hash);
  });
+
+// A's window closes while B and C are still reviewing. B finishes first,
+// then C publishes while A is settling. Only D's discovery may overlap A.
+async function overlap({mode='normal',slots=3,readAhead=true,continuous=false,delay=0}={}){
+ const q=setup(slots+1,{slots});
+ const during=[],pages=[],checks=[],starts=[],ended=new Set(),lateGets=[],releasePage=Promise.withResolvers();
+ const ready=Promise.withResolvers();
+ let phase='initial',limited=false,indexPaused=false;
+ const run=q.run({readAhead,env:{...q.options.env,OPEN_WORKER_READ_AHEAD:continuous?'continuous':'1'},
+  maxClaims:mode==='limit'?slots:slots+1,longRun:mode==='quota',
+  readEvidence:async file=>{
+   if(mode==='slow-page'&&phase==='after'&&file==='index.json'){
+    indexPaused=true;
+    releasePage.resolve();
+    await tick();
+    indexPaused=false;
+   }
+   return q.options.readEvidence(file);
+  },
+  github:{...q.options.github,repository:scope.repository,token:true,
+   coreQuota:()=>({resource:'core',limit:5000,remaining:limited?100:5000,reset:600}),
+   request:async path=>{
+    if(indexPaused)lateGets.push(path);
+    return q.options.github.pr(Number(path.split('/').at(-1)));
+   },graphql:async()=>{
+    pages.push(phase);
+    if(mode==='slow-page'&&phase==='merge')await releasePage.promise;
+    const nodes=q.claims.map(({commentId:n})=>({number:n,databaseId:n,createdAt:new Date(n*1000).toISOString(),
+     comments:{nodes:[],pageInfo:{hasNextPage:false}}}));
+    return {repository:{pullRequests:{nodes,pageInfo:{hasNextPage:false}}}};
+   }},
+  preverifyPending:async c=>mode==='held'&&phase==='after'&&c.commentId===slots+1,
+  awaitingPreverify:async()=>phase==='after',
+  planBuild:async({selected})=>({needs_lean:mode==='held'&&phase==='after'&&selected.commentId===slots+1}),
+  readAheadReads:github=>({...q.options,claimKeys,readEvidence:async file=>{
+   if(mode==='slow-index')for(let i=0;i<10;i++)await tick();
+   return q.options.readEvidence(file);
+  },selectClaim:async args=>{
+   during.push([phase,ended.size]);
+   if(mode==='probe-error')throw Error('offline probe failed');
+   if(mode==='write')await github.request('/pulls/1',{method:'POST'});
+   return select(args);
+  }}),
+  selectClaim:select,
+  claimKeys,
+  executeClaim:async args=>{
+   const {candidate,commentId:n,writer}=args;
+   if(candidate){
+    starts.push([phase,n]);
+    if(n===1){
+     // Let all starts reserve before waking settlement.
+     await tick();
+     q.publish(candidate,1);
+     q.advance(3000);
+     return {id:candidate.id,commentId:n,windowDeferred:true,deadline:1};
+    }
+    if(n<=slots){
+     await ready.promise;
+     for(let i=0;i<delay+(n===slots?2:0);i++)await tick();
+     if(mode==='fatal'&&n===slots)throw Object.assign(Error('review write failed'),{fatal:true});
+     if(mode==='missing'&&n===slots)return {id:candidate.id,commentId:n,windowDeferred:true,deadline:300};
+     if(mode==='stopped'&&n===slots)writer.stop();
+     if(mode==='quota'&&n===slots)limited=true;
+     if(mode==='budget'&&n===slots)q.advance(3500000);
+     const deadline=mode==='due'&&n===slots?1:300;
+     q.publish(candidate,deadline);
+     ended.add(n);
+     return {id:candidate.id,commentId:n,windowDeferred:true,deadline};
+    }
+    return q.options.executeClaim(args);
+   }
+   if(n===1){
+    phase='merge';
+    ready.resolve();
+    if(mode!=='late')for(let i=0;i<delay+6;i++)await tick();
+    if(mode==='merge-error')throw Object.assign(Error('merge failed'),{fatal:true});
+    phase='after';
+    limited=false;
+   }else phase='later';
+   return q.options.executeClaim(args);
+  }});
+ async function claimKeys(args){
+  const keys=await q.options.claimKeys(args);
+  if(args.selected.commentId===slots+1){
+   checks.push(phase);
+   if(mode==='changed'&&phase==='after')keys.author=2;
+  }
+  return keys;
+ }
+ async function select(args){
+  const next=await q.options.selectClaim(args);
+  if(next?.commentId===slots+1){
+   for await(const row of await args.listPulls(args.github,'research',10))if(row.number===next.claim.pr)break;
+  }
+  return next;
+ }
+ const result=await run;
+ return {during,pages,checks,starts,result,q,lateGets};
+}
+
+test('the last published parallel review resumes one read-only scan during the same settlement',async()=>{
+ for(const slots of [2,3,4,8])for(const continuous of [false,true]){
+  const a=await overlap({slots,continuous}),b=await overlap({slots,continuous,readAhead:false});
+  assert.deepEqual(a.during,[['merge',slots-1]]);
+  assert.deepEqual(a.pages,['merge']);
+  assert.deepEqual(a.checks,['merge','after']);
+  assert.deepEqual(b.during,[]);
+  assert.deepEqual(b.pages,['after']);
+  assert.deepEqual(a.starts,b.starts);
+  assert.deepEqual(a.result,b.result);
+  assert.deepEqual(a.q.errors,[]);
+  assert.equal(a.q.writers.size,1);
+  assert.equal(a.q.seen.size,slots+1);
+ }
+});
+
+test('resumed preparation discards a speculative conflict decision',async()=>{
+ const a=await overlap({mode:'changed'});
+ assert.deepEqual(a.pages,['merge','later']);
+ assert.deepEqual(a.checks,['merge','after','later']);
+ assert.equal(a.starts.at(-1)[0],'later');
+ assert.ok(a.q.events.indexOf('merge 2')<a.q.events.indexOf('start 4'));
+ assert.equal(a.q.seen.size,4);
+});
+
+test('a live pre-verification hold overrides the warmed build plan',async()=>{
+ const a=await overlap({mode:'held'});
+ assert.equal(a.starts.at(-1)[0],'later');
+ assert.ok(a.q.log.some(l=>l.includes('its pre-verification is still running')));
+});
+
+for(const mode of ['quota','budget','due','limit','late','slow-index','stopped','missing'])
+ test('no concurrent preparation on '+mode,async()=>{
+  const a=await overlap({mode,delay:1});
+  assert.equal(a.during.filter(([phase])=>phase==='merge').length,0);
+  assert.ok(!a.pages.includes('merge'));
+  if(mode==='stopped'||mode==='missing')assert.equal(a.result.stopReason,'concurrent-recovery');
+  if(['budget','limit','stopped','missing'].includes(mode))assert.equal(a.starts.length,3);
+  assert.ok(!a.starts.some(([phase])=>phase==='merge'));
+ });
+
+for(const mode of ['probe-error','write'])test('a failed or prohibited speculative read uses the foreground path: '+mode,async()=>{
+ const a=await overlap({mode});
+ assert.deepEqual(a.during,[['merge',2]]);
+ assert.deepEqual(a.pages,['after']);
+ assert.equal(a.q.errors.length,1);
+ assert.match(a.q.errors[0],mode==='write'?/GitHub GET/:/offline probe failed/);
+ assert.equal(a.q.seen.size,4);
+});
+test('fatal review and settlement errors still reject the concurrent drain',async()=>{
+ await assert.rejects(overlap({mode:'fatal'}),/review write failed/);
+ await assert.rejects(overlap({mode:'merge-error'}),/merge failed/);
+});
+
+test('settling a delayed credit does not open a speculative slot at full depth',async()=>{
+ const q=setup(4,{slots:2}),ready=Promise.withResolvers(),warm=[];
+ q.publish(q.claims[0]);
+ Object.assign(q.index.entries[0],{creditDueAt:1000,creditFinalityDeferred:true});
+ q.reports.get('reports/c1.json').transactions={merge:{hash:'0x'+'5'.repeat(64),finalityDeferredAt:new Date(1000).toISOString()}};
+ let phase='initial';
+ await q.run({readAhead:true,maxDepth:2,maxClaims:3,
+  readAheadReads:()=>{warm.push(phase);return q.options;},
+  executeClaim:async args=>{
+   const {candidate,commentId}=args;
+   if(candidate&&commentId<4){
+    if(commentId===3)q.advance(2000);
+    await ready.promise;
+    q.publish(candidate);
+    return {id:candidate.id,commentId,windowDeferred:true,deadline:300};
+   }
+   if(!candidate&&commentId===1){
+    phase='credit';
+    ready.resolve();
+    await tick();
+    phase='after';
+   }
+   return q.options.executeClaim(args);
+  }});
+ assert.ok(!warm.includes('credit'));
+ assert.equal(q.seen.size,4);
+});
+
+test('a completed merge attempt keeps its keys without disabling discovery behind another author',async()=>{
+ const q=setup(19,{slots:2});
+ for(let i=2;i<17;i++)q.proof[i].github_author_id=2;
+ q.proof[17].github_author_id=1; // still conflicts with the earlier provisional
+ q.publish(q.claims[0],1);
+ q.publish(q.claims[1],300);
+ q.advance(5000);
+ const attempts=[];
+ await q.run({maxClaims:1,budgetMs:120*60_000,idleMs:0,executeClaim:async args=>{
+  attempts.push([args.candidate?'start':'merge',args.commentId,q.options.now()]);
+  if(args.commentId===1)return {id:'c1',commentId:1,status:'provisional',deferred:true};
+  return q.options.executeClaim(args);
+ }});
+ assert.deepEqual(attempts.slice(0,2),[['merge',1,5000],['start',19,5000]]);
+});
+
+test('one live review can overlap a start after fifteen conflicts on its author',async()=>{
+ const q=setup(17,{slots:2});
+ for(let i=1;i<16;i++)q.proof[i].github_author_id=1;
+ // An ordinary start yields to the next tick. Discovery must reach 17
+ // before the first review publishes a window.
+ await q.run({maxClaims:2,budgetMs:120*60_000,idleMs:0});
+ assert.deepEqual(q.events.slice(0,2),['start 1','start 17']);
+ assert.equal(q.peak(),2);
+ assert.equal(q.writers.size,1);
+});
+
+test('merge exit fences speculative requests when a page resolves during the foreground index read',async()=>{
+ const a=await overlap({mode:'slow-page'});
+ assert.deepEqual(a.during,[['merge',2]]);
+ assert.deepEqual(a.lateGets,[]);
+ assert.equal(a.q.seen.size,4);
+});
+
+for(const deferredCredit of [false,true])test('an unsettled '+(deferredCredit?'deferred credit':'provisional retry')+' still reserves one of sixteen places',async()=>{
+ const q=setup(17);
+ for(const item of q.claims.slice(0,16))q.publish(item,item.commentId===1?1:300);
+ if(deferredCredit){
+  const first=q.index.entries.find(e=>e.commentId===1);
+  Object.assign(first,{creditDueAt:1000,creditFinalityDeferred:true});
+  q.reports.get('reports/c1.json').transactions={merge:{hash:'0x'+'5'.repeat(64),finalityDeferredAt:new Date(1000).toISOString()}};
+ }
+ q.advance(3000);
+ let debt;
+ await q.run({maxClaims:1,executeClaim:async args=>{
+  if(args.commentId===1)return {id:'c1',commentId:1,status:'provisional',deferred:true};
+  if(args.candidate)debt=q.index.entries.length;
+  return q.options.executeClaim(args);
+ }});
+ assert.ok(debt<16,'a seventeenth reservation must wait for an actual exit, saw '+debt);
+ assert.deepEqual(q.index.entries.map(e=>e.id),['c1']);
+});
+
+test('a due window can re-enter review without creating a ninth active jury',async()=>{
+ const q=setup(9);
+ q.publish(q.claims[0],1);
+ let active=0,atMerge;
+ await q.run({maxClaims:8,executeClaim:async args=>{
+  if(!args.candidate){
+   if(args.commentId===1)atMerge=active;
+   return q.options.executeClaim(args);
+  }
+  active++;
+  if(args.commentId===9)q.advance(3000);
+  try{return await q.options.executeClaim(args);}finally{active--;}
+ }});
+ assert.equal(q.peak(),8);
+ assert.ok(atMerge<8,'due retry while '+atMerge+' reviews were active');
+ assert.equal(q.seen.size,9);
+});
