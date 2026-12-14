@@ -4,7 +4,7 @@ import {privateKeyToAccount} from 'viem/accounts';
 import {GitHub} from '../src/github.mjs';
 import {message,digest} from '../src/security.mjs';
 import {createDrainPreverifyCache,drainOpenClaimPipeline,drainClaimExecutor} from '../github/open-batch-drain.mjs';
-import {selectedBuildPlan,readOpenClaimComment} from '../github/open-select.mjs';
+import {selectOpenClaim,selectedBuildPlan,readOpenClaimComment} from '../github/open-select.mjs';
 import {recordIsolatedRejection,recordPrimaryRejection,runOpenWorkerStep,writeOpenReport} from '../github/open-worker.mjs';
 import {EvidenceChangedElsewhere} from '../github/evidence-file.mjs';
 import {signPreverifyRejection,verifyPreverifyEnvelope} from '../github/preverify-cache.mjs';
@@ -69,13 +69,19 @@ async function queue(){
 
 for(const readAhead of [false,true])test('one listing for four signed failures, no preload, read-ahead '+readAhead,async()=>{
  const q=await queue();
- const result=await q.run({readAhead,executeClaim:async request=>{
+ let indexReads=0;
+ const result=await q.run({readAhead,readEvidence:async file=>{
+  if(file==='index.json')indexReads++;
+  return q.options.readEvidence(file);
+ },executeClaim:async request=>{
+  assert.equal(indexReads,q.events.length+1,'every step must have one fresh flight and selection index');
   assert.equal(q.calls.length,q.events.length+1);
   return q.options.executeClaim(request);
  }});
  assert.equal(result.stopReason,'batch-limit');
  assert.deepEqual(q.events,['invalid:1','invalid:2','invalid:3','invalid:4']);
  assert.equal(q.state.scans,1);
+ assert.equal(indexReads,5,'four starts and the final check');
 });
 
 test('a prefix is capped at four and a potential pass requires a fresh FIFO listing',async()=>{
@@ -192,6 +198,83 @@ test('preparing at full depth reads only loaded rows, then rediscovers the older
  assert.deepEqual(result.processedIds,[1,2]);
  assert.deepEqual(prepared,[3,2,2]);
  assert.equal(q.state.scans,2,'two admissions, one fresh listing each');
+});
+
+async function fillLastWindow({mode='failures',readAhead=true}={}){
+ const q=await queue(),times=[],logs=[];
+ q.options.github.request=async path=>{
+  if(path==='/git/ref/heads/research')return {object:{type:'commit',sha:base}};
+  if(/^\/pulls\/[1-6]$/.test(path))return structuredClone(q.prs[Number(path.at(-1))-1]);
+  throw Error('Unexpected request '+path);
+ };
+ function window(commentId,deadline){
+  const entry={...scope,id:'prior-'+commentId,commentId,needsResume:true,status:'provisional'};
+  q.index.entries.push(entry);
+  q.reports.set('reports/'+entry.id+'.json',{...entry,record:{deadline},
+   claim:{claim:{pr:commentId,submission_path:'research/submissions/prior-'+commentId+'.json'}},
+   attestation:{evidence:{github_author_id:commentId,artifact_path:'research/artifacts/prior-'+commentId+'.json'}}});
+ }
+ window(101,100);window(102,110);
+ let active=false;
+ const result=await q.run({readAhead,longRun:true,maxClaims:3,idleMs:0,
+  log:{log:l=>logs.push(l),warn:l=>{
+   if(mode!=='changed'||!l.includes('Unconfirmed isolated rejection'))assert.fail(l);
+  }},
+  planBuild:async args=>{
+   const id=args.selected.commentId;
+   if(id===1||mode==='pass'&&id===2)return {needs_lean:false};
+   if(mode==='slow'&&id===2&&q.state.clock===0)q.state.clock=80_000;
+   return q.options.planBuild(args);
+  },
+  claimKeys:async({selected})=>({id:selected.id,author:selected.commentId,known:true,ratchet:null,
+   dependencies:[],content:[],paths:[selected.claim.submission_path]}),
+  executeClaim:async args=>{
+   assert.equal(active,false);active=true;
+   times.push(q.state.clock);
+   const {candidate,commentId}=args;
+   try{
+    await new Promise(resolve=>setImmediate(resolve));
+    if(!candidate){
+     q.index.entries=q.index.entries.filter(entry=>entry.commentId!==commentId);
+     q.events.push('settle:'+commentId);
+     return;
+    }
+    if(commentId===1){
+     window(1,300);
+     q.events.push('start:1');
+     return {windowDeferred:true};
+    }
+    if(q.index.entries.length===3)assert.ok(args.isolatedRejection);
+    if(mode==='changed'&&commentId===2)return {status:'deferred'};
+    return await q.options.executeClaim(args);
+   }finally{active=false;}
+  }});
+ return {...q,times,result,logs};
+}
+
+test('a full long worker publishes isolated failures from one loaded page without opening a fourth window',async()=>{
+ const fast=await fillLastWindow();
+ const ordinary=await fillLastWindow({readAhead:false});
+ assert.deepEqual(fast.events,['start:1','invalid:2','invalid:3','settle:101','settle:102','settle:1']);
+ assert.deepEqual(fast.times.slice(0,4),[0,0,1000,101500]);
+ assert.equal(fast.state.scans,1);
+ assert.deepEqual(ordinary.events.slice(0,3),['start:1','settle:101','invalid:2']);
+ assert.equal(ordinary.times[2],101500);
+});
+
+test('while full, a possible pass or a slow proof lookup yields to settlement and fresh discovery',async()=>{
+ for(const mode of ['pass','slow']){
+  const q=await fillLastWindow({mode});
+  assert.deepEqual(q.events.slice(0,3),['start:1','settle:101',mode==='pass'?'regular:2':'invalid:2']);
+  assert.equal(q.times[1],101500);
+  assert.ok(q.state.scans>=2);
+ }
+});
+
+test('a changed failure at capacity stops starts but still settles the flight',async()=>{
+ const q=await fillLastWindow({mode:'changed'});
+ assert.equal(q.result.stopReason,'rejection-changed');
+ assert.deepEqual(q.events,['start:1','settle:101','settle:102','settle:1']);
 });
 
 test('a low GitHub budget during a prefix discards the selection until the reset',async()=>{
@@ -351,6 +434,22 @@ test('a transient index failure retries publication without re-entering the now-
  assert.equal(entries[0].id,id);
  assert.equal(entries[0].status,'invalid');
  assert.deepEqual(writes,[['open-mathematics/evidence','failure']]);
+});
+
+test('only the exact selection shares the checked PR author with its plan',async()=>{
+ const q=await queue(),selectedAuthors=new WeakMap(),authors=[];
+ const args={...q.options,selectedAuthors,eventName:'schedule'};
+ const selected=await selectOpenClaim(args);
+ assert.equal(selectedAuthors.get(selected),1);
+ const plan=item=>selectedBuildPlan({...args,selected:item,fetchPreverify:async({authorId})=>{
+  authors.push(authorId);return rejection;
+ }});
+ q.prs[0].user.id=42;
+ await plan(selected);
+ await plan({...selected,authorId:1});
+ assert.deepEqual(authors,[1,42]);
+ const next=await selectOpenClaim({...args,selectedAuthors:new WeakMap()});
+ assert.equal(next.commentId,2,'a fresh selection rejects the changed author');
 });
 
 test('a signed rejection is cached only for its exact comment and timestamp',async()=>{

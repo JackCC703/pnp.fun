@@ -14,7 +14,7 @@ const ENCODED_LIMIT=Math.ceil(RECORD_LIMIT/3)*4;
  * tracks also report needs_ratchet (and build both images on any doubt); v5-v7
  * keep the exact {needs_lean} shape so their rendered workflows are unchanged.
  */
-export async function openBuildPlan({github,problem,candidate}={}){
+export async function openBuildPlan({github,problem,candidate,authorId}={}){
  const v8=problem?.policy?.version===8;
  const doubt=v8?{needs_lean:true,needs_ratchet:true}:{needs_lean:true};
  const plan=(lean,ratchet=false)=>v8?{needs_lean:lean,needs_ratchet:ratchet}:{needs_lean:lean};
@@ -25,7 +25,7 @@ export async function openBuildPlan({github,problem,candidate}={}){
    github?.repository!==problem?.deployment?.repository)return doubt;
   const created=Date.parse(candidate.createdAt);
   if(!Number.isFinite(created))return doubt;
-  validateOpenClaim(claim,problem,{now:created});
+  validateOpenClaim(claim,problem,{now:created,commentId:candidate.commentId,createdAt:candidate.createdAt,authorId});
   if((await recoverMessageAddress({message:message(claim),signature:envelope.signature})).toLowerCase()!==claim.wallet.toLowerCase())
    return doubt;
   const blob=await github.request(`/contents/${claim.submission_path}?ref=${claim.head}`,{maxResponseBytes:RESPONSE_LIMIT});

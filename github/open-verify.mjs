@@ -13,7 +13,7 @@ import {fetchGitHubIdentity,validateGitHubIdentityEvidence} from '../src/github-
 import {canonical,digest,message} from '../src/security.mjs';
 import {
  decodeOpenSubmission,openSubmissionBlobs,parseProblemJSON,requireOpenConfiguration,sha256,shouldRequireSubmissionLicense,stableJSON,
- validateOpenArtifactBytes,validateOpenClaim,verifyOpenCheckout,readOpenRecordInheritance,openLedgerPolicies,acceptedOpenProtocolCommits,
+ validateOpenArtifactBytes,validateOpenClaim,verifyOpenCheckout,readOpenRecordInheritance,openLedgerPolicies,acceptedOpenClaimPin,
 } from '../src/open-research.mjs';
 import {CanonicalMergeMismatch,isCanonicalAncestor,pathsAbsentFromTree,requiresUpToDateBranch,verifyCanonicalMergeCommit} from '../src/canonical-ancestor.mjs';
 import {STUDIO_READ_BUSY,STUDIO_READ_EXIT,studioRead} from './studio-overload.mjs';
@@ -422,7 +422,7 @@ export async function verifyOpenAttestation(attestation,{problem,claim,authorId,
  const signer=await recoverMessageAddress({message:ATTESTATION_DOMAIN+canonical(e),signature:attestation.signature});
  ensure(sameAddress(signer,d.verifier),'Unknown evidence verifier');
  // A queued claim signed under a reviewed prior pin is attested with that same pin.
- if(!acceptedOpenProtocolCommits(problem).includes(e.worker_commit)||e.worker_commit!==claim.protocol_commit)
+ if(e.worker_commit!==claim.protocol_commit||!acceptedOpenClaimPin(problem,claim,{commentId,createdAt,authorId}))
   throw Object.assign(Error('Attestation has another worker pin. Reconcile the journal under its original reviewed worker.'),{code:'WORKER_ATTESTATION_MISMATCH'});
  ensure(e.claim_digest===claimDigest&&e.pr===claim.pr&&e.chainId===d.chainId&&e.contract===d.contract&&
   e.branch===d.branch&&e.submission_path===claim.submission_path&&e.submission_hash===claim.submission_hash&&
@@ -563,12 +563,14 @@ async function main(){
  const client=clientFor();
  const problem=await withChainPolicyGrace(loaded,client);
  const {claim,signature}=JSON.parse(fs.readFileSync(claimFile,'utf8'));
- validateOpenClaim(claim,problem,{now:Date.parse(createdAt)});
+ const retired=problem.retiredClaims?.claims.find(row=>row.commentId===commentId);
+ validateOpenClaim(claim,problem,{now:Date.parse(createdAt),commentId,createdAt,authorId:retired?.authorId});
  ensure(typeof signature==='string'&&SIGNATURE.test(signature),'Invalid claim signature');
  const signer=await recoverMessageAddress({message:message(claim),signature});
  ensure(sameAddress(signer,claim.wallet),'Invalid wallet claim');
  const github=new GitHub({repository:d.repository,token:process.env.GITHUB_TOKEN});
  const pr=await github.bindAuthor({claim,signature},{commentId,createdAt});
+ if(retired)ensure(pr.user.id===retired.authorId,'Retired claim author changed');
  // Ancestor-snapshot admission: the signed base may trail the live branch along
  // bounded canonical history; the paths are rechecked against the live tree below.
  const canonicalHead=await requireOpenClaimBase({github,claim,pr,branch:d.branch});

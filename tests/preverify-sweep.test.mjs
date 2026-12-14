@@ -8,7 +8,7 @@ import path from 'node:path';
 import {privateKeyToAccount} from 'viem/accounts';
 import {digest,message} from '../src/security.mjs';
 import {selectOpenClaim} from '../github/open-select.mjs';
-import {MAX_SWEEP_COMMENT_READS,MAX_SWEEP_FUNDING_CHECKS,MAX_SWEEP_RETRY_CHECKS,SWEEP_TICK_MS,prepare,verify,resolvePreverifyCandidate,sweepPreverifyCandidate,sweepSlot} from '../github/open-preverify.mjs';
+import {MAX_SWEEP_COMMENT_READS,MAX_SWEEP_FUNDING_CHECKS,MAX_SWEEP_RETRY_CHECKS,SWEEP_TICK_MS,prepare,preverifyGitHub,verify,resolvePreverifyCandidate,sweepPreverifyCandidate,sweepSlot} from '../github/open-preverify.mjs';
 import {failedPreverifySweep,listPreverifiedIds,listPreverifyArtifactState,listPreverifyInFlight,preverifyArtifactName,preverifyPendingReader,preverifyStartedName,sweepMarkers,verifyPreverifyEnvelope,PREVERIFY_RUN_MAX_AGE_MS} from '../github/preverify-cache.mjs';
 
 const WALLET=privateKeyToAccount('0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d');
@@ -20,6 +20,77 @@ const BASE='a'.repeat(40),HEAD='b'.repeat(40);
 const CREATED='2026-12-08T08:00:00Z';
 const AUTHOR=777001;
 const silent={log(){},warn(){}};
+
+function sweepReads({mode='--prepare',event='schedule',env={},responses=[],wait,now}={}){
+ const calls=[],pauses=[];
+ const github=preverifyGitHub({mode,repository:REPO,token:'fixture',env:{GITHUB_EVENT_NAME:event,...env},now,
+  warn:silent.warn,wait:async ms=>{pauses.push(ms);await wait?.();},
+  fetcher:async(url,options)=>{
+   calls.push({url,...options});
+   const reply=responses.shift()??503;
+   return typeof reply==='number'?new Response(null,{status:reply}):Response.json(reply);
+  }});
+ return {github,calls,pauses};
+}
+
+test('one sweep retry handles an artifact page 503 before the scan would give up',async()=>{
+ for(const event of ['schedule','workflow_run']){
+  const {github,calls,pauses}=sweepReads({event,responses:[503,{artifacts:[]}]});
+  assert.ok(await listPreverifyArtifactState({github}));
+  assert.equal(calls[0].url,calls[1].url);
+  assert.notEqual(calls[0].signal,calls[1].signal);
+  await assert.rejects(github.pr(12),/^Error: GitHub 503$/);
+  assert.deepEqual(pauses,[2000]);
+  assert.equal(calls.length,3);
+ }
+});
+
+test('concurrent failed GETs share one retry, even when the retry fails',async()=>{
+ const {github,calls,pauses}=sweepReads();
+ await Promise.all([github.pr(1),github.pr(2)].map(read=>assert.rejects(read,/GitHub 503/)));
+ await assert.rejects(github.branchHead('research'),/GitHub 503/);
+ assert.deepEqual(pauses,[2000]);
+ assert.equal(calls.length,4);
+});
+
+test('writes, GETs with bodies and GraphQL are never replayed or charged against the GET retry',async()=>{
+ const {github,calls,pauses}=sweepReads();
+ for(const method of ['POST','PATCH','PUT','DELETE','GET'])
+  await assert.rejects(github.request('/fixture',{method,body:{value:1}}),/GitHub 503/);
+ await assert.rejects(github.graphql('query { viewer { login } }'),/GitHub 503/);
+ assert.deepEqual(calls.map(c=>c.method),['POST','PATCH','PUT','DELETE','GET','POST']);
+ assert.deepEqual(pauses,[]);
+ await assert.rejects(github.pr(1),/GitHub 503/);
+ assert.deepEqual(pauses,[2000]);
+ assert.equal(calls.length,8);
+});
+
+test('only automatic sweep preparation retries, and only on HTTP 503',async()=>{
+ for(const config of [{mode:'--verify'},{event:'issue_comment'},{event:'workflow_dispatch'},
+   {env:{COMMENT_ID:'1'}},{env:{PREVERIFY_OFFSET:'0'}}]){
+  const {github,calls,pauses}=sweepReads(config);
+  await assert.rejects(github.pr(1),/GitHub 503/);
+  assert.equal(calls.length,1);
+  assert.deepEqual(pauses,[]);
+ }
+ for(const status of [403,404,429,500,502,504]){
+  const {github,calls}=sweepReads({responses:[status]});
+  await assert.rejects(github.pr(1),{message:'GitHub '+status});
+  assert.equal(calls.length,1);
+ }
+});
+
+test('warm sweeps protect verifier time before and after the retry delay',async()=>{
+ for(const age of [0,14*60_000,15*60_000-16_000]){
+  let ms=age;
+  const {github,calls,pauses}=sweepReads({env:{PREVERIFY_WARM_NEXT:'[]',PREVERIFY_SWEEP_STARTED_AT:'0'},
+   responses:[503,{number:1}],now:()=>ms,wait:()=>{ms+=60_000;}});
+  if(age===0)assert.equal((await github.pr(1)).number,1);
+  else await assert.rejects(github.pr(1),/GitHub 503/);
+  assert.equal(calls.length,age===0?2:1);
+  assert.equal(pauses.length,age>14*60_000?0:1);
+ }
+});
 
 function problemFixture(){
  const deployment={protocolVersion:6,problem:'verified-ethereum',chainId:61999,repository:REPO,branch:'research',

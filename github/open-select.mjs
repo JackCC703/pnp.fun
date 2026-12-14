@@ -259,7 +259,8 @@ export async function readOpenClaimComment({comment,problem,commentId,allowPrior
  if(!envelope||Object.keys(envelope).length!==2||!Object.hasOwn(envelope,'claim')||
   !Object.hasOwn(envelope,'signature'))throw Error('Exact signed claim envelope required');
  const {claim,signature}=envelope,d=problem.deployment;
- validateOpenClaim(claim,problem,{now:Date.parse(comment.created_at),allowPriorPolicies});
+ validateOpenClaim(claim,problem,{now:Date.parse(comment.created_at),allowPriorPolicies,
+  commentId,createdAt:comment.created_at,authorId:comment.user?.id});
  const claimDigest=digest(claim);
  if(claimDigest!==match[1]||!/^0x[0-9a-fA-F]{130}$/.test(signature)||
     comment.issue_url!==`https://api.github.com/repos/${d.repository}/issues/${claim.pr}`||!positiveId(comment.user?.id))
@@ -298,7 +299,8 @@ export async function readOpenRecoveryClaim({report,problem,commentId}){
   !Object.hasOwn(envelope,'claim')||!Object.hasOwn(envelope,'signature'))throw Error('Saved exact signed envelope required');
  const {claim,signature}=envelope;
  const registered=Boolean(report?.transactions?.register);
- validateOpenClaim(claim,problem,{now:Date.parse(report.commentCreatedAt),allowPriorPolicies:registered,allowRetiredPins:registered});
+ validateOpenClaim(claim,problem,{now:Date.parse(report.commentCreatedAt),allowPriorPolicies:registered,allowRetiredPins:registered,
+  commentId,createdAt:report.commentCreatedAt,authorId:report.attestation.evidence?.github_author_id});
  if(typeof signature!=='string'||!/^0x[0-9a-fA-F]{130}$/.test(signature)||
   (await recoverMessageAddress({message:message(claim),signature})).toLowerCase()!==claim.wallet.toLowerCase())
   throw Error('Invalid saved wallet claim');
@@ -414,7 +416,7 @@ function awaitingFirstVerification(report){
 // outside the executor lock). skipResumableIds remembers saved claims this pass
 // found unselectable, so a repeated scan does not re-read them.
 export async function selectOpenClaim({github,problem,event={},eventName,readEvidence,intake,wait=delay,excludeCommentIds,skipCommentIds,pollIntake=true,skipResumableIds,
- listPulls=listOpenPullRequests,listComments=pullRequestComments,checkBudget}){
+ listPulls=listOpenPullRequests,listComments=pullRequestComments,checkBudget,selectedAuthors}){
  const excluded=excludeCommentIds?new Set(Array.from(excludeCommentIds,Number).filter(positiveId)):null;
  const {deployment:d}=problem;
  if(![5,6].includes(d.protocolVersion)||github.repository!==d.repository)throw Error('Reviewed open research deployment required');
@@ -502,6 +504,9 @@ export async function selectOpenClaim({github,problem,event={},eventName,readEvi
     (event.comment?.id===item.commentId || (wakePR===item.claim.pr && requested===item.commentId));
    if(!await finalizedRequest(item,undefined,poll))return null;
   }
+  // Only the checked PR supplies this identity. The map belongs to the
+  // current selection and is never part of a candidate or executor call.
+  if(positiveId(pr.user?.id))selectedAuthors?.set(item,pr.user.id);
   return item;
  }
 
@@ -616,9 +621,11 @@ export async function selectOpenClaim({github,problem,event={},eventName,readEvi
  const waiting=new Set(entries.filter(waitsForFinality).map(entry=>entry.commentId));
  const active=await firstResumable(resumable.filter(entry=>entry.status!=='credited'&&!waiting.has(entry.commentId)));
  if(active)return active;
+ checkBudget?.();
  const prs=await listPulls(github,d.branch,openQueuePageLimit(d.repository));
  if(!prs)throw Error('Malformed PR queue');
  for await(const item of Array.isArray(prs)?prs.sort(oldest):prs){
+  checkBudget?.();
   // The list summary carries state/draft/base; only mergeable needs the full PR read,
   // which is deferred until a comment could actually be selected.
   if(item.state!=='open'||item.draft===true||item.base?.ref!==d.branch)continue;
@@ -716,7 +723,8 @@ export async function diagnoseSkippedClaimComment({github,problem,eventName,even
   try{
    const envelope=JSON.parse(match[2]);
    if(envelope&&Object.keys(envelope).length===2&&Object.hasOwn(envelope,'claim')&&Object.hasOwn(envelope,'signature')){
-    validateOpenClaim(envelope.claim,problem,{now:Date.parse(comment.created_at)});
+    validateOpenClaim(envelope.claim,problem,{now:Date.parse(comment.created_at),
+     commentId,createdAt:comment.created_at,authorId:comment.user.id});
     if(digest(envelope.claim)===match[1]&&/^0x[0-9a-fA-F]{130}$/.test(envelope.signature)){
      const signer=await recoverMessageAddress({message:message(envelope.claim),signature:envelope.signature});
      if(signer.toLowerCase()===envelope.claim.wallet.toLowerCase()){
@@ -810,21 +818,22 @@ const NO_BUILD={needs_lean:false,needs_ratchet:false};
  * no Docker image is needed. The worker re-verifies everything it relies on and
  * retries (rather than rejecting) if the cache disappears before it runs.
  */
-export async function selectedBuildPlan({github,problem,selected,readEvidence,isolatedRejections=false,
+export async function selectedBuildPlan({github,problem,selected,readEvidence,isolatedRejections=false,selectedAuthors,
  buildPlan=openBuildPlan,fetchPreverify=fetchVerifiedPreverifyArtifact}){
  if(!selected)return {needs_lean:true};
+ let authorId;
  try{
   const saved=await readEvidence(`reports/${selected.id}.json`);
   if(saved?.attestation||selected.recoveryOnly===true)return NO_BUILD;
-  const pr=await github.pr(selected.claim.pr);
-  const cached=await fetchPreverify({github,problem,candidate:selected,authorId:pr?.user?.id});
+  authorId=selectedAuthors?.get(selected)??(await github.pr(selected.claim.pr))?.user?.id;
+  const cached=await fetchPreverify({github,problem,candidate:selected,authorId});
   // A claim using the preceding policy still needs the ordinary grace checks.
   if(isolatedRejections&&!saved&&!selected.retryHash&&selected.claim.policy===problem.policyHash&&
      isolatedProofRejection(cached))
    return {...NO_BUILD,isolatedRejection:true};
   if(cached)return NO_BUILD;
  }catch{}
- return buildPlan({github,problem,candidate:selected});
+ return buildPlan({github,problem,candidate:selected,authorId});
 }
 
 // Primary selection, like the batch drain, can stop once it reaches a claim.
