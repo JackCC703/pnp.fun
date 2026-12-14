@@ -12,7 +12,7 @@ import {recoverExecutorOperation,recoverResearchOperation,temporaryResearchFailu
 import {lazyOpenPullRequests,listOpenPullRequests,MAX_OPEN_PR_PAGES,pullRequestComments,loadWorkflowOpenProblem,needsDockerPlan,exactOpenReport,openIndexScope,positiveId,preverifyWaitEnabled,releaseOnlyClaim,selectOpenClaim,selectedBuildPlan,signedBefore,withChainPolicyGrace,withLiveMilestones} from './open-select.mjs';
 import {createOpenOperatorClients,createOpenPriorCache,executeOpenClaim,confirmedDuplicateRegistration,publishedOpenIndexEntry,openCreditDueAt,openPipelineEnabled,safeError,WINDOW_MARGIN_MS} from './open-worker.mjs';
 import {pathsCollide,requiresUpToDateBranch,submissionSlugCandidatePaths} from '../src/canonical-ancestor.mjs';
-import {PREVERIFY_RUN_MAX_AGE_MS,intakeSince,fetchVerifiedPreverifyArtifact,preverifyArtifactName,preverifyHoldProbe,preverifyPendingReader,preverifyStartedName} from './preverify-cache.mjs';
+import {PREVERIFY_RUN_MAX_AGE_MS,WAIT_FOR_PREVERIFY,intakeSince,fetchVerifiedPreverifyArtifact,preverifyArtifactName,preverifyHoldProbe,preverifyPendingReader,preverifyStartedName} from './preverify-cache.mjs';
 import {clientFor,sleep} from './runtime.mjs';
 import {withStudioBatchPacing} from './batch-studio-client.mjs';
 import {trackConfigChanged} from './open-handoff.mjs';
@@ -22,6 +22,10 @@ import {readAheadEnabled,readOnlyQueueGitHub,stepReadMemo} from './open-read-ahe
 import {createPipelineWriter,pipelineConcurrency} from './open-pipeline-writer.mjs';
 
 const PROTOCOL_ROOT=process.env.OPEN_MATH_VERIFIER_DIR||fileURLToPath(new URL('../',import.meta.url));
+const inScope=(gh,scope,fn)=>typeof gh?.withScope==='function'?gh.withScope(scope,fn):fn();
+function createDrainCache(){
+ return {branchHead:null,prMap:new Map(),missingReports:new Map(),upToDate:null,reports:new Map()};
+}
 
 export const DEFAULT_MAX_BATCH_CLAIMS=4;
 export const DEFAULT_MIN_REMAINING_MS=15*60_000;
@@ -99,13 +103,14 @@ export function isFatalBatchError(error){
  * cache hit, research-note, saved attestation, or recovery-only cleanup) while
  * strict FIFO order and the > 15m wall-clock reserve hold.
  */
-export async function drainOpenClaimBatch({
+ export async function drainOpenClaimBatch({
  github,
  problem,
  readEvidence,
  intake,
  primaryCommentId,
  initialExcludeCommentIds=[],
+ persistedSkips,
  maxBatchClaims=DEFAULT_MAX_BATCH_CLAIMS,
  jobStartMs,
  budgetMs,
@@ -136,6 +141,8 @@ export async function drainOpenClaimBatch({
  const outcomes=[];
  const batchIntake=intakeRunCache(intake);
  const skippedCommentIds=new Set();
+ const permanentSkips=persistedSkips?.permanentSkips instanceof Set?persistedSkips.permanentSkips:new Set();
+ const mutableSkips=persistedSkips?.mutableSkips instanceof Map?persistedSkips.mutableSkips:new Map();
  // Claims left for a later pass: pre-verification still running, or signed after such a claim.
  const waiting=new Map();
  let stopReason='batch-limit';
@@ -149,7 +156,7 @@ export async function drainOpenClaimBatch({
    break;
   }
 
-  const selected=await selectClaim({
+  const selected=await inScope(github,'select:scan',()=>selectClaim({
    github,
    problem,
    eventName:'schedule',
@@ -158,7 +165,9 @@ export async function drainOpenClaimBatch({
    intake:batchIntake,
    excludeCommentIds:waiting.size?new Set([...processedIds,...waiting.keys()]):processedIds,
    skipCommentIds:skippedCommentIds,
-  });
+   permanentSkips,
+   mutableSkips,
+  }));
   if(!selected){
    stopReason=waiting.size?'preverify-pending':'queue-empty';
    log.log(waiting.size
@@ -235,15 +244,45 @@ export const PIPELINE_MAX_DEPTH=3;
 const REJECTION_PREFIX_LIMIT=4;
 // Keep a margin for the live recheck and publication of a signed failure.
 const REJECTION_SETTLE_MARGIN_MS=30_000;
-// In the busiest queues an ordinary start or settlement costs about
-// 100-150 REST calls, sometimes more. Leave room for the open windows.
-export function githubReserveUntil(quota,depth,now){
+// Explicit GitHub core REST budget reserves so the worker settles all open windows
+// and exits cleanly instead of hitting 0/5000 and crashing with 403.
+export const SHUTDOWN_FLOOR=60;
+export const SETTLEMENT_RESERVE=140;
+export const START_RESERVE=50;
+export const SCAN_RESERVE=80;
+const GITHUB_BUDGET_WAIT_MAX_MS=10*60_000;
+const COMMENT_ROWS_TTL_MS=60_000;
+
+export function githubReserveUntil(quota,depth,now,{extra=START_RESERVE+SCAN_RESERVE}={}){
  if(quota?.resource!=='core'||!Number.isSafeInteger(quota.limit)||quota.limit<=0||
     !Number.isSafeInteger(quota.remaining)||quota.remaining<0||!Number.isSafeInteger(quota.reset))return 0;
  const until=quota.reset*1000+2000;
  if(until<=now||until-now>3602_000)return 0;
- const reserve=Math.min(Math.floor(quota.limit*0.6),200+150*depth);
+ const reserve=Math.min(Math.floor(quota.limit*0.6),SHUTDOWN_FLOOR+SETTLEMENT_RESERVE*Math.max(0,depth)+extra);
  return quota.remaining<=reserve?until:0;
+}
+
+export function effectiveParallelCapacity(quota,capacity,pendingCount=0,now=Date.now()){
+ if(quota?.resource!=='core'||!Number.isSafeInteger(quota.remaining)||quota.remaining<0)return capacity;
+ if(Number.isSafeInteger(quota.reset)&&quota.reset*1000+2000<=now)return capacity;
+ const affordable=Math.max(0,Math.floor((quota.remaining-SHUTDOWN_FLOOR-SETTLEMENT_RESERVE*Math.max(0,pendingCount))/(START_RESERVE+SETTLEMENT_RESERVE)));
+ return Math.min(capacity,affordable);
+}
+
+export function githubBudgetPaceWaitMs({quota,pendingCount=0,runningCount=0,now=Date.now()}={}){
+ if(quota?.resource!=='core'||!Number.isSafeInteger(quota.limit)||quota.limit<=0||
+    !Number.isSafeInteger(quota.remaining)||quota.remaining<0||!Number.isSafeInteger(quota.reset))return 0;
+ const WINDOW_MS=3600_000;
+ const HARD_RESERVE=SHUTDOWN_FLOOR+START_RESERVE;
+ const settlementReserved=SETTLEMENT_RESERVE*(Math.max(0,pendingCount)+Math.max(0,runningCount)+1);
+ const usable=Math.max(1,quota.limit-HARD_RESERVE);
+ const burstSlack=Math.min(250,Math.floor(usable*0.06));
+ const timeLeftMs=Math.max(0,quota.reset*1000+2000-now);
+ if(timeLeftMs<=0||timeLeftMs>WINDOW_MS+2000)return 0;
+ const targetMinRemaining=HARD_RESERVE+settlementReserved+usable*(timeLeftMs/WINDOW_MS)-burstSlack;
+ const deficit=targetMinRemaining-quota.remaining;
+ if(deficit>0&&timeLeftMs>0)return Math.ceil(deficit/(usable/WINDOW_MS));
+ return 0;
 }
 export const PIPELINE_MAX_CLAIMS=12;
 // Concurrent workers reserve settlement capacity separately from active
@@ -343,11 +382,23 @@ export function pipelineConflict(candidate,ahead,{reserveWallet=true}={}){
  * pre-verification. `rejected` marks a claim whose only result is the verifier's signed
  * rejection: the worker refuses it before anything is registered, so it opens no window.
  */
-export async function pipelineCandidateKeys({github,problem,selected,readEvidence,selectedAuthors,fetchPreverify=fetchVerifiedPreverifyArtifact}){
- const saved=await readEvidence(`reports/${selected.id}.json`);
+export async function pipelineCandidateKeys({github,problem,selected,readEvidence,selectedAuthors,drainCache,now=Date.now,fetchPreverify=fetchVerifiedPreverifyArtifact}){
+ let saved;
+ if(drainCache?.reports?.has(selected.id)){
+  const cached=drainCache.reports.get(selected.id);
+  saved=cached&&typeof cached==='object'&&Object.hasOwn(cached,'data')?cached.data:cached;
+ }else if(drainCache?.missingReports?.has(selected.id)){
+  saved=null;
+ }else{
+  saved=await readEvidence(`reports/${selected.id}.json`);
+  if(saved===null)drainCache?.missingReports?.set?.(selected.id,now());
+  else if(saved)drainCache?.reports?.set?.(selected.id,{data:saved,at:now()});
+ }
  let evidence=saved?.attestation?.evidence,authorId=evidence?.github_author_id,rejected=false;
  if(!evidence){
-  authorId=selectedAuthors?.get(selected)??(await github.pr(selected.claim.pr))?.user?.id;
+  const cachedPr=drainCache?.prMap?.get(selected.claim.pr);
+  const prObj=cachedPr?.pr??cachedPr;
+  authorId=selectedAuthors?.get(selected)??prObj?.user?.id??(await github.pr(selected.claim.pr))?.user?.id;
   const cached=await fetchPreverify({github,problem,candidate:selected,authorId,...(saved?{since:null}:{})});
   if(cached?.ok===true)evidence=cached.attestation?.evidence;
   // Only for a claim with nothing saved: a saved report has its own journal to resume.
@@ -393,6 +444,7 @@ export async function drainOpenClaimPipeline({
  intake,
  primaryCommentId,
  initialExcludeCommentIds=[],
+ persistedSkips,
  maxClaims,
  maxDepth,
  jobStartMs,
@@ -456,7 +508,9 @@ export async function drainOpenClaimPipeline({
  const startMs=Number.isFinite(jobStartMs)?jobStartMs:(Number.isFinite(envStart)&&envStart>0?envStart:now());
  const remaining=()=>effectiveBudgetMs-Math.max(0,now()-startMs);
  const long=longRun??pipelineLongRun(effectiveBudgetMs);
- const reserveUntil=depth=>long?githubReserveUntil(github?.coreQuota?.(),depth,now()):0;
+ const reserveUntil=(depth,extra=START_RESERVE+SETTLEMENT_RESERVE)=>githubReserveUntil(github?.coreQuota?.(),depth,now(),{extra});
+ const scanReserveUntil=depth=>githubReserveUntil(github?.coreQuota?.(),depth,now(),{extra:SCAN_RESERVE});
+ const startReserveUntil=depth=>githubReserveUntil(github?.coreQuota?.(),depth,now(),{extra:START_RESERVE});
  maxClaims??=pipelineMaxClaims(effectiveBudgetMs)*capacity;
  if(long)log.log(`Pipeline: long job, ${Math.round(effectiveBudgetMs/60_000)}m budget, up to ${maxClaims} claims; it waits up to ${Math.round(idleMs/60_000)}m for work before it ends.`);
 
@@ -470,7 +524,12 @@ export async function drainOpenClaimPipeline({
 
  const outcomes=[],batchIntake=intakeRunCache(intake);
  // held: comment id -> conflict keys of a claim this scan is holding back.
+ // permanentSkips & mutableSkips may be hoisted across restarts by the CLI entrypoint.
+ const permanentSkips=persistedSkips?.permanentSkips instanceof Set?persistedSkips.permanentSkips:new Set();
+ const mutableSkips=persistedSkips?.mutableSkips instanceof Map?persistedSkips.mutableSkips:new Map();
  const skipCommentIds=new Set(),skipResumableIds=new Set(),held=new Map();
+ const drainCache=createDrainCache();
+ const commentRowsCache=new Map();
  // Merge passes by window: how many this job made and when the last one began.
  const mergePasses=new Map(),reports=new Map();
  // Claims started beside open windows only because their signed result is a rejection.
@@ -488,14 +547,24 @@ export async function drainOpenClaimPipeline({
  // When each skip was first met at a refresh; a skip stays young for skipYoungMs after that.
  const skipMetAt=new Map();
  function refreshSkips(){
-  const all=now()-allSkipsSince>=skipFullMs;
-  for(const [kind,ids] of [['comment',skipCommentIds],['resumable',skipResumableIds]])for(const id of [...ids]){
-   const key=`${kind}:${id}`;
-   if(!skipMetAt.has(key))skipMetAt.set(key,now());
-   if(all||now()-skipMetAt.get(key)<skipYoungMs)ids.delete(id);
+  const currentNow=now();
+  const all=currentNow-allSkipsSince>=skipFullMs;
+  // Never clear permanentSkips. Only expire mutableSkips entries whose retryAt <= now.
+  for(const [id,entry] of [...mutableSkips]){
+   const retryAt=typeof entry==='number'?entry:entry?.retryAt;
+   if(!Number.isFinite(retryAt)||retryAt<=currentNow){
+    mutableSkips.delete(id);
+    if(!permanentSkips.has(id))skipCommentIds.delete(id);
+   }
   }
-  skipsSince=now();
-  if(all)allSkipsSince=now();
+  for(const [kind,ids] of [['comment',skipCommentIds],['resumable',skipResumableIds]])for(const id of [...ids]){
+   if(kind==='comment'&&(permanentSkips.has(id)||mutableSkips.has(id)))continue;
+   const key=`${kind}:${id}`;
+   if(!skipMetAt.has(key))skipMetAt.set(key,currentNow);
+   if(all||currentNow-skipMetAt.get(key)<skipYoungMs)ids.delete(id);
+  }
+  skipsSince=currentNow;
+  if(all)allSkipsSince=currentNow;
   // A claim that is asked about again must not get the cached answer that skipped it.
   batchIntake?.forgetMissing?.();
  }
@@ -511,8 +580,8 @@ export async function drainOpenClaimPipeline({
  // The long job's probes are advisory: one that fails, in any way, answers no.
  // 'open': the sweep can still take the claim. 'running': it has, and that run is going.
  const endReason=async()=>{try{const reason=await endEarly();return typeof reason==='string'&&reason?reason:null;}catch{return null;}};
- const scanReads={github,readEvidence,intake:batchIntake,selectClaim,planBuild,claimKeys,preverifyPending,awaitingPreverify,sweepCanTake};
- const scanState={held,started,skipCommentIds,skipResumableIds,rejectedStarts,sweepWaitLogged,log,
+ const scanReads={github,readEvidence,intake:batchIntake,selectClaim,planBuild,claimKeys,preverifyPending,awaitingPreverify,sweepCanTake,drainCache};
+ const scanState={held,started,skipCommentIds,skipResumableIds,permanentSkips,mutableSkips,rejectedStarts,sweepWaitLogged,log,
   stop(reason){starting=false;stopReason=reason;dropMemo();},holdsChanged:dropMemo};
 
  // One foreground operation owns settlement and recovery. Independently
@@ -523,8 +592,9 @@ export async function drainOpenClaimPipeline({
   if(!background)busy=true;
   const used=github?.usage?.();
   const studioBefore=studioUsage?.();
+  const scope=kind==='merge'?'step:merge':'step:start';
   try{
-   const result=await executeClaim(writer?{...call,writer}:call);
+   const result=await inScope(github,scope,()=>executeClaim(writer?{...call,writer}:call));
    if(call.isolatedRejection&&(result?.id!==item.id||result?.commentId!==item.commentId||result.status!=='invalid'))
     throw Error('Unconfirmed isolated rejection');
    outcomes.push({commentId:item.commentId,id:item.id,kind,status:result?.deferred?'deferred':result?.windowDeferred===true?'window-open':result?.status==='credit-pending'?'credit-pending':'completed'});
@@ -554,6 +624,14 @@ export async function drainOpenClaimPipeline({
     outcomes.push({commentId:item.commentId,id:item.id,kind,status:'claim-error',error:message});
    }
   }finally{
+   drainCache.missingReports.delete(item.id);
+   drainCache.reports.delete(item.id);
+   drainCache.branchHead=null;
+   commentRowsCache.clear();
+   if(kind==='merge'){
+    drainCache.upToDate=null;
+    drainCache.prMap.clear();
+   }
    if(!background)busy=false;
    const usage=github?.usage?.();
    if(used&&usage)log.log(githubUsageLine({kind,item,before:used,after:usage,now:now(),studioBefore,studioAfter:studioUsage?.()}));
@@ -562,6 +640,8 @@ export async function drainOpenClaimPipeline({
 
  function launch(selected,keys,call){
   const {id,commentId,createdAt}=selected;
+  drainCache.missingReports.delete(id);
+  drainCache.reports.delete(id);
   const parallelStart={id,commentId,createdAt,author:keys.author,wallet:keys.wallet,proof:keys.proof};
   const job={id,commentId,keys,pr:selected.claim.pr,active:true};
   running.set(id,job);
@@ -613,39 +693,65 @@ export async function drainOpenClaimPipeline({
  // In-flight claims come from the evidence index on every turn, never from memory, so a
  // pass that starts after a crash or a timeout resumes them exactly like its own.
  async function readFlight(){
-  const index=await readEvidence('index.json');
-  if(index&&!Array.isArray(index.entries))throw Error('Malformed evidence index');
-  const flight=[];
-  let resuming=false;
-  for(const entry of index?.entries||[]){
-   // A previous run can die between saving a registration intent and
-   // writing a provisional review. Recover such journals on the ordinary
-   // path. Old verification-only rows with no intent are harmless.
-   if(writer&&openIndexScope(entry,d)&&!running.has(entry.id)&&entry.needsResume===true){
-    if(['registration-pending','submitted','challenged'].includes(entry.status))resuming=true;
-    if(entry.status==='verifying'){
-     let cached=reports.get(entry.id);
-     if(!cached||cached.updatedAt!==entry.updatedAt||!Object.hasOwn(cached,'registered')){
-      const report=await readEvidence(`reports/${entry.id}.json`);
-      cached={updatedAt:entry.updatedAt,registered:!report||Boolean(report.transactions?.register)};
-      reports.set(entry.id,cached);
+  return inScope(github,'drain:flight',async()=>{
+   const index=await readEvidence('index.json');
+   if(index&&!Array.isArray(index.entries))throw Error('Malformed evidence index');
+   const flight=[];
+   let resuming=false;
+   for(const entry of index?.entries||[]){
+    // A previous run can die between saving a registration intent and
+    // writing a provisional review. Recover such journals on the ordinary
+    // path. Old verification-only rows with no intent are harmless.
+    if(writer&&openIndexScope(entry,d)&&!running.has(entry.id)&&entry.needsResume===true){
+     if(['registration-pending','submitted','challenged'].includes(entry.status))resuming=true;
+     if(entry.status==='verifying'){
+      let cached=reports.get(entry.id);
+      if(!cached||cached.updatedAt!==entry.updatedAt||!Object.hasOwn(cached,'registered')){
+       const report=await readEvidence(`reports/${entry.id}.json`);
+       drainCache.missingReports.delete(entry.id);
+       if(report)drainCache.reports.set(entry.id,{data:report,at:now()});
+       cached={updatedAt:entry.updatedAt,registered:!report||Boolean(report.transactions?.register)};
+       reports.set(entry.id,cached);
+      }
+      if(cached.registered)resuming=true;
      }
-     if(cached.registered)resuming=true;
     }
+    if(!openIndexScope(entry,d)||(entry.status!=='provisional'&&!(entry.status==='approved'&&Number.isFinite(entry.creditDueAt)))||entry.needsResume!==true||
+     !positiveId(entry.commentId)||typeof entry.id!=='string')continue;
+    let cached=reports.get(entry.id);
+    if(!cached||cached.updatedAt!==entry.updatedAt||!Object.hasOwn(cached,'claim')){
+     const report=await readEvidence(`reports/${entry.id}.json`);
+     drainCache.missingReports.delete(entry.id);
+     if(report)drainCache.reports.set(entry.id,{data:report,at:now()});
+     // A report save can land before its index update. A deferred registration has no merge pass.
+     const stopped=report?.id===entry.id&&report.commentId===entry.commentId&&(report.registrationPendingSince||report.operatorStop);
+     cached={updatedAt:entry.updatedAt,claim:stopped?null:inFlightClaim(entry,report,d)};
+     reports.set(entry.id,cached);
+    }
+    if(cached.claim)flight.push(cached.claim);
    }
-   if(!openIndexScope(entry,d)||(entry.status!=='provisional'&&!(entry.status==='approved'&&Number.isFinite(entry.creditDueAt)))||entry.needsResume!==true||
-    !positiveId(entry.commentId)||typeof entry.id!=='string')continue;
-   let cached=reports.get(entry.id);
-   if(!cached||cached.updatedAt!==entry.updatedAt||!Object.hasOwn(cached,'claim')){
-    const report=await readEvidence(`reports/${entry.id}.json`);
-    // A report save can land before its index update. A deferred registration has no merge pass.
-    const stopped=report?.id===entry.id&&report.commentId===entry.commentId&&(report.registrationPendingSince||report.operatorStop);
-    cached={updatedAt:entry.updatedAt,claim:stopped?null:inFlightClaim(entry,report,d)};
-    reports.set(entry.id,cached);
+   return {flight,index,resuming};
+  });
+ }
+
+ // Shared 60s-TTL comment-row lookup for non-inline PRs across nextStartable & nextRejection.
+ function sharedCommentsReader(listComments,speculative=false,probeBudget,stopProbe){
+  const cache=speculative?new Map():commentRowsCache;
+  return async(gh,item,pages,extra=false)=>{
+   if(extra)probeBudget?.();
+   if(Array.isArray(item?._inlineComments))return item._inlineComments;
+   const key=positiveId(item?.number)?item.number:item;
+   const cached=cache.get(key);
+   if(cached&&now()-cached.at<COMMENT_ROWS_TTL_MS)return cached.rows;
+   if(cached)cache.delete(key);
+   if(extra&&stopProbe)throw stopProbe;
+   const rows=await (listComments??pullRequestComments)(gh,item,pages);
+   if(Array.isArray(rows)){
+    if(cache.size>=64)cache.delete(cache.keys().next().value);
+    cache.set(key,{rows,at:now()});
    }
-   if(cached.claim)flight.push(cached.claim);
-  }
-  return {flight,index,resuming};
+   return rows;
+  };
  }
 
  // Next FIFO claim that can start now. A claim that conflicts with an in-flight one is
@@ -654,8 +760,11 @@ export async function drainOpenClaimPipeline({
  // Queue scans start by PR age, which can surface a newer signature needing Docker
  // ahead of an older ready signature. A bounded look behind it preserves signed order.
  async function nextStartable(flight,state,reads,speculative=false,checkBudget,deadline=Infinity){
-  const {held,started,skipCommentIds,skipResumableIds,rejectedStarts,sweepWaitLogged,log}=state;
-  const {github,readEvidence,intake,selectClaim,planBuild,claimKeys,preverifyPending,awaitingPreverify,sweepCanTake,listComments}=reads;
+  const {held,started,skipCommentIds,skipResumableIds,permanentSkips:statePermanentSkips,mutableSkips:stateMutableSkips,rejectedStarts,sweepWaitLogged,log}=state;
+  const {github,readEvidence,intake,selectClaim,planBuild,claimKeys,preverifyPending,awaitingPreverify,sweepCanTake,listComments,index:indexSnapshot}=reads;
+  const scanDrainCache=reads.drainCache??(speculative?createDrainCache():drainCache);
+  const turnExcludedCommentIds=new Set();
+  if(scanReserveUntil(flight.length))return null;
   // Fetch the queue listing once per bounded scan, including on a read-ahead
   // miss. Keep live PR and result checks per candidate. Only isolated
   // rejections may reuse this discovery.
@@ -669,7 +778,7 @@ export async function drainOpenClaimPipeline({
   };
   const sweepState=async selected=>{
    checkBudget?.();
-   try{const answer=await sweepCanTake(selected,readEvidence);return answer===true?'open':answer==='running'?'running':null;}catch{return null;}
+   try{const answer=await sweepCanTake(selected,readEvidence,indexSnapshot);return answer===true?'open':answer==='running'?'running':null;}catch{return null;}
   };
   const stillHeld=async keys=>keys.awaitingSweep?now()<sweepDeadlines.get(keys.commentId)&&await sweepState(keys.candidate)==='open'&&await preverifyPending(keys.candidate)!==true:
    keys.sweepRun?await sweepState(keys.candidate)==='running':awaitingPreverify(keys.candidate);
@@ -680,6 +789,7 @@ export async function drainOpenClaimPipeline({
   let resolved=false;
   for(const keys of held.values()){
    checkBudget?.();
+   if(scanReserveUntil(flight.length))return null;
    if(keys.preverifyPending&&!keys.behindHead&&!await stillHeld(keys)){resolved=true;break;}
   }
   if(resolved){
@@ -694,38 +804,30 @@ export async function drainOpenClaimPipeline({
   // settlements take time from this pass. Spend at most one rescan interval.
   let stopAt=deadline-PIPELINE_MERGE_ALLOWANCE_MS;
   const atReserve=()=>halted||!starting||writer?.stopped||now()>=stopAt||
-   remaining()<=startReserveMs||reserveUntil(flight.length+running.size)||
+   remaining()<=startReserveMs||reserveUntil(flight.length)||
    [...running.values()].some(job=>job.finished);
   const stopProbe=Error('Conflict probe reached its reserve');
+  const stopBudget=Error('Scan reached GitHub budget reserve');
+  const scanBudget=()=>{checkBudget?.();if(scanReserveUntil(flight.length))throw stopBudget;};
   const probeBudget=()=>{checkBudget?.();if(atReserve())throw stopProbe;};
-  // Large PRs lack inline comments. Keep their bounded REST pages on
-  // the same footing as inline comments, for this listing only. A new
-  // scan, including after any write, gets a new map. Do not retain a
-  // whole REST fallback or issue new comment GETs on the extra probes.
-  const commentRows=new Map();
-  const comments=async(gh,item,pages,extra=false)=>{
-   if(extra)probeBudget();
-   if(Array.isArray(item?._inlineComments))return item._inlineComments;
-   if(commentRows.has(item))return commentRows.get(item);
-   if(extra)throw stopProbe;
-   const rows=await (listComments??pullRequestComments)(gh,item,pages);
-   if(Array.isArray(rows)&&commentRows.size<16)commentRows.set(item,rows);
-   return rows;
-  };
+  const comments=sharedCommentsReader(listComments,speculative,probeBudget,stopProbe);
   const existingComments=(gh,item,pages)=>comments(gh,item,pages,true);
   // Docker barriers are local to this scan, so fresh evidence can clear them on the next one.
   for(let conflictHolds=0;conflictHolds<limit&&preverifyHolds().length+skippedDocker.size<MAX_PREVERIFY_WAITING;){
    checkBudget?.();
+   if(scanReserveUntil(flight.length))break;
    const extra=conflictHolds>=MAX_HOLDS_PER_SCAN;
    if(conflictHolds===MAX_HOLDS_PER_SCAN)stopAt=Math.min(stopAt,now()+PIPELINE_RESCAN_MS);
    if(extra&&(atReserve()||skippedDocker.size||[...held.values()].some(k=>!k.known||k.savedStatus||k.behindPreverify)))break;
    let selected;
    try{
     selected=await selectClaim({github,problem,eventName:'schedule',event:{},readEvidence,intake,listPulls,listComments:extra?existingComments:comments,selectedAuthors,
-     excludeCommentIds:new Set([...started,...flight.map(item=>item.commentId),...held.keys(),...skippedDocker]),skipCommentIds,skipResumableIds,
-     checkBudget:extra?probeBudget:checkBudget});
-   }catch(error){if(error===stopProbe)break;throw error;}
+     excludeCommentIds:new Set([...started,...flight.map(item=>item.commentId),...held.keys(),...skippedDocker,...turnExcludedCommentIds]),
+     skipCommentIds,skipResumableIds,permanentSkips:statePermanentSkips,mutableSkips:stateMutableSkips,turnExcludedCommentIds,drainCache:scanDrainCache,
+     checkBudget:extra?probeBudget:scanBudget});
+   }catch(error){if(error===stopProbe||error===stopBudget)break;throw error;}
    checkBudget?.();
+   if(scanReserveUntil(flight.length))break;
    if(extra&&atReserve())break;
    if(!selected||skippedDocker.has(selected.commentId))break;
    if(!positiveId(selected.commentId)||started.has(selected.commentId)){
@@ -738,9 +840,11 @@ export async function drainOpenClaimPipeline({
    // run ending in between has already uploaded its result.
    const running=!speculative&&await preverifyPending(selected);
    checkBudget?.();
+   if(scanReserveUntil(flight.length))break;
    if(extra&&atReserve())break;
-   const plan=await planBuild({github,problem,selected,readEvidence,isolatedRejections:true,selectedAuthors});
+   const plan=await planBuild({github,problem,selected,readEvidence,isolatedRejections:true,selectedAuthors,drainCache:scanDrainCache});
    checkBudget?.();
+   if(scanReserveUntil(flight.length))break;
    if(extra&&atReserve())break;
    if(needsDockerPlan(plan)){
     // A real pre-verification hold drops the memo. Leave the live sweep
@@ -790,8 +894,9 @@ export async function drainOpenClaimPipeline({
    // A claim never passes an earlier-signed claim whose pre-verification is still running.
    const ahead=[...held.values()].find(item=>item.preverifyPending&&!signedBefore(selected,item));
    if(!writer&&!flight.length&&!ahead&&!behindDocker)return {selected};
-   const keys=await claimKeys({github,problem,selected,readEvidence,selectedAuthors});
+   const keys=await claimKeys({github,problem,selected,readEvidence,selectedAuthors,drainCache:scanDrainCache});
    checkBudget?.();
+   if(scanReserveUntil(flight.length))break;
    if(extra&&atReserve())break;
    if(!flight.length&&!ahead&&!behindDocker&&keys.savedStatus==='credited')return {selected};
    // The verifier already signed a rejection for this claim. Refusing it is one short
@@ -819,17 +924,20 @@ export async function drainOpenClaimPipeline({
   return needsDocker?{needsDocker}:null;
  }
 
- // The listing contains untrusted hints (including inline comments). Re-read
- // selection and eligibility without sharing any skips, holds or funding with
- // the next ordinary scan. Stop at the first possible pass or recovery.
+ // The listing contains untrusted hints (including inline comments). Share
+ // ruled-out skip sets and 60s comment-row cache with nextStartable.
+ // Stop at the first possible pass or recovery.
  async function nextRejection(flight,prefix,checkBudget,readEvidence){
+  if(scanReserveUntil(flight.length))return;
   const selectedAuthors=new WeakMap();
+  const turnExcludedCommentIds=new Set();
+  const comments=sharedCommentsReader(undefined,false);
   const selected=await selectClaim({github,problem,eventName:'schedule',event:{},readEvidence,intake,selectedAuthors,
-   listPulls:()=>prefix.listing,excludeCommentIds:new Set([...started,...flight.map(i=>i.commentId),...held.keys()]),
-   skipCommentIds:new Set(skipCommentIds),skipResumableIds:new Set(skipResumableIds),checkBudget});
+   listPulls:()=>prefix.listing,listComments:comments,excludeCommentIds:new Set([...started,...flight.map(i=>i.commentId),...held.keys()]),
+   skipCommentIds,skipResumableIds,permanentSkips,mutableSkips,turnExcludedCommentIds,drainCache,checkBudget});
   checkBudget?.();
   if(!positiveId(selected?.commentId)||started.has(selected.commentId)||selected.retryHash||selected.recoveryOnly)return;
-  const plan=await planBuild({github,problem,selected,readEvidence,isolatedRejections:true,selectedAuthors});
+  const plan=await planBuild({github,problem,selected,readEvidence,isolatedRejections:true,selectedAuthors,drainCache});
   if(plan?.isolatedRejection===true&&!needsDockerPlan(plan))
    return {selected,discovery:{...prefix,count:prefix.count+1}};
  }
@@ -881,7 +989,7 @@ export async function drainOpenClaimPipeline({
   function candidateRead(kind,fn,keep){
    return args=>{
     const item=args.selected;
-    if(item.id===stepped.id||intakeSince(problem)!==null)return fn(args);
+    if(item.id===stepped.id)return fn(args);
     const load=()=>fn({...args,readVerified:ahead?read:readVerified});
     if(refresh||indexed.has(item.id))return load();
     return read(`${kind}:${item.id}:${item.commentId}:${Boolean(item.recoveryOnly)}`,load,keep);
@@ -930,17 +1038,18 @@ export async function drainOpenClaimPipeline({
   const settlementEnded=Symbol('settlement ended');
   cache.checkReserve=()=>{
    if(resume&&!resume.active)throw settlementEnded;
-   if(reserveUntil(cache.reserveDepth)||(resume&&(writer.stopped||now()>=resume.until||remaining()<=startReserveMs)))
+   if(scanReserveUntil(cache.reserveDepth)||(resume&&(writer.stopped||now()>=resume.until||remaining()<=startReserveMs)))
     cache.drop();
    cache.check();
   };
   cache.stepped=item;
   const state={held:new Map(held),started:new Set(started),skipCommentIds:new Set(skipCommentIds),skipResumableIds:new Set(skipResumableIds),
+   permanentSkips:new Set(permanentSkips),mutableSkips:new Map(mutableSkips),
    rejectedStarts:new Set(),sweepWaitLogged:new Set(sweepWaitLogged),log:quiet,stop(){},holdsChanged(){}};
   if(flight.map(f=>f.id).sort().join(',')!==scannedFlight)state.held.clear();
   // Setup is inside the task as well: an unavailable reader must not fail the step.
   void Promise.resolve().then(async()=>{
-   const reads=memoReads(cache,true,item);
+   const reads={...memoReads(cache,true,item),drainCache:createDrainCache()};
    if(resume){
     // Confirm publication through the bounded read-only client. The normal
     // foreground read still owns recovery and releasing every reservation.
@@ -1087,35 +1196,42 @@ export async function drainOpenClaimPipeline({
    starting=false;stopReason='time-budget';
    log.log(`Pipeline stops starting claims: ${Math.floor(remaining()/60_000)}m of job budget left (<= ${Math.ceil(startReserveMs/60_000)}m reserve).`);
   }
-  // Settle due work above even with a small balance. When waiting for
-  // capacity, wake for the next window first. Re-read the journal and
-  // reselect after waking instead of executing a stale candidate.
-  const resetAt=starting&&reserveUntil(pending.length+2*running.size);
+  // Settle due work above even with a small balance. When the reserve is reached,
+  // stop starting new claims, join running starts, settle all open windows via
+  // Phase 1, and exit cleanly (stopReason = 'github-budget', exit 0) if the reset
+  // is > 10m away or exceeds the job budget.
+  const resetAt=starting&&reserveUntil(pending.length+running.size);
   if(resetAt){
    fullHints=undefined;
    rejectionPrefix=undefined;
    dropMemo();
-   if(running.size){await waitForProgress(pending);continue;}
-   const wakeAt=Math.min(resetAt,...pending.map(item=>item.dueAt));
-   const pause=Math.max(250,wakeAt-now());
-   if(remaining()<pause+(pending.length?PIPELINE_MERGE_ALLOWANCE_MS:startReserveMs)){
-    stopReason='time-budget';
-    log.log('Pipeline: insufficient time to wait for GitHub quota. The next worker resumes from evidence.');
-    break;
+   const waitUntilReset=Math.max(0,resetAt-now());
+   const withinJobBudget=remaining()>=waitUntilReset+(pending.length?PIPELINE_MERGE_ALLOWANCE_MS:startReserveMs);
+   const canWaitReset=long&&waitUntilReset<=GITHUB_BUDGET_WAIT_MAX_MS&&withinJobBudget;
+   if(!canWaitReset){
+    starting=false;
+    stopReason=!withinJobBudget&&!pending.length&&!running.size?'time-budget':'github-budget';
+    log.log(`Pipeline stops starting claims (${stopReason}): reserving GitHub requests for ${pending.length} open window(s) and ${running.size} running start(s) (reset in ${Math.ceil(waitUntilReset/60_000)}m).`);
+   }else{
+    if(running.size){await waitForProgress(pending);continue;}
+    const wakeAt=Math.min(resetAt,...pending.map(item=>item.dueAt));
+    const pause=Math.max(250,Math.min(wakeAt-now(),60_000));
+    log.log(`Pipeline: reserving GitHub requests for ${pending.length} open window(s), waiting ${Math.ceil(pause/1000)}s.`);
+    await wait(pause);
+    lastScanAt=-Infinity;
+    continue;
    }
-   log.log(`Pipeline: reserving GitHub requests for ${pending.length} open window(s), waiting ${Math.ceil(pause/1000)}s.`);
-   await wait(pause);
-   lastScanAt=-Infinity;
-   continue;
   }
   const signature=flight.map(item=>item.id).sort().join(',');
   if(signature!==scannedFlight){
    rejectionPrefix=undefined;
    if(waitingOnPreverify())dropMemo();
    held.clear();
+   commentRowsCache.clear();
   }
   if(!starting)dropMemo();
-  const canStart=starting&&!settlementFull&&running.size<capacity&&depth<maxDepth;
+  const budgetCapacity=effectiveParallelCapacity(github?.coreQuota?.(),capacity,pending.length,now());
+  const canStart=starting&&!settlementFull&&running.size<budgetCapacity&&depth<maxDepth;
   // A full flight cannot admit another review. The previous scan can
   // still point us at isolated signed failures that need no transaction.
   // Spend no extra queue pages here. Never use these hints for admission.
@@ -1135,6 +1251,31 @@ export async function drainOpenClaimPipeline({
   // An idle long job looks again less often than a job that waits beside open windows.
   const scanEveryMs=long&&!pending.length?Math.max(rescanMs,idlePollMs):rescanMs;
   if(failureOnly||(canStart&&(signature!==scannedFlight||now()-lastScanAt>=scanEveryMs||now()>=nextSweepCheck()))){
+   // Pace new starts/scans to the hourly GitHub budget; never delay Phase 1 due settlements.
+   const paceWaitMs=!failureOnly&&canStart?githubBudgetPaceWaitMs({
+    quota:github?.coreQuota?.(),pendingCount:pending.length,runningCount:running.size,now:now(),
+   }):0;
+   if(paceWaitMs>0){
+    fullHints=undefined;
+    rejectionPrefix=undefined;
+    dropMemo();
+    const quota=github?.coreQuota?.();
+    const paceResetAt=Number.isSafeInteger(quota?.reset)?quota.reset*1000+2000:Infinity;
+    const targetWakeAt=Math.min(paceResetAt,now()+paceWaitMs);
+    const earliestDueAt=pending.length?Math.min(...pending.map(item=>item.dueAt)):Infinity;
+    if(!pending.length&&!running.size&&remaining()<Math.max(0,targetWakeAt-now())+startReserveMs){
+     starting=false;stopReason='github-budget';
+     log.log(`Pipeline stops starting claims (github-budget): pacing wait (${Math.ceil(paceWaitMs/1000)}s) exceeds remaining job budget.`);
+     continue;
+    }
+    if(running.size){await waitForProgress(pending);continue;}
+    const wakeAt=Math.min(earliestDueAt,targetWakeAt);
+    const pause=Math.max(250,Math.min(wakeAt-now(),60_000));
+    log.log(`Pipeline: pacing starts to hourly GitHub budget, waiting ${Math.ceil(pause/1000)}s.`);
+    await wait(pause);
+    lastScanAt=-Infinity;
+    continue;
+   }
    if(long&&now()-skipsSince>=skipRefreshMs)refreshSkips();
    const cache=memo;
    const prefix=rejectionPrefix;
@@ -1148,11 +1289,11 @@ export async function drainOpenClaimPipeline({
    // Each foreground turn has just read its own index under the writer
    // lock. Share that snapshot with the selectors and sweep probes for
    // this scan only. Reports stay live, and every step starts a new turn.
-   const foreground={...scanReads,readEvidence:async file=>file==='index.json'?index:readEvidence(file)};
+   const foreground={...scanReads,index,readEvidence:async file=>file==='index.json'?index:readEvidence(file)};
    let choice;
    try{
-    choice=prefix?await nextRejection(flight,prefix,checkBudget,foreground.readEvidence):
-     await nextStartable(flight,scanState,cache?.active?memoReads(cache,false,cache.stepped,foreground):foreground,false,checkBudget,deadline);
+    choice=await inScope(github,'select:scan',()=>prefix?nextRejection(flight,prefix,checkBudget,foreground.readEvidence):
+     nextStartable(flight,scanState,cache?.active?memoReads(cache,false,cache.stepped,foreground):foreground,false,checkBudget,deadline));
     checkBudget?.();
    }catch(error){
     if(error!==dueNow)throw error;
@@ -1169,7 +1310,7 @@ export async function drainOpenClaimPipeline({
    }
    // A scan can itself spend the reserve. Discard its selection (including
    // a possible artifact miss) before opening a window or yielding to Docker.
-   if(reserveUntil(pending.length+2*running.size)){
+   if(reserveUntil(pending.length+running.size)){
     if(choice?.selected)rejectedStarts.delete(choice.selected.commentId);
     lastScanAt=-Infinity;
     continue;
@@ -1188,6 +1329,14 @@ export async function drainOpenClaimPipeline({
    if(choice?.selected){
     const {selected,keys}=choice;
     if(halted||writer?.stopped||!starting||remaining()<=startReserveMs)continue;
+    // Gate right before launch() / step('start') against reserve and hourly pace.
+    if(startReserveUntil(pending.length+running.size)||
+       (!choice.discovery&&!rejectedStarts.has(selected.commentId)&&!releaseOnlyClaim(selected)&&
+        githubBudgetPaceWaitMs({quota:github?.coreQuota?.(),pendingCount:pending.length,runningCount:running.size,now:now()})>0)){
+     rejectedStarts.delete(selected.commentId);
+     lastScanAt=-Infinity;
+     continue;
+    }
     // A duplicate may have completed during selection. Read its final
     // journal before starting another claim, even an independent one.
     if([...running.values()].some(job=>job.rejection)){
@@ -1274,9 +1423,16 @@ export async function drainOpenClaimPipeline({
     continue;
    }
    stopReason??=waitingClaims?'preverify-pending':'queue-empty';
+   if(stopReason==='github-budget'&&reconcile&&!writer?.stopped&&!running.size){
+    log.log('Pipeline: running final account reconciliation before clean GitHub-budget exit.');
+    try{await reconcile();}
+    catch(error){log.warn(`Final account reconciliation failed: ${safeError(error)}`);}
+   }
    log.log(waitingClaims
     ?`Pipeline complete: no open window; ${waitingClaims} claim(s) held for pre-verification.`
-    :'Pipeline complete: no open window and no startable claim.');
+    :stopReason==='github-budget'
+     ?'Pipeline complete: all open windows settled; exiting cleanly before GitHub budget exhaustion.'
+     :'Pipeline complete: no open window and no startable claim.');
    break;
   }
   const earliest=Math.min(...toSettle.map(item=>item.dueAt));
@@ -1294,6 +1450,7 @@ export async function drainOpenClaimPipeline({
   dropMemo();
   await Promise.all([...running.values()].map(job=>job.done));
   if(github?.requestCounts)log.log('Pipeline GitHub client totals (REST by category, GraphQL calls and cache hits): '+JSON.stringify(github.requestCounts()));
+  if(typeof github?.siteCounts==='function')log.log('Pipeline GitHub call-site totals: '+JSON.stringify(github.siteCounts()));
  }
  if(fatalStart)throw fatalStart;
  return {outcomes,processedIds:[...started],stopReason:stopReason??'queue-empty'};
@@ -1331,13 +1488,13 @@ export async function claimPreverifyState({github,id,now=Date.now}){
  * owns), and no result and no earlier sweep exist for it. 'running' when a sweep has taken
  * it and that run is still going. Anything else, and unreadable state, is false.
  */
-export async function sweepCanTakeClaim({github,selected,readEvidence,env=process.env,state=claimPreverifyState}){
+export async function sweepCanTakeClaim({github,selected,readEvidence,index,env=process.env,state=claimPreverifyState}){
  // `schedule` keeps only the scheduled sweep, which GitHub starts a few times a day.
  if(['0','off','false','schedule'].includes(String(env.OPEN_PREVERIFY_SWEEP??'').toLowerCase()))return false;
  try{
-  const index=await readEvidence('index.json');
-  if(index&&!Array.isArray(index.entries))return false;
-  if((index?.entries||[]).some(entry=>entry?.id===selected.id))return false;
+  const currentIndex=index!==undefined?index:await readEvidence('index.json');
+  if(currentIndex&&!Array.isArray(currentIndex.entries))return false;
+  if((currentIndex?.entries||[]).some(entry=>entry?.id===selected.id))return false;
   const known=await state({github,id:selected.id});
   if(!known||known.verified.has(selected.id))return false;
   if(known.attempted.has(selected.id))return known.running?.has(selected.id)?'running':false;
@@ -1402,26 +1559,36 @@ export function drainClaimExecutor(options,execute=executeOpenClaim){
 }
 
 // The build plan and conflict keys can share a signed result for this pass.
-export function createDrainPreverifyCache(fetchArtifact=fetchVerifiedPreverifyArtifact){
+export function createDrainPreverifyCache(fetchArtifact=fetchVerifiedPreverifyArtifact,{now=Date.now,waitTtlMs=40_000}={}){
  const preverified=new Map();
+ const isVerifiedResult=result=>Boolean(result)&&(result.ok===true||result.ok===false);
  return (args,readVerified)=>{
-  // A recheck can publish a replacement under the same name during this drain.
-  if(intakeSince(args.problem)!==null)return fetchArtifact(args);
   // A repost has the same claim ID, but the signature binds the original comment.
   const {id,commentId,createdAt}=args.candidate;
-  const key=`${id}:${args.authorId}:${commentId}:${createdAt}`;
-  if(readVerified)return readVerified(`verified:${key}`,()=>fetchArtifact(args),Boolean);
-  if(!preverified.has(key)){
-   // Only a result is kept: a claim whose pre-verification lands during the pass must be seen.
-   const fetched=fetchArtifact(args);
-   preverified.set(key,fetched);
-   fetched.then(result=>{if(!result&&preverified.get(key)===fetched)preverified.delete(key);},()=>preverified.delete(key));
-  }
-  return preverified.get(key);
+  const hasSince=args.since!==null&&intakeSince(args.problem)!==null;
+  const sinceKey=args.since===null?'nosince':String(intakeSince(args.problem)??'none');
+  const key=`${id}:${args.authorId}:${commentId}:${createdAt}:${sinceKey}`;
+  if(readVerified&&!hasSince)return readVerified(`verified:${key}`,()=>fetchArtifact(args),isVerifiedResult);
+  const entry=preverified.get(key);
+  if(entry&&now()<entry.expiresAt)return entry.promise;
+  if(entry)preverified.delete(key);
+  // Keep verified results when no intake cutoff is active, cache WAIT_FOR_PREVERIFY briefly
+  // (30-45s) even with OPEN_INTAKE_SINCE so sub-scans don't re-hit Actions, and drop
+  // misses/cutoff-bound results so newer post-cutoff artifacts are observed immediately.
+  const fetched=fetchArtifact(args);
+  const record={promise:fetched,expiresAt:Infinity};
+  preverified.set(key,record);
+  fetched.then(result=>{
+   if(preverified.get(key)!==record)return;
+   if(isVerifiedResult(result)&&!hasSince){record.expiresAt=Infinity;return;}
+   if(result===WAIT_FOR_PREVERIFY){record.expiresAt=now()+waitTtlMs;return;}
+   preverified.delete(key);
+  },()=>{if(preverified.get(key)===record)preverified.delete(key);});
+  return fetched;
  };
 }
 
-async function main(){
+async function main({persistedSkips}={}){
  const loaded=loadWorkflowOpenProblem(process.env),d=loaded.deployment;
  verifyOpenCheckout(loaded,PROTOCOL_ROOT);
  const pipeline=d.protocolVersion===6&&openPipelineEnabled(process.env);
@@ -1482,6 +1649,7 @@ async function main(){
   readEvidence,
   intake,
   readAhead,readAheadReads,
+  persistedSkips,
   primaryCommentId:hasPrimary?Number(primaryRaw):undefined,
   env:drainEnvironment({env:process.env,pipeline,problem:loaded}),
   selectClaim:limited(args=>recoverResearchOperation(()=>selectOpenClaim({...args,trace:{phase:'foreground'}}))),
@@ -1490,7 +1658,7 @@ async function main(){
   preverifyPending:limited(preverifyPending),
   awaitingPreverify:limited(awaitingPreverify),
   // With the wait for pre-verification off, the job cannot see a sweep's run either.
-  sweepCanTake:limited(preverifyWaitEnabled(process.env)?(selected,readEvidence)=>sweepCanTakeClaim({github,selected,readEvidence,env:process.env}):async()=>false),
+  sweepCanTake:limited(preverifyWaitEnabled(process.env)?(selected,readEvidence,index)=>sweepCanTakeClaim({github,selected,readEvidence,index,env:process.env}):async()=>false),
   endEarly:limited(async()=>await trackConfigChanged({github,branch:loaded.descriptor?.configBranch,tree:configTree})?'config-changed':
    await federationWaiting({github,since:jobStart})?'federation-waiting':null),
   reconcile:longJob?limited(()=>reconcileAccounts()):undefined,
@@ -1502,7 +1670,8 @@ async function main(){
 }
 
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
- recoverExecutorOperation(main,{batch:true}).catch(error=>{
+ const persistedSkips={permanentSkips:new Set(),mutableSkips:new Map()};
+ recoverExecutorOperation(()=>main({persistedSkips}),{batch:true}).catch(error=>{
   console.error(safeError(error));
   process.exitCode=1;
  });

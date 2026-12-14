@@ -264,13 +264,42 @@ export async function fetchVerifiedPreverifyArtifact({github,problem,candidate,a
  return null;
 }
 
+const PREVERIFY_WAIT_MEMO_MAX=512;
+const PREVERIFY_WAIT_MAX_TTL_MS=45_000;
+let preverifyWaitCaches=new WeakMap();
+export function clearPreverifyCaches(){preverifyWaitCaches=new WeakMap();}
+function waitCacheFor(github){
+ if(!github||typeof github!=='object')return null;
+ let map=preverifyWaitCaches.get(github);
+ if(!map){map=new Map();preverifyWaitCaches.set(github,map);}
+ return map;
+}
+
 // Check before creating a worker report. Undefined preserves the ordinary cache
 // lookup for an existing report or a track without a cutoff.
-export async function preverifyBeforeStart({savedReport,env,github,problem,candidate,authorId}){
+export async function preverifyBeforeStart({savedReport,env,github,problem,candidate,authorId,ttlMs=0,now=Date.now}){
  const since=intakeSince(problem,env);
- if(!savedReport&&since!==null)
-  return fetchVerifiedPreverifyArtifact({github,problem,candidate,authorId,since,
+ if(!savedReport&&since!==null){
+  const boundedTtl=Number.isFinite(ttlMs)&&ttlMs>0?Math.min(ttlMs,PREVERIFY_WAIT_MAX_TTL_MS):0;
+  const cache=boundedTtl>0?waitCacheFor(github):null;
+  const key=cache&&`${github.repository??''}:${candidate?.id??''}:${candidate?.claim?.head??''}:${candidate?.commentId??''}:${since}`;
+  if(cache&&cache.has(key)){
+   if(now()<cache.get(key))return WAIT_FOR_PREVERIFY;
+   cache.delete(key);
+  }
+  const result=await fetchVerifiedPreverifyArtifact({github,problem,candidate,authorId,since,
    staleResult:WAIT_FOR_PREVERIFY,unavailableResult:WAIT_FOR_PREVERIFY});
+  if(cache){
+   if(result===WAIT_FOR_PREVERIFY){
+    if(cache.has(key))cache.delete(key);
+    else if(cache.size>=PREVERIFY_WAIT_MEMO_MAX)cache.delete(cache.keys().next().value);
+    cache.set(key,now()+boundedTtl);
+   }else{
+    cache.delete(key);
+   }
+  }
+  return result;
+ }
 }
 
 export const PREVERIFY_WORKFLOW_FILE='preverify.yml';
@@ -351,7 +380,7 @@ export async function sweepMarkers({github,runs,now=Date.now,maxAgeMs=PREVERIFY_
  * `ttlMs`, and so are the markers of the sweeps that are running; a pull request's
  * author is read once.
  */
-export function preverifyPendingReader({github,ttlMs=25_000,now=Date.now,list=listPreverifyInFlight,markers=sweepMarkers,ignoreIssueComments=false}){
+export function preverifyPendingReader({github,ttlMs=45_000,now=Date.now,list=listPreverifyInFlight,markers=sweepMarkers,ignoreIssueComments=false}){
  let readAt=-Infinity,inFlight=null,taken=null;
  const authors=new Map(),jobStarts=new Map();
  // Only a matching old workflow needs a job read. The start of a given
@@ -409,11 +438,32 @@ export function preverifyPendingReader({github,ttlMs=25_000,now=Date.now,list=li
  * is still going and no result is uploaded), false when
  * it has to be judged again. One artifact listing at most.
  */
-export function preverifyHoldProbe({github,pending,listArtifacts=listPreverifyArtifacts}){
+export function preverifyHoldProbe({github,pending,listArtifacts=listPreverifyArtifacts,ttlMs=0,now=Date.now}){
+ const boundedTtl=Number.isFinite(ttlMs)&&ttlMs>0?Math.min(ttlMs,PREVERIFY_WAIT_MAX_TTL_MS):0;
+ const heldUntil=new Map();
  return async function stillHeld(candidate){
   const running=await pending(candidate);
   // An unreadable run list forces a fresh plan, including signed result verification.
-  if(running!==true)return false;
-  return !(await listArtifacts({github,id:candidate.id})).length;
+  if(running!==true){
+   if(candidate?.id)heldUntil.delete(candidate.id);
+   return false;
+  }
+  if(boundedTtl>0&&candidate?.id){
+   const expiry=heldUntil.get(candidate.id);
+   if(expiry!==undefined){
+    if(now()<expiry)return true;
+    heldUntil.delete(candidate.id);
+   }
+  }
+  const listed=await listArtifacts({github,id:candidate.id});
+  if(listed.length){
+   if(candidate?.id)heldUntil.delete(candidate.id);
+   return false;
+  }
+  if(boundedTtl>0&&candidate?.id){
+   if(heldUntil.size>=PREVERIFY_WAIT_MEMO_MAX)heldUntil.delete(heldUntil.keys().next().value);
+   heldUntil.set(candidate.id,now()+boundedTtl);
+  }
+  return true;
  };
 }
