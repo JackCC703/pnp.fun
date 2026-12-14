@@ -686,13 +686,17 @@ export async function drainOpenClaimPipeline({
    return {selected,discovery:{...prefix,count:prefix.count+1}};
  }
 
- // The foreground view only consumes entries from this step. The speculative view
+ // The foreground view only consumes entries for the next scan. The speculative view
  // can publish reads, but cannot call the executor or alter the sets used for admission.
  function memoReads(cache,ahead,stepped){
   const client=readOnlyQueueGitHub(github,ahead?cache.check:undefined);
+  // Across multiple writes, reuse only discovery and signed artifacts keyed by
+  // claim, author and comment. Read mutable state again, including PRs, report
+  // absence, build plans and conflict keys. No selection is ever cached.
+  const refresh=!ahead&&cache.crossedStep;
   const read=(key,load,keep)=>cache.read(key,load,{ahead,keep});
   const steppedPR=stepped.claim?.pr??stepped.pr;
-  const view=Object.freeze({...client,pr:n=>n===steppedPR?client.pr(n):read(`pr:${n}`,()=>client.pr(n))});
+  const view=Object.freeze({...client,pr:n=>refresh||n===steppedPR?client.pr(n):read(`pr:${n}`,()=>client.pr(n))});
   const base=ahead?(readAheadReads?.(view)??{...scanReads,intake}):scanReads;
   // Keep speculative funding out of the intake cache passed to the executor.
   const scanIntake=ahead&&base.intake?{
@@ -709,7 +713,7 @@ export async function drainOpenClaimPipeline({
     return index;
    }
    const id=file.slice('reports/'.length,-'.json'.length);
-   if(id===stepped.id||indexed.has(id))return base.readEvidence(file);
+   if(refresh||id===stepped.id||indexed.has(id))return base.readEvidence(file);
    return read(file,()=>base.readEvidence(file),result=>result===null);
   }
   // A foreground miss is private to this scan. Share a verified result
@@ -727,7 +731,7 @@ export async function drainOpenClaimPipeline({
     const item=args.selected;
     if(item.id===stepped.id)return fn(args);
     const load=()=>fn({...args,readVerified:ahead?read:readVerified});
-    if(indexed.has(item.id))return load();
+    if(refresh||indexed.has(item.id))return load();
     return read(`${kind}:${item.id}:${item.commentId}:${Boolean(item.recoveryOnly)}`,load,keep);
    };
   }
@@ -740,12 +744,23 @@ export async function drainOpenClaimPipeline({
   };
  }
  const quiet={log(){},warn(){}};
- function beginReadAhead(item,flight,depth){
+ function beginReadAhead(item,flight,depth,settling=false){
+  if(!readAhead||!starting||stopReason||startedCount>=maxClaims||remaining()<=startReserveMs||
+     waitingOnPreverify()||reserveUntil(depth))return dropMemo();
+  // A full pipeline blocks admission, but can prepare the next scan if a
+  // settlement is near. Keep strict branches on one window and one step.
+  const since=now();
+  if(depth>=maxDepth&&(maxDepth===1||!flight.some(f=>f.dueAt<=since+PIPELINE_MERGE_ALLOWANCE_MS)))return dropMemo();
+  // Share one scan across consecutive settlements, leaving a merge allowance
+  // before the five-minute read expiry. All entries retain their original age.
+  if(settling&&memo?.active&&since-memo.since<PIPELINE_MERGE_ALLOWANCE_MS){
+   memo.crossedStep=true;
+   return;
+  }
   dropMemo();
-  if(reserveUntil(depth))return;
-  if(!readAhead||!starting||stopReason||startedCount>=maxClaims||remaining()<=startReserveMs||depth>=maxDepth||waitingOnPreverify())return;
-  const cache=stepReadMemo({since:now(),now,limitMs:readAheadLimitMs,onTimeout:()=>log.warn('Pipeline: read-ahead failed: step time limit reached.'),onUse:()=>log.log('Pipeline: used read-ahead.')});
+  const cache=stepReadMemo({since,now,limitMs:readAheadLimitMs,onTimeout:()=>log.warn('Pipeline: read-ahead failed: step time limit reached.'),onUse:()=>log.log('Pipeline: used read-ahead.')});
   memo=cache;
+  cache.since=since;
   cache.stepped=item;
   const state={held:new Map(held),started:new Set(started),skipCommentIds:new Set(skipCommentIds),skipResumableIds:new Set(skipResumableIds),
    rejectedStarts:new Set(),sweepWaitLogged:new Set(sweepWaitLogged),log:quiet,stop(){},holdsChanged(){}};
@@ -814,7 +829,7 @@ export async function drainOpenClaimPipeline({
    mergePasses.set(passKey(due),{count:(mergePasses.get(passKey(due))?.count||0)+1,at:now()});
    log.log(due.creditPending?`Pipeline: settling merge confirmation for claim ${due.commentId} (${due.id}).`:
     `Pipeline: window closed for claim ${due.commentId} (${due.id}); merging or finalizing.`);
-   if(readAhead&&!reserveUntil(pending.length)&&!pending.some(other=>other!==due&&other.dueAt<=now()))beginReadAhead(due,flight,depth-1);
+   if(readAhead&&!reserveUntil(pending.length))beginReadAhead(due,flight,depth-1,true);
    else dropMemo();
    await step('merge',due,{commentId:due.commentId,...(batchIntake?{intake:batchIntake}:{})});
    // Defensive: no idle time is counted while a window is open, so this is already zero.

@@ -1750,13 +1750,75 @@ test('a speculative hold is private even when the real step leaves the flight un
  assert.ok(!log.some(s=>s.includes('holds claim')));
 });
 
-test('a step that fills the last depth slot starts no speculative scan',async()=>{
+test('a strict single-slot worker prepares only while merging',async()=>{
  const w=world([{},{}]),steps=[],tasks=[];
  await drainOpenClaimPipeline({...w.options,maxClaims:2,maxDepth:1,readAhead:true,
   executeClaim:async args=>{steps.push(args.candidate?'start':'merge');await new Promise(r=>setImmediate(r));return w.options.executeClaim(args);},
   readAheadReads:()=>{tasks.push(steps.at(-1));return {...w.options,preverifyPending:async()=>false};}});
  assert.deepEqual(steps,['start','merge','start','merge']);
  assert.deepEqual(tasks,['merge']);
+});
+
+// Two older windows expire while the third review is running. The fourth
+// claim competes with the third, but the fifth can start after settlement.
+test('one bounded scan covers a full pipeline and consecutive settlements without admitting stale work',async()=>{
+ const w=world([{mergeMs:30_000},{mergeMs:30_000},{reviewMs:MIN},{author:3},{},{}],
+  {inFlight:[[0,10_000],[1,15_000]]});
+ const listings=[],scans=[],plans=[],downloads=[],prs=[];
+ let phase='initial';
+ const github={pr(n){return this.request('/pulls/'+n);},request:async path=>{
+  if(path.startsWith('/pulls?')){listings.push(phase);return [];}
+  prs.push([phase,path]);return {number:104};
+ }};
+ const result=await drainOpenClaimPipeline({...w.options,github,readAhead:true,maxClaims:2,
+  selectClaim:async args=>{
+   const next=await w.options.selectClaim(args);
+   if(next?.id!=='c3')await args.listPulls(args.github,'research',5);
+   if(next?.id==='c5')await args.github.pr(104);
+   return next;
+  },
+  planBuild:async args=>{
+   if(args.selected.id==='c5'){
+    plans.push(phase);
+    if(args.readVerified)await args.readVerified('verified:c5',async()=>{downloads.push(phase);return {ok:true};},Boolean);
+   }
+   return w.options.planBuild(args);
+  },
+  claimKeys:async args=>{
+   const keys=await w.options.claimKeys(args);
+   // A conflict learned after the speculative read must hold c5 too.
+   if(args.selected.id==='c5'&&phase==='after-101')keys.author=3;
+   return keys;
+  },
+  executeClaim:async args=>{
+   phase='during-'+args.commentId;
+   await new Promise(resolve=>setImmediate(resolve));
+   const outcome=await w.options.executeClaim(args);
+   phase='after-'+args.commentId;
+   return outcome;
+  },
+  log:{log:s=>{if(s.includes('used read-ahead'))scans.push(phase);},warn:s=>assert.fail(s)},
+ });
+ assert.deepEqual(w.order(),['start c3','merge c1','merge c2','start c6','merge c3','merge c6']);
+ assert.deepEqual(result.processedIds,[102,105]);
+ assert.deepEqual(listings,['during-102']);
+ assert.deepEqual(plans,['during-102','after-101']);
+ assert.deepEqual(prs.map(p=>p[0]),['during-102','after-101']);
+ assert.deepEqual(downloads,['during-102']);
+ assert.deepEqual(scans,['after-101']);
+});
+
+test('a long settlement replaces aging preparation; a failed step drops it',async()=>{
+ for(const fail of [false,true]){
+  const w=world([{mergeMs:fail?MIN:3*MIN,failMerge:fail?Error('merge failed'):null},{mergeMs:MIN},{}],
+   {clock:MIN,inFlight:[[0,10_000],[1,15_000]]});
+  const scans=[];
+  await drainOpenClaimPipeline({...w.options,maxClaims:1,readAhead:true,
+   readAheadReads:()=>{scans.push(w.now());return w.options;},
+   executeClaim:async args=>{await new Promise(resolve=>setImmediate(resolve));return w.options.executeClaim(args);}});
+  assert.deepEqual(scans,[MIN,fail?2*MIN:4*MIN]);
+  assert.deepEqual(w.order().slice(0,3),['merge c1','merge c2','start c3']);
+ }
 });
 
 for(const readAhead of [false,true])for(const status of ['provisional','approved']){
