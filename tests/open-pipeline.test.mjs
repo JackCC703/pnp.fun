@@ -1761,7 +1761,7 @@ test('a strict single-slot worker prepares only while merging',async()=>{
 
 // Two older windows expire while the third review is running. The fourth
 // claim competes with the third, but the fifth can start after settlement.
-test('one bounded scan covers a full pipeline and consecutive settlements without admitting stale work',async()=>{
+test('consecutive settlements retain exact verified artifacts but refresh the full queue and mutable state',async()=>{
  const w=world([{mergeMs:30_000},{mergeMs:30_000},{reviewMs:MIN},{author:3},{},{}],
   {inFlight:[[0,10_000],[1,15_000]]});
  const listings=[],scans=[],plans=[],downloads=[],prs=[];
@@ -1770,7 +1770,7 @@ test('one bounded scan covers a full pipeline and consecutive settlements withou
   if(path.startsWith('/pulls?')){listings.push(phase);return [];}
   prs.push([phase,path]);return {number:104};
  }};
- const result=await drainOpenClaimPipeline({...w.options,github,readAhead:true,maxClaims:2,
+ const result=await drainOpenClaimPipeline({...w.options,github,readAhead:true,env:{OPEN_WORKER_READ_AHEAD:'continuous'},maxClaims:2,
   selectClaim:async args=>{
    const next=await w.options.selectClaim(args);
    if(next?.id!=='c3')await args.listPulls(args.github,'research',5);
@@ -1801,7 +1801,7 @@ test('one bounded scan covers a full pipeline and consecutive settlements withou
  });
  assert.deepEqual(w.order(),['start c3','merge c1','merge c2','start c6','merge c3','merge c6']);
  assert.deepEqual(result.processedIds,[102,105]);
- assert.deepEqual(listings,['during-102']);
+ assert.deepEqual(listings,['during-102','after-101']);
  assert.deepEqual(plans,['during-102','after-101']);
  assert.deepEqual(prs.map(p=>p[0]),['during-102','after-101']);
  assert.deepEqual(downloads,['during-102']);
@@ -1813,7 +1813,7 @@ test('a long settlement replaces aging preparation; a failed step drops it',asyn
   const w=world([{mergeMs:fail?MIN:3*MIN,failMerge:fail?Error('merge failed'):null},{mergeMs:MIN},{}],
    {clock:MIN,inFlight:[[0,10_000],[1,15_000]]});
   const scans=[];
-  await drainOpenClaimPipeline({...w.options,maxClaims:1,readAhead:true,
+  await drainOpenClaimPipeline({...w.options,maxClaims:1,readAhead:true,env:{OPEN_WORKER_READ_AHEAD:'continuous'},
    readAheadReads:()=>{scans.push(w.now());return w.options;},
    executeClaim:async args=>{await new Promise(resolve=>setImmediate(resolve));return w.options.executeClaim(args);}});
   assert.deepEqual(scans,[MIN,fail?2*MIN:4*MIN]);
@@ -1863,4 +1863,25 @@ test('an ending job settles pending credit before another due merge uses its all
  const end=await drainOpenClaimPipeline({...w.options,longRun:true,endCheckMs:0,endEarly:()=>w.events.length?'config-changed':null});
  assert.equal(end.stopReason,'config-changed');
  assert.deepEqual(w.order(),['merge c1','settle c1','merge c2']);
+});
+
+test('speculative GET stops at the GitHub reserve while the single writer finishes',async()=>{
+ const w=world([{endsAtStart:'rejected'},{endsAtStart:'rejected'}]);
+ const seen=[];
+ let limited=false;
+ const github={coreQuota:()=>({resource:'core',limit:5000,remaining:limited?100:900,reset:5*60}),
+  request:async path=>{seen.push(path);limited=true;return {};}};
+ const out=await drainOpenClaimPipeline({...w.options,github,readAhead:true,longRun:true,maxClaims:2,
+  readAheadReads:client=>({...w.options,selectClaim:async()=>{
+   await client.request('/pulls/1');
+   await client.request('/pulls/2');
+  }}),
+  executeClaim:async args=>{
+   await new Promise(resolve=>setImmediate(resolve));
+   return w.options.executeClaim(args);
+  }});
+ assert.deepEqual(seen,['/pulls/1']);
+ assert.deepEqual(w.order(),['start c1','start c2']);
+ assert.equal(out.stopReason,'batch-limit');
+ assert.ok(w.events[1][2]>=5*MIN+2000);
 });

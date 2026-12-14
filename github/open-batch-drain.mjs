@@ -415,6 +415,7 @@ export async function drainOpenClaimPipeline({
 }){
  if(typeof executeClaim!=='function')throw Error('Batch claim executor callback required');
  const d=problem.deployment;
+ const continuous=readAhead&&String(env.OPEN_WORKER_READ_AHEAD??'').trim().toLowerCase()==='continuous';
  if(d.protocolVersion!==6)throw Error('The rolling pipeline requires a ResearchV6 deployment');
  const windowMs=(Number.isSafeInteger(d.windowSeconds)&&d.windowSeconds>0?d.windowSeconds:300)*1000;
  // On a branch that requires up-to-date pull requests every merge invalidates the other
@@ -689,12 +690,19 @@ export async function drainOpenClaimPipeline({
  // The foreground view only consumes entries for the next scan. The speculative view
  // can publish reads, but cannot call the executor or alter the sets used for admission.
  function memoReads(cache,ahead,stepped){
-  const client=readOnlyQueueGitHub(github,ahead?cache.check:undefined);
-  // Across multiple writes, reuse only discovery and signed artifacts keyed by
-  // claim, author and comment. Read mutable state again, including PRs, report
-  // absence, build plans and conflict keys. No selection is ever cached.
+  // The quota may cross its reserve inside a scan, particularly on REST
+  // fallback. Stop the speculative reader without interrupting settlement.
+  function checkReserve(){
+   if(reserveUntil(cache.reserveDepth))cache.drop();
+   cache.check();
+  }
+  const client=readOnlyQueueGitHub(github,ahead?checkReserve:undefined);
+  // A page embeds mutable draft flags and inline comments. Following a
+  // second step, restart discovery from page one, including REST fallbacks.
+  // Never let an earlier cursor or skip hide a newly eligible predecessor.
   const refresh=!ahead&&cache.crossedStep;
-  const read=(key,load,keep)=>cache.read(key,load,{ahead,keep});
+  const read=(key,load,keep)=>refresh&&!key.startsWith('verified:')?load():
+   cache.read(key,load,{ahead,keep});
   const steppedPR=stepped.claim?.pr??stepped.pr;
   const view=Object.freeze({...client,pr:n=>refresh||n===steppedPR?client.pr(n):read(`pr:${n}`,()=>client.pr(n))});
   const base=ahead?(readAheadReads?.(view)??{...scanReads,intake}):scanReads;
@@ -750,17 +758,19 @@ export async function drainOpenClaimPipeline({
   // A full pipeline blocks admission, but can prepare the next scan if a
   // settlement is near. Keep strict branches on one window and one step.
   const since=now();
-  if(depth>=maxDepth&&(maxDepth===1||!flight.some(f=>f.dueAt<=since+PIPELINE_MERGE_ALLOWANCE_MS)))return dropMemo();
-  // Share one scan across consecutive settlements, leaving a merge allowance
+  if(depth>=maxDepth&&(!continuous||maxDepth===1||!flight.some(f=>f.dueAt<=since+PIPELINE_MERGE_ALLOWANCE_MS)))return dropMemo();
+  // Share only authenticated artifacts across steps, leaving a merge allowance
   // before the five-minute read expiry. All entries retain their original age.
-  if(settling&&memo?.active&&since-memo.since<PIPELINE_MERGE_ALLOWANCE_MS){
+  if(continuous&&settling&&memo?.active&&since-memo.since<PIPELINE_MERGE_ALLOWANCE_MS){
    memo.crossedStep=true;
+   memo.reserveDepth=Math.max(memo.reserveDepth,flight.length);
    return;
   }
   dropMemo();
   const cache=stepReadMemo({since,now,limitMs:readAheadLimitMs,onTimeout:()=>log.warn('Pipeline: read-ahead failed: step time limit reached.'),onUse:()=>log.log('Pipeline: used read-ahead.')});
   memo=cache;
   cache.since=since;
+  cache.reserveDepth=Math.max(depth,flight.length);
   cache.stepped=item;
   const state={held:new Map(held),started:new Set(started),skipCommentIds:new Set(skipCommentIds),skipResumableIds:new Set(skipResumableIds),
    rejectedStarts:new Set(),sweepWaitLogged:new Set(sweepWaitLogged),log:quiet,stop(){},holdsChanged(){}};
@@ -829,7 +839,8 @@ export async function drainOpenClaimPipeline({
    mergePasses.set(passKey(due),{count:(mergePasses.get(passKey(due))?.count||0)+1,at:now()});
    log.log(due.creditPending?`Pipeline: settling merge confirmation for claim ${due.commentId} (${due.id}).`:
     `Pipeline: window closed for claim ${due.commentId} (${due.id}); merging or finalizing.`);
-   if(readAhead&&!reserveUntil(pending.length))beginReadAhead(due,flight,depth-1,true);
+   if(readAhead&&!reserveUntil(pending.length)&&(continuous||!pending.some(other=>other!==due&&other.dueAt<=now())))
+    beginReadAhead(due,flight,Math.max(0,depth-1),true);
    else dropMemo();
    await step('merge',due,{commentId:due.commentId,...(batchIntake?{intake:batchIntake}:{})});
    // Defensive: no idle time is counted while a window is open, so this is already zero.

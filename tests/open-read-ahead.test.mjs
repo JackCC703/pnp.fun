@@ -45,7 +45,7 @@ for(const readAhead of [false,true])test('busy pipeline rechecks the selection a
 });
 
 test('read-ahead is opt-in with the pipeline switch spelling',()=>{
- for(const value of ['1',' true ','ON'])assert.equal(readAheadEnabled({OPEN_WORKER_READ_AHEAD:value}),true);
+ for(const value of ['1',' true ','ON',' Continuous '])assert.equal(readAheadEnabled({OPEN_WORKER_READ_AHEAD:value}),true);
  for(const value of [undefined,'','0','off','yes'])assert.equal(readAheadEnabled({OPEN_WORKER_READ_AHEAD:value}),false);
 });
 

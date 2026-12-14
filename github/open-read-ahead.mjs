@@ -3,7 +3,7 @@
 import {GitHub} from '../src/github.mjs';
 import {OPEN_PR_QUEUE_QUERY} from './open-select.mjs';
 
-export const readAheadEnabled=env=>/^(1|true|on)$/i.test(String(env.OPEN_WORKER_READ_AHEAD??'').trim());
+export const readAheadEnabled=env=>/^(1|true|on|continuous)$/i.test(String(env.OPEN_WORKER_READ_AHEAD??'').trim());
 
 export function readOnlyQueueGitHub(client,check=()=>{}){
  return Object.freeze({
