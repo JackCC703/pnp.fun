@@ -966,7 +966,13 @@ export async function verifiedPrimaryPlan({github,problem,candidate,fetchPreveri
  if(pr.state!=='open'||pr.draft||pr.merged!==false||pr.mergeable===false||
     pr.head?.sha!==candidate.claim.head||pr.base?.ref!==problem.deployment.branch||!positiveId(pr.user?.id))return null;
  const cached=await fetchPreverify({github,problem,candidate,authorId:pr.user.id});
- return cached?.ok===true||isolatedProofRejection(cached)?NO_BUILD:null;
+ if(isolatedProofRejection(cached))return {...NO_BUILD,isolatedRejection:true};
+ return cached?.ok===true?NO_BUILD:null;
+}
+
+export function primaryRejectionDigest({preferVerified,selected,plan}){
+ return preferVerified===true&&plan?.isolatedRejection===true&&!needsDockerPlan(plan)&&selected&&
+  !selected.retryHash&&!selected.recoveryOnly&&!selected.abandonOnly?digest(selected):'';
 }
 
 async function earlierVerified({selected,scan,verifiedPlan,fresh,now}){
@@ -1238,7 +1244,7 @@ async function main(){
    maxPulls:openQueuePageLimit(github.repository)*PAGE_SIZE}),
   scan:(excludeCommentIds,listPulls=primaryListing,until)=>selectOpenClaim({github,problem,eventName:'schedule',event:{},readEvidence,intake,pollIntake:false,
    excludeCommentIds,...(until===undefined?{listPulls,skipCommentIds,skipResumableIds}:window.probe(until))}),
-  plan:candidate=>selectedBuildPlan({github,problem,selected:candidate,readEvidence}),
+  plan:candidate=>selectedBuildPlan({github,problem,selected:candidate,readEvidence,isolatedRejections:preferVerified}),
   pending,
   awaiting:preverifyHoldProbe({github,pending}),
   stale:async candidate=>{
@@ -1253,7 +1259,10 @@ async function main(){
  }
  if(preceded)console.log(`Taking the earlier-signed queue head before claim comment ${preceded}.`);
  else if(fallback&&selected&&!passed)console.log('Continuing with the queue after checking the triggering claim.');
- fs.appendFileSync(process.env.GITHUB_OUTPUT,`comment_id=${selected?.commentId||''}\nretry_hash=${selected?.retryHash||''}\nneeds_lean=${plan.needs_lean===false?'false':'true'}\nneeds_ratchet=${plan.needs_ratchet===true?'true':'false'}\n`);
+ // Bind the primary-only hint to this exact signed envelope, comment and time.
+ // The next step independently revalidates the artifact, wallet, head and index.
+ const rejection=primaryRejectionDigest({preferVerified,selected,plan});
+ fs.appendFileSync(process.env.GITHUB_OUTPUT,`isolated_rejection=${rejection}\ncomment_id=${selected?.commentId||''}\nretry_hash=${selected?.retryHash||''}\nneeds_lean=${plan.needs_lean===false?'false':'true'}\nneeds_ratchet=${plan.needs_ratchet===true?'true':'false'}\n`);
  console.log(selected?`Selected public claim comment ${selected.commentId}.`:'No eligible signed claims in the bounded queue.');
 }
 

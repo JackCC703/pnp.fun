@@ -164,7 +164,7 @@ ${ratchetBuild}      - name: Verify and implement GenLayer's final decision
         run: node github/open-worker.mjs
         env:
           REVIEW_RETRY_HASH: \${{ steps.claim.outputs.retry_hash }}
-          CLAIM_COMMENT_ID: \${{ steps.claim.outputs.comment_id }}
+          CLAIM_COMMENT_ID: \${{ steps.claim.outputs.comment_id }}${measureLeanDisk?'\n          OPEN_PRIMARY_REJECTION: ${{ steps.claim.outputs.isolated_rejection }}':''}
           GITHUB_TOKEN: \${{ github.token }}
           VERIFIER_SIGNING_KEY: \${{ secrets.VERIFIER_SIGNING_KEY }}
           EXECUTOR_SIGNING_KEY: \${{ secrets.EXECUTOR_SIGNING_KEY }}${studioKey}

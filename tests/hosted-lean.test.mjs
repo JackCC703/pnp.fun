@@ -89,6 +89,11 @@ test('the five Lean workflows have no unsigned proof step on comments or dispatc
    assert.doesNotMatch(read(name),/Free runner disk space|sudo rm/);
    assert.equal((read(name).match(/hosted-build-full-lean-v7/g)||[]).length,1);
   }
+  const research=read('research');
+  assert.equal((research.match(/OPEN_PRIMARY_REJECTION:/g)||[]).length,1);
+  assert.match(research,/CLAIM_COMMENT_ID: [^\n]+\n          OPEN_PRIMARY_REJECTION: \$\{\{ steps\.claim\.outputs\.isolated_rejection \}\}/);
+  assert.doesNotMatch(research.slice(research.indexOf('- name: Batch-drain')),/OPEN_PRIMARY_REJECTION|continue-on-error/);
+  assert.doesNotMatch(read('preverify'),/OPEN_PRIMARY_REJECTION/);
   assert.match(read('verify-readiness'),/Free runner disk space/);
   assert.doesNotMatch(read('verify-readiness'),/hosted-build-full-lean-v7/);
  }
@@ -103,7 +108,7 @@ test('a mixed checker can preflight its ratchet, and other Lean tracks keep thei
   const read=render(t,repository,version);
   for(const name of ['research','preverify']){
    assert.match(read(name),/Free runner disk space/);
-   assert.doesNotMatch(read(name),/hosted-build-full-lean-v7/);
+   assert.doesNotMatch(read(name),/hosted-build-full-lean-v7|OPEN_PRIMARY_REJECTION/);
   }
  }
 });
