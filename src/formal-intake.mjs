@@ -1,7 +1,7 @@
 import {stripLeanCommentsAndStrings} from './ethlib-lint.mjs';
 
 export const intakeChecks=['static','target','trivial','duplicate','cooldown'];
-export const intakeSettings=['OPEN_INTAKE_TRIVIAL_THRESHOLD','OPEN_INTAKE_PROBE_SECONDS'];
+export const intakeSettings=['OPEN_INTAKE_TRIVIAL_THRESHOLD','OPEN_INTAKE_PROBE_SECONDS','OPEN_INTAKE_SINCE'];
 const libraryRoots=new Set(['Init','Lean','Std','Mathlib','Batteries','Aesop','Qq','Plausible',
  'ProofWidgets','ImportGraph','LeanSearchClient','Cli']);
 

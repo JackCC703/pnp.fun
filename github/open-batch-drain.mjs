@@ -12,7 +12,7 @@ import {recoverExecutorOperation,recoverResearchOperation,temporaryResearchFailu
 import {lazyOpenPullRequests,listOpenPullRequests,MAX_OPEN_PR_PAGES,pullRequestComments,loadWorkflowOpenProblem,needsDockerPlan,openIndexScope,positiveId,preverifyWaitEnabled,releaseOnlyClaim,selectOpenClaim,selectedBuildPlan,signedBefore,withChainPolicyGrace} from './open-select.mjs';
 import {createOpenOperatorClients,createOpenPriorCache,executeOpenClaim,openCreditDueAt,openPipelineEnabled,safeError,WINDOW_MARGIN_MS} from './open-worker.mjs';
 import {pathsCollide,requiresUpToDateBranch,submissionSlugCandidatePaths} from '../src/canonical-ancestor.mjs';
-import {PREVERIFY_RUN_MAX_AGE_MS,fetchVerifiedPreverifyArtifact,preverifyArtifactName,preverifyHoldProbe,preverifyPendingReader,preverifyStartedName} from './preverify-cache.mjs';
+import {PREVERIFY_RUN_MAX_AGE_MS,intakeSince,fetchVerifiedPreverifyArtifact,preverifyArtifactName,preverifyHoldProbe,preverifyPendingReader,preverifyStartedName} from './preverify-cache.mjs';
 import {clientFor,sleep} from './runtime.mjs';
 import {withStudioBatchPacing} from './batch-studio-client.mjs';
 import {trackConfigChanged} from './open-handoff.mjs';
@@ -341,7 +341,7 @@ export async function pipelineCandidateKeys({github,problem,selected,readEvidenc
  let evidence=saved?.attestation?.evidence,authorId=evidence?.github_author_id,rejected=false;
  if(!evidence){
   authorId=selectedAuthors?.get(selected)??(await github.pr(selected.claim.pr))?.user?.id;
-  const cached=await fetchPreverify({github,problem,candidate:selected,authorId});
+  const cached=await fetchPreverify({github,problem,candidate:selected,authorId,...(saved?{since:null}:{})});
   if(cached?.ok===true)evidence=cached.attestation?.evidence;
   // Only for a claim with nothing saved: a saved report has its own journal to resume.
   else if(cached?.ok===false&&!saved)rejected=true;
@@ -816,7 +816,7 @@ export async function drainOpenClaimPipeline({
   function candidateRead(kind,fn,keep){
    return args=>{
     const item=args.selected;
-    if(item.id===stepped.id)return fn(args);
+    if(item.id===stepped.id||intakeSince(problem)!==null)return fn(args);
     const load=()=>fn({...args,readVerified:ahead?read:readVerified});
     if(refresh||indexed.has(item.id))return load();
     return read(`${kind}:${item.id}:${item.commentId}:${Boolean(item.recoveryOnly)}`,load,keep);
@@ -1274,6 +1274,8 @@ export function drainClaimExecutor(options,execute=executeOpenClaim){
 export function createDrainPreverifyCache(fetchArtifact=fetchVerifiedPreverifyArtifact){
  const preverified=new Map();
  return (args,readVerified)=>{
+  // A recheck can publish a replacement under the same name during this drain.
+  if(intakeSince(args.problem)!==null)return fetchArtifact(args);
   // A repost has the same claim ID, but the signature binds the original comment.
   const {id,commentId,createdAt}=args.candidate;
   const key=`${id}:${args.authorId}:${commentId}:${createdAt}`;

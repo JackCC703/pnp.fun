@@ -118,6 +118,7 @@ ${checkouts}      - name: Check for work before queueing for the executor
         id: gate
         run: node github/open-select.mjs --gate
         env:
+          OPEN_INTAKE_SINCE: \${{ vars.OPEN_INTAKE_SINCE || '' }}
           OPEN_GATE_MAX_WAITING: \${{ vars.OPEN_GATE_MAX_WAITING || '' }}
           OPEN_GATE_SCHEDULE_MAX_WAITING: \${{ vars.OPEN_GATE_SCHEDULE_MAX_WAITING || '' }}
           GITHUB_TOKEN: \${{ github.token }}${studioKey}

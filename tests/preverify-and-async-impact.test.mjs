@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import {execFileSync} from 'node:child_process';
 import {privateKeyToAccount} from 'viem/accounts';
 import {canonical,digest,message} from '../src/security.mjs';
 import {readOpenClaimComment,readOpenRecoveryClaim,selectOpenClaim,selectedBuildPlan} from '../github/open-select.mjs';
@@ -12,13 +13,14 @@ import {FULL_LEAN,V7_LIBRARIES} from '../src/full-lean.mjs';
 import {noteResult} from '../github/open-verify.mjs';
 import {
  extractSingleJsonFromZip,fetchVerifiedPreverifyArtifact,signPreverifyRejection,verifyPreverifyEnvelope,
- PREVERIFY_REJECTION_DOMAIN,preverifyArtifactName,
+ PREVERIFY_REJECTION_DOMAIN,preverifyArtifactName,preverifyStartedName,
 } from '../github/preverify-cache.mjs';
 import {
- reconcileOpenImpact,deferImpactCompletion,completeOpenContribution,drainElapsedCreditedImpacts,openIndexEntry,
+ executeOpenClaim,reconcileOpenImpact,deferImpactCompletion,completeOpenContribution,drainElapsedCreditedImpacts,openIndexEntry,
  formatOpenTrackingComment,preverifiedOrRun,finishOpenV5Rejection,
 } from '../github/open-worker.mjs';
-import {verify as preverifyVerify} from '../github/open-preverify.mjs';
+import {createDrainPreverifyCache} from '../github/open-batch-drain.mjs';
+import {resolvePreverifyCandidate,verify as preverifyVerify} from '../github/open-preverify.mjs';
 
 const commit=x=>x.repeat(40);
 const address=x=>'0x'+commit(x);
@@ -281,6 +283,146 @@ function redirectingFetch(zip,{seen=[]}={}){
  }};
 }
 const art=(id,size,extra={})=>({id,name:extra.name,size_in_bytes:size,expired:false,created_at:extra.created_at||'2026-12-01T00:00:00Z',...extra});
+
+const cutoff='2026-12-01T01:00:00+01:00',before='2026-11-30T23:59:59Z',at='2026-12-01T00:00:00Z';
+
+// Replay the signed, pre-intake v6/v7 fixtures with independent GitHub listing times.
+async function intakeFixture(t,version=7){
+ const {problem,claim}=await fixture();
+ const pass=JSON.parse(fs.readFileSync(new URL(`./fixtures/full-lean/intake/main-preverify-v${version}.json`,import.meta.url)));
+ const e=pass.attestation.evidence;
+ Object.assign(problem.policy,{version,toolchain:e.toolchain,allowed_axioms:FULL_LEAN.axioms,libraries:V7_LIBRARIES});
+ problem.policyHash=problem.deployment.policyHash=claim.policy=e.policy;
+ claim.submission_hash=e.submission_hash;
+ const envelope={claim,signature:await contributor.signMessage({message:message(claim)})};
+ const comment={id:COMMENT,user:{id:AUTHOR},created_at:CREATED,updated_at:CREATED,
+  issue_url:`https://api.github.com/repos/${claim.repository}/issues/${PR}`,
+  body:`Open-Mathematics-Claim: ${digest(claim)}\n\`\`\`json\n${json(envelope).trimEnd()}\n\`\`\``};
+ const candidate=await readOpenClaimComment({comment,problem,commentId:COMMENT});
+ const pr={number:PR,user:{id:AUTHOR},state:'open',merged:false,head:{sha:claim.head},
+  base:{repo:{full_name:claim.repository},ref:claim.branch,sha:claim.base},_inlineComments:[comment]};
+ const artifacts=[],zips=new Map(),skipCommentIds=new Set(),reports=new Map();
+ const name=preverifyArtifactName(candidate.id);
+ const github={repository:claim.repository,pr:async()=>pr,branchHead:async()=>claim.base,request:async url=>{
+  if(url.startsWith('/actions/artifacts?')){
+   const filter=new URLSearchParams(url.split('?')[1]).get('name');
+   const rows=artifacts.filter(a=>!filter||a.name===filter);
+   return {artifacts:rows,total_count:rows.length};
+  }
+  if(url===`/issues/comments/${COMMENT}`)return comment;
+  if(url.startsWith('/pulls?'))return [pr];
+  if(url.startsWith('/contents/reports/'))throw Error('GitHub 404');
+  throw Error('Unexpected request '+url);
+ }};
+ t.mock.method(globalThis,'fetch',async url=>{
+  const id=Number(url.match(/\/(\d+)\/zip$/)?.[1]);
+  assert.ok(zips.has(id));
+  return new Response(zips.get(id));
+ });
+ function upload(body,created_at){
+  const zip=zipOf({'preverify.json':JSON.stringify(body)}),id=artifacts.length+1;
+  artifacts.push(art(id,zip.length,{name,created_at}));
+  zips.set(id,zip);
+ }
+ const args={github,problem,intake:{has:async()=>true},readEvidence:async file=>reports.get(file)??null};
+ const prepare=(env={})=>resolvePreverifyCandidate({...args,env:{...process.env,...env},eventName:'schedule',
+  sweep:{pending:async()=>false}});
+ return {...args,candidate,claim,comment,pass,artifacts,reports,upload,prepare,
+  select:()=>selectOpenClaim({...args,eventName:'schedule',skipCommentIds}),
+  read:()=>fetchVerifiedPreverifyArtifact({github,problem,candidate,authorId:AUTHOR}),
+  reject:async()=>({version:1,id:candidate.id,ok:false,...await signPreverifyRejection({
+   verifierKey:VERIFIER_KEY,problem,candidate,authorId:AUTHOR,error:'Proof verifier rejected: Isolated verifier rejected: test'})})};
+}
+
+function setCutoff(t,value){
+ const prior=process.env.OPEN_INTAKE_SINCE;
+ if(value===undefined)delete process.env.OPEN_INTAKE_SINCE;else process.env.OPEN_INTAKE_SINCE=value;
+ t.after(()=>{if(prior===undefined)delete process.env.OPEN_INTAKE_SINCE;else process.env.OPEN_INTAKE_SINCE=prior;});
+}
+
+test('sweep, comment dispatch and offset recheck the signed pass even after its original sweep',async t=>{
+ setCutoff(t,cutoff);
+ const f=await intakeFixture(t,6);
+ f.upload({...f.pass,created_at:'2099-01-01T00:00:00Z'},before);
+ f.artifacts.push({name:preverifyStartedName(f.candidate.id),created_at:before,id:22,expired:false});
+ assert.equal((await f.prepare()).candidate.id,f.candidate.id);
+ assert.equal((await f.prepare({COMMENT_ID:String(COMMENT)})).candidate.id,f.candidate.id);
+ assert.equal((await resolvePreverifyCandidate({...f,eventName:'issue_comment',
+  event:{action:'created',issue:{number:PR,pull_request:{}},comment:f.comment}})).candidate.id,f.candidate.id);
+ assert.equal((await resolvePreverifyCandidate({...f,eventName:'workflow_dispatch',
+  env:{PREVERIFY_OFFSET:'0',OPEN_INTAKE_SINCE:cutoff}})).candidate.id,f.candidate.id);
+});
+
+test('selection and a directly invoked worker leave an older pass waiting before any write',async t=>{
+ setCutoff(t,cutoff);
+ const f=await intakeFixture(t);
+ f.upload(f.pass,before);
+ assert.equal(await f.select(),null);
+ // Use a clean local checkout for the worker pin. The fixture claim keeps its prior pin.
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'intake-worker-'));
+ t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+ execFileSync('git',['clone','--quiet','--local','--shared','.',root]);
+ f.problem.descriptor.protocol={commit:execFileSync('git',['rev-parse','HEAD'],{cwd:root,encoding:'utf8'}).trim(),
+  previousCommits:[f.claim.protocol_commit]};
+ f.problem.deployment.codeHash=digest(fs.readFileSync(path.join(root,'contracts/research_v5.py')));
+ f.problem.gracePolicy=null;
+ assert.deepEqual(await executeOpenClaim({commentId:COMMENT,problem:f.problem,protocolRoot:root,github:f.github,clients:{},
+  env:{OPEN_INTAKE_SINCE:cutoff,TRUSTED_LEAN_IMAGE:'available'}}),{id:f.candidate.id,commentId:COMMENT,deferred:true});
+ f.upload({...f.pass,created_at:'2000-01-01T00:00:00Z'},at);
+ assert.equal((await f.select()).id,f.candidate.id);
+ assert.deepEqual((await f.read()).attestation,f.pass.attestation);
+ assert.equal(await f.prepare(),null);
+});
+
+test('older signed rejection stands and the newest authenticated result of the same name wins',async t=>{
+ setCutoff(t,cutoff);
+ const f=await intakeFixture(t);
+ const drain=createDrainPreverifyCache(),readInDrain=()=>drain({github:f.github,problem:f.problem,candidate:f.candidate,authorId:AUTHOR});
+ f.upload(await f.reject(),before);
+ assert.equal((await readInDrain()).ok,false);
+ assert.equal((await f.select()).id,f.candidate.id);
+ assert.equal(await f.prepare(),null);
+ f.upload(f.pass,at);
+ assert.equal((await readInDrain()).ok,true);
+ f.upload(await f.reject(),at);
+ assert.equal((await readInDrain()).ok,false);
+});
+
+test('an unreadable replacement waits and a genuine cache miss still selects normally',async t=>{
+ setCutoff(t,cutoff);
+ const f=await intakeFixture(t);
+ assert.equal((await f.select()).id,f.candidate.id);
+ f.upload(f.pass,before);
+ f.upload(await f.reject(),at);
+ const fetch=globalThis.fetch;
+ t.mock.method(globalThis,'fetch',(url,...args)=>url.endsWith('/2/zip')?new Response(null,{status:503}):fetch(url,...args));
+ assert.equal(await f.select(),null);
+});
+
+test('a started worker report resumes and keeps its older cached pass',async t=>{
+ setCutoff(t,cutoff);
+ const f=await intakeFixture(t);
+ f.upload(f.pass,before);
+ const {claim,candidate}=f;
+ f.reports.set(`reports/${candidate.id}.json`,{id:candidate.id,pr:PR,commentId:COMMENT,commentCreatedAt:CREATED,
+  claim:candidate.envelope,repository:claim.repository,chainId:claim.chainId,contract:claim.contract,
+  head:claim.head,base:claim.base,transactions:{},status:'verifying'});
+ assert.equal((await f.select()).id,candidate.id);
+ assert.deepEqual(await selectedBuildPlan({...f,selected:candidate}),{needs_lean:false,needs_ratchet:false});
+ assert.equal(await f.prepare({COMMENT_ID:String(COMMENT)}),null);
+});
+
+test('unset and invalid cutoffs keep the old pass and the sweep name shortcut',async t=>{
+ const f=await intakeFixture(t);
+ f.upload(f.pass,before);
+ setCutoff(t,undefined);
+ for(const value of [undefined,'','tomorrow','12/1/2027','2027-02-31T12:00:00Z']){
+  if(value!==undefined)process.env.OPEN_INTAKE_SINCE=value;
+  assert.deepEqual((await f.read()).attestation,f.pass.attestation);
+  assert.equal((await f.select()).id,f.candidate.id);
+  assert.equal(await f.prepare(),null);
+ }
+});
 
 test('fetchVerifiedPreverifyArtifact follows the blob redirect without the GitHub token and accepts a signed attestation',async()=>{
  const f=await fixture();

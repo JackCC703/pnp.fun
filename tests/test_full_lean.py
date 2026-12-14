@@ -1574,7 +1574,7 @@ class FullLeanDockerTests(unittest.TestCase):
 
     def test_intake_target_follows_module_provenance_through_assembled_definitions(self):
         with tempfile.TemporaryDirectory() as temp:
-            directory = Path(temp)
+            directory = Path(temp); directory.chmod(0o755)
             (directory / 'Dep_Upstream.lean').write_text('def upstream (n : Nat) := n + 3\n')
             (directory / 'Dep_0.lean').write_text(
                 'import Dep_Upstream\ndef libraryDep (n : Nat) := n + 1\ndef upstreamDep (n : Nat) := upstream n\n')

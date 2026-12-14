@@ -32,7 +32,7 @@ import {classifyOpenWorkerStatus} from '../scripts/open-agent.mjs';
 import {requiresSubmittedClaim} from '../src/hosted-lean.mjs';
 import {assertNoteAllowance,creditedIndexIds,loadCreditedRecords,selectRelatedContributions} from '../src/note-cap.mjs';
 import {openBuildPlan} from './open-build-plan.mjs';
-import {fetchVerifiedPreverifyArtifact,isolatedProofRejection} from './preverify-cache.mjs';
+import {fetchVerifiedPreverifyArtifact,isolatedProofRejection,preverifyBeforeStart,WAIT_FOR_PREVERIFY} from './preverify-cache.mjs';
 import {nativeRatchetConfig} from './open-verify.mjs';
 
 export {selectRelatedContributions};
@@ -1373,6 +1373,11 @@ async function main(){
  }
  const reportPath=`reports/${id}.json`;
  const savedReport=(await loadReport(reportPath))?.data;
+ const initialPreverify=await preverifyBeforeStart({savedReport,env,github,problem,candidate,authorId:pr.user?.id});
+ if(initialPreverify===WAIT_FOR_PREVERIFY){
+  console.log(`Waiting for intake re-verification of ${id}.`);
+  return {id,commentId,deferred:true};
+ }
  const reservation=options.parallelStart;
  if(reservation&&(!options.writer||options.pipeline!==true||d.protocolVersion!==6||rawRetryHash||candidate.recoveryOnly||
     savedReport||reservation.id!==id||reservation.commentId!==commentId||reservation.createdAt!==createdAt||
@@ -1630,6 +1635,8 @@ async function main(){
   // expireIfStale verifies ancestry and path uniqueness; GitHub's PR base may already show a newer canonical head.
   if(await expireIfStale(pr)||pr.merged!==false)throw Error('PR changed; rebase and sign a new claim');
   return preverifiedOrRun({problem,candidate,authorId:pr.user.id,github,native,env,expectRejection:options.expectPreverifyRejection===true,
+   // Reuse the result checked before the first save, including a cache miss.
+   fetchPreverify:args=>initialPreverify===undefined?fetchVerifiedPreverifyArtifact({...args,since:null}):initialPreverify,
    expectedProof:reservation?.proof,evidenceKind:report.evidenceKind,run:()=>verifierRun(problem,candidate,protocolRoot,env)});
  }
  async function processPrimary(){
