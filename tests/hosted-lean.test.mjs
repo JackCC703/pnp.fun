@@ -83,6 +83,12 @@ test('the five Lean workflows have no unsigned proof step on comments or dispatc
   assert.doesNotMatch(unsigned,/--verify|build-full-lean|needs_lean|Free runner disk space|SIGNING_KEY/);
   for(const name of ['research','preverify'])assert.match(read(name),/build-full-lean-v7\.sh/);
   assert.match(read('preverify'),/node github\/open-preverify.mjs --verify/);
+  assert.match(read('preverify'),/needs_lean == 'true'\n        run: bash github\/preverify-build-full-lean-v7\.sh\n        env:\n          FULL_LEAN_V7_IMAGE:/);
+  assert.doesNotMatch(read('preverify'),/Free runner disk space|sudo rm/);
+  for(const name of ['research','verify-readiness']){
+   assert.match(read(name),/Free runner disk space/);
+   assert.doesNotMatch(read(name),/preverify-build-full-lean-v7/);
+  }
  }
 });
 test('a mixed checker can preflight its ratchet, and other Lean tracks keep their prior workflow',t=>{
@@ -91,6 +97,11 @@ test('a mixed checker can preflight its ratchet, and other Lean tracks keep thei
  assert.match(mixed,/open-preflight.mjs --verify/);
  assert.doesNotMatch(mixed,/build-full-lean|needs_lean/);
  assert.match(render(t,repo('p-vs-np'))('preflight'),/build-full-lean-v7\.sh/);
+ for(const [repository,version] of [[repo('pq-theory'),8],[repo('p-vs-np'),7],['other/verified-ethereum',7]]){
+  const yaml=render(t,repository,version)('preverify');
+  assert.match(yaml,/Free runner disk space/);
+  assert.doesNotMatch(yaml,/preverify-build-full-lean-v7/);
+ }
 });
 
 test('warm verification uses one image and four independent claim uploads only on submitted Lean sweeps',t=>{
