@@ -67,6 +67,29 @@ for(const slots of [1,2,4,8])test('concurrency '+slots+' processes 16 independen
  assert.equal(r.outcomes.length,32);
  assert.equal(q.index.entries.length,0);
 });
+test('eight parked windows leave all eight execution slots available after restart',async()=>{
+ const q=setup(17);
+ for(const item of q.claims.slice(0,8))q.publish(item);
+ await q.run();
+ assert.equal(q.peak(),8);
+ assert.deepEqual(q.events.slice(0,8),Array.from({length:8},(_,i)=>'start '+(9+i)));
+ assert.match(q.events[8],/^merge /);
+ assert.equal(q.seen.size,17);
+ assert.deepEqual(q.errors,[]);
+});
+test('two active slots keep refilling before any of sixteen independent windows closes',async()=>{
+ const q=setup(16,{slots:2});
+ await q.run();
+ assert.equal(q.peak(),2);
+ assert.equal(q.events.findIndex(e=>e.startsWith('merge ')),16);
+ assert.equal(q.seen.size,16);
+});
+test('concurrent admission budgets for actual settlement debt including the next start',async()=>{
+ const q=setup(5);
+ const r=await q.run({budgetMs:300000+240000+2*150000+1});
+ assert.equal(r.stopReason,'time-budget');
+ assert.deepEqual(q.events,['start 1','start 2','merge 1','merge 2']);
+});
 test('strict branch and malformed settings keep the ordinary single writer',async()=>{
  for(const bad of [undefined,0,-1,'2.5','2x',9,100])assert.equal(pipelineConcurrency({OPEN_WORKER_CONCURRENCY:bad}),1);
  const q=setup(4,{strict:true});
@@ -405,4 +428,41 @@ test('merge exit fences speculative requests when a page resolves during the for
  assert.deepEqual(a.during,[['merge',2]]);
  assert.deepEqual(a.lateGets,[]);
  assert.equal(a.q.seen.size,4);
+});
+
+for(const deferredCredit of [false,true])test('an unsettled '+(deferredCredit?'deferred credit':'provisional retry')+' still reserves one of sixteen places',async()=>{
+ const q=setup(17);
+ for(const item of q.claims.slice(0,16))q.publish(item,item.commentId===1?1:300);
+ if(deferredCredit){
+  const first=q.index.entries.find(e=>e.commentId===1);
+  Object.assign(first,{creditDueAt:1000,creditFinalityDeferred:true});
+  q.reports.get('reports/c1.json').transactions={merge:{hash:'0x'+'5'.repeat(64),finalityDeferredAt:new Date(1000).toISOString()}};
+ }
+ q.advance(3000);
+ let debt;
+ await q.run({maxClaims:1,executeClaim:async args=>{
+  if(args.commentId===1)return {id:'c1',commentId:1,status:'provisional',deferred:true};
+  if(args.candidate)debt=q.index.entries.length;
+  return q.options.executeClaim(args);
+ }});
+ assert.ok(debt<16,'a seventeenth reservation must wait for an actual exit, saw '+debt);
+ assert.deepEqual(q.index.entries.map(e=>e.id),['c1']);
+});
+
+test('a due window can re-enter review without creating a ninth active jury',async()=>{
+ const q=setup(9);
+ q.publish(q.claims[0],1);
+ let active=0,atMerge;
+ await q.run({maxClaims:8,executeClaim:async args=>{
+  if(!args.candidate){
+   if(args.commentId===1)atMerge=active;
+   return q.options.executeClaim(args);
+  }
+  active++;
+  if(args.commentId===9)q.advance(3000);
+  try{return await q.options.executeClaim(args);}finally{active--;}
+ }});
+ assert.equal(q.peak(),8);
+ assert.ok(atMerge<8,'due retry while '+atMerge+' reviews were active');
+ assert.equal(q.seen.size,9);
 });

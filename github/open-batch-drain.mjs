@@ -246,6 +246,10 @@ export function githubReserveUntil(quota,depth,now){
  return quota.remaining<=reserve?until:0;
 }
 export const PIPELINE_MAX_CLAIMS=12;
+// Concurrent workers reserve settlement capacity separately from active
+// starts. A review can publish a window before the next index read, so
+// reserve one future settlement for each running task, including on restart.
+export const PIPELINE_SETTLEMENT_LIMIT=16;
 // Budget kept for a claim started now: its review, its window, and a merge pass for every open window.
 export const PIPELINE_START_ALLOWANCE_MS=4*60_000;
 export const PIPELINE_MERGE_ALLOWANCE_MS=150_000;
@@ -390,7 +394,7 @@ export async function drainOpenClaimPipeline({
  primaryCommentId,
  initialExcludeCommentIds=[],
  maxClaims,
- maxDepth=PIPELINE_MAX_DEPTH,
+ maxDepth,
  jobStartMs,
  budgetMs,
  rescanMs=PIPELINE_RESCAN_MS,
@@ -431,19 +435,22 @@ export async function drainOpenClaimPipeline({
  const continuous=readAhead&&String(env.OPEN_WORKER_READ_AHEAD??'').trim().toLowerCase()==='continuous';
  if(d.protocolVersion!==6)throw Error('The rolling pipeline requires a ResearchV6 deployment');
  const windowMs=(Number.isSafeInteger(d.windowSeconds)&&d.windowSeconds>0?d.windowSeconds:300)*1000;
+ const requested=pipelineConcurrency(env);
+ maxDepth??=requested>1?PIPELINE_SETTLEMENT_LIMIT:PIPELINE_MAX_DEPTH;
  // On a branch that requires up-to-date pull requests every merge invalidates the other
  // open claims, so overlapping windows would expire valid claims after a paid review.
  if(maxDepth>1&&await (strictBranch??(()=>requiresUpToDateBranch(github,d.branch)))()){
   maxDepth=1;
   log.log('Pipeline: this branch requires up-to-date pull requests; one window at a time.');
  }
- const capacity=maxDepth===1?1:pipelineConcurrency(env);
+ const capacity=Math.min(requested,maxDepth);
  const writer=capacity>1?createPipelineWriter():null;
  if(writer){
-  maxDepth=Math.max(maxDepth,capacity);
   log.log(`Pipeline: up to ${capacity} independent starts on one contract. Serialized signing and evidence writes.`);
+  log.log(`Pipeline: reserving up to ${maxDepth} settlements independently of active starts.`);
  }
- const startReserveMs=windowMs+PIPELINE_START_ALLOWANCE_MS+maxDepth*PIPELINE_MERGE_ALLOWANCE_MS;
+ const reserveFor=slots=>windowMs+PIPELINE_START_ALLOWANCE_MS+slots*PIPELINE_MERGE_ALLOWANCE_MS;
+ let startReserveMs=reserveFor(maxDepth);
  const effectiveBudgetMs=budgetMs??defaultJobBudgetMs(problem,env);
  const envStart=Number(env.OPEN_WORKER_JOB_START_MS);
  const startMs=Number.isFinite(jobStartMs)?jobStartMs:(Number.isFinite(envStart)&&envStart>0?envStart:now());
@@ -991,8 +998,14 @@ export async function drainOpenClaimPipeline({
    return Boolean(pass)&&!(long&&pass.count<PIPELINE_MERGE_PASSES&&now()-pass.at>=mergeRetryMs);
   };
   const pending=flight.filter(item=>!item.active&&!passed(item));
-  // Keep the conflict keys, but a delayed finality check uses no challenge-window slot.
-  const depth=flight.filter(item=>!item.creditFinalityDeferred&&(item.creditPending||!passed(item))).length;
+  // Only live tasks occupy execution slots. Parked windows retain their
+  // conflict keys and settlement reservations, including recovered ones.
+  const parked=flight.filter(item=>!item.active&&!item.creditFinalityDeferred&&(item.creditPending||!passed(item))).length;
+  const depth=parked+running.size;
+  // The execution depth can exclude a settlement already tried this
+  // turn or a credit waiting on finality. Neither has left the journal.
+  const settlementFull=writer&&flight.length>=PIPELINE_SETTLEMENT_LIMIT;
+  if(writer)startReserveMs=reserveFor(Math.min(PIPELINE_SETTLEMENT_LIMIT,flight.length+1));
 
   // 1. A closed window goes first: merge or finalize the oldest one.
   const ending=!starting||remaining()<=startReserveMs||startedCount>=maxClaims;
@@ -1001,6 +1014,13 @@ export async function drainOpenClaimPipeline({
   const due=toSettle.filter(item=>item.dueAt<=now()).sort((a,b)=>
    Number(a.creditFinalityDeferred)-Number(b.creditFinalityDeferred)||a.dueAt-b.dueAt||a.commentId-b.commentId)[0];
   if(due){
+   // A provisional window can have been challenged. Leave room for
+   // another jury round before entering that path. The expired deadline
+   // itself cannot wake us, so wait only on actual review completion.
+   if(writer&&!due.creditPending&&running.size>=capacity){
+    await Promise.race([...running.values()].map(job=>job.done));
+    continue;
+   }
    fullHints=undefined;
    rejectionPrefix=undefined;
    // The steps after the drain need the margin under the job timeout, so a merge pass
@@ -1073,7 +1093,7 @@ export async function drainOpenClaimPipeline({
    held.clear();
   }
   if(!starting)dropMemo();
-  const canStart=starting&&depth<maxDepth&&running.size<capacity;
+  const canStart=starting&&!settlementFull&&running.size<capacity&&depth<maxDepth;
   // A full flight cannot admit another review. The previous scan can
   // still point us at isolated signed failures that need no transaction.
   // Spend no extra queue pages here. Never use these hints for admission.
@@ -1198,6 +1218,9 @@ export async function drainOpenClaimPipeline({
   const sweepAt=nextSweepCheck();
   if(canStart&&now()>=sweepAt)continue;
   if(!pending.length){
+   // All reserved windows have had their pass. Avoid a tight idle loop
+   // when only the next worker can retry them.
+   if(settlementFull){stopReason??='settlement-limit';break;}
    // A long job waits for the next claim, for a running pre-verification and for the sweep
    // instead of handing the lock over: the next job could wait many minutes for a runner.
    // A pre-verification run that is going is waited for without a limit of its own: its
