@@ -16,6 +16,7 @@ import {
  validateOpenArtifactBytes,validateOpenClaim,verifyOpenCheckout,readOpenRecordInheritance,openLedgerPolicies,acceptedOpenProtocolCommits,
 } from '../src/open-research.mjs';
 import {CanonicalMergeMismatch,isCanonicalAncestor,pathsAbsentFromTree,requiresUpToDateBranch,verifyCanonicalMergeCommit} from '../src/canonical-ancestor.mjs';
+import {STUDIO_READ_BUSY,STUDIO_READ_EXIT,studioRead} from './studio-overload.mjs';
 import {clientFor,read} from './runtime.mjs';
 import {readEvidenceFile} from './evidence-file.mjs';
 import {loadWorkflowOpenProblem,positiveId,withChainPolicyGrace} from './open-select.mjs';
@@ -56,7 +57,7 @@ const LEGACY_ADAPTER_REPORTS=new Map(LEGACY_ADAPTER_MANIFEST.adapters.map(entry=
 
 export async function requireOpenNative(problem,client){
  const {deployment:d}=problem;
- ensure(await client.getChainId()===d.chainId,'Wrong native chain');
+ ensure(await studioRead(()=>client.getChainId())===d.chainId,'Wrong native chain');
  return requireOpenConfiguration(problem,(method,args)=>read(client,d.contract,method,args));
 }
 
@@ -134,6 +135,7 @@ async function creditedArtifact(github,problem,id,readRecord,formal,readInherita
   e.problem===d.problem,
  'Dependency must be credited in this exact problem ledger and policy');
  try{await readOpenRecordInheritance(record,id,problem,readInheritance);}catch(error){
+  if(error.code===STUDIO_READ_BUSY)throw error;
   throw Error('Dependency must be credited in this exact problem ledger and policy: '+error.message);
  }
  const type=e.evidence_kind;
@@ -604,6 +606,6 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
  main().catch(error=>{
   const sensitive=[process.env.GITHUB_TOKEN,process.env.VERIFIER_SIGNING_KEY].filter(Boolean);
   console.error(sensitive.reduce((message,key)=>message.split(key).join('[redacted]'),String(error.message)));
-  process.exitCode=1;
+  process.exitCode=error.code===STUDIO_READ_BUSY?STUDIO_READ_EXIT:1;
  });
 }

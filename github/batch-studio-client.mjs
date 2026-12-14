@@ -1,5 +1,6 @@
 // Batch accounting and snapshot jobs have a larger native read fanout.
 // Keep their pacing and safe read cooldowns separate from live worker behavior.
+import {studioRead} from './studio-overload.mjs';
 import {readOperatorHistory,fetchHistoryPage} from './studio-history.mjs';
 import {rpcRateLimit,isDailyStudioQuotaError} from '../src/rpc-errors.mjs';
 
@@ -28,7 +29,7 @@ function cooldown(error){
  return seconds*1000;
 }
 
-export function withStudioBatchPacing(client,{now=()=>Date.now(),wait=ms=>new Promise(resolve=>setTimeout(resolve,ms)),historyPage=fetchHistoryPage,intervalMs=studioReadInterval(),runRequest=operation=>operation()}={}){
+export function withStudioBatchPacing(client,{now=()=>Date.now(),wait=ms=>new Promise(resolve=>setTimeout(resolve,ms)),historyPage=fetchHistoryPage,intervalMs=studioReadInterval(),runRequest=operation=>operation(),contractRead=operation=>operation()}={}){
  const originals={};
  for(const method of ['readContract','getTransaction','getChainId','request','writeContract']){
   if(typeof client?.[method]!=='function')throw Error('Studio batch client is missing '+method);
@@ -62,7 +63,7 @@ export function withStudioBatchPacing(client,{now=()=>Date.now(),wait=ms=>new Pr
   for(let attempt=1;attempt<=MAX_ATTEMPTS;attempt++){
    try{return await paced(waitMs=>{
     if(lastError&&now()-started>MAX_RETRY_MS)throw lastError;
-    return dispatch(operation,waitMs,attempt>1);
+    return dispatch(()=>studioRead(operation),waitMs,attempt>1);
    });}
    catch(error){
     const delay=cooldown(error);
@@ -73,7 +74,7 @@ export function withStudioBatchPacing(client,{now=()=>Date.now(),wait=ms=>new Pr
  }
  const wrapped={
   usage:()=>({...usage}),
-  readContract:(...args)=>read(()=>originals.readContract(...args)),
+  readContract:(...args)=>contractRead(()=>read(()=>originals.readContract(...args))),
   getTransaction:(...args)=>read(()=>originals.getTransaction(...args)),
   getChainId:(...args)=>read(()=>originals.getChainId(...args)),
   readOperatorHistory:query=>readOperatorHistory(query,page=>read(()=>historyPage(page))),

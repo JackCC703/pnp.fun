@@ -22,6 +22,7 @@ import {FULL_LEAN} from '../src/full-lean.mjs';
 import {sha256,openNativeConfiguration} from '../src/open-research.mjs';
 import {readOpenClaimComment} from '../github/open-select.mjs';
 import {drainClaimExecutor,drainOpenClaimPipeline} from '../github/open-batch-drain.mjs';
+import {withStudioBatchPacing} from '../github/batch-studio-client.mjs';
 import {adaptivePollDelay,FINALIZED_POLL_BUDGET_MS} from '../github/runtime.mjs';
 import {runOpenWorkerStep,executeOpenClaim,noteOpenInFlightAtAdjudication,openCreditDueAt,openEvidenceJSON,V6_HEADER_FIELDS} from '../github/open-worker.mjs';
 
@@ -200,11 +201,12 @@ async function acceptedWorld({large=false,signedPolicy}={}){
  const clients={
   verifier:{account:{address:verifier.address},readOperatorHistory:history,getTransaction:getTransaction(verifier.address),writeContract:writeContract(verifier.address)},
   executor:{account:{address:d.executor},readOperatorHistory:history,getTransactionCount:async()=>{state.events.push('rpc:nonce');return 5;},getChainId:chain,
-   readContract:async({functionName,args,transactionHashVariant})=>{
+   getTransaction:getTransaction(d.executor),writeContract:writeContract(d.executor)},
+  reader:{getChainId:chain,getTransaction:getTransaction(d.executor),readContract:async({functionName,args,transactionHashVariant})=>{
+   if(functionName==='get'){
     assert.equal(transactionHashVariant,'latest-final');
     state.events.push('merge:decision');return reader('decision',false)(functionName,args);
-   },getTransaction:getTransaction(d.executor),writeContract:writeContract(d.executor)},
-  reader:{getChainId:chain,readContract:async({functionName})=>{
+   }
    state.events.push('rpc:'+functionName);
    if(functionName==='get_config')return openNativeConfiguration(problem);
    if(functionName==='get_upgrade_state')return {upgrader:d.upgrader,current_code_hash:'',upgrades_frozen:false,code_revision:'1'};
@@ -741,6 +743,28 @@ test('13. the merge pass after the deadline finalizes both stages and reads fina
  for(const stage of ['register','adjudicate-r0'])assert.equal(report.transactions[stage].receipt.status,'FINALIZED',stage);
  assert.equal(Object.hasOwn(report,'recordAcceptedOnly'),false);
  assert.equal(report.transactions.merge.hash,HASHES.confirm_merge);
+});
+
+test('a busy finalized merge read holds the claim and resumes without another judgment',async t=>{
+ const w=await acceptedWorld();t.after(w.cleanup);
+ assert.equal((await w.run()).windowDeferred,true);
+ w.tx('adjudicate').deadline=Math.floor(Date.now()/1000)-5;
+ const reader=w.clients.reader;
+ let busy=true;
+ w.clients.reader=withStudioBatchPacing({...reader,request:assert.fail,writeContract:assert.fail,
+  readContract(args){
+   if(busy&&args.functionName==='get')throw Error('Server busy: all 8 execution slots occupied');
+   return reader.readContract(args);
+  }},{intervalMs:0});
+ assert.equal((await w.run()).error,'Studio read temporarily unavailable');
+ assert.equal(w.saved().temporaryFailure,true);
+ assert.equal(w.saved().transactions.merge,undefined);
+ assert.equal(w.saved().transactions['adjudicate-r0'].hash,REVIEW);
+ assert.deepEqual(w.since().filter(e=>e.startsWith('write:')),[]);
+ busy=false;
+ const result=await w.run();
+ assert.equal(result.status,'credited',result.failure);
+ assert.deepEqual(w.since().filter(e=>e.startsWith('write:')),['write:confirm_merge']);
 });
 
 const studioReads=events=>events.filter(event=>/^(read|rpc|native|accepted|decision):/.test(event));

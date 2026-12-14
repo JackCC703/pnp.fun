@@ -103,6 +103,7 @@ test('a temporary history outage retries the same read without treating it as em
   const page=await recoverResearchOperation(()=>fetchHistoryPage({...query,page:1,limit:4}),{
     wait:async ms=>waits.push(ms),warn:()=>{},
   });
-  assert.deepEqual(waits,[15000]);
+  assert.equal(waits.length,1);
+  assert.ok(waits[0]>=12000&&waits[0]<=15000);
   assert.deepEqual(page,{items:[],total:0});
 });

@@ -1077,7 +1077,7 @@ async function main(){
  const readAhead=pipeline&&readAheadEnabled(process.env);
  let aheadIntake;
  function readAheadReads(github){
-  aheadIntake??=walletIntake(problem,withStudioBatchPacing(clientFor()));
+  aheadIntake??=walletIntake(problem,withStudioBatchPacing(clientFor(),{contractRead:clients.contractRead}));
   const readEvidence=async file=>(await readEvidenceFile(github,file))?.data??null;
   const waiting=preverifyWaitEnabled(process.env);
   const pending=waiting?preverifyPendingReader({github}):async()=>false;

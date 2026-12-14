@@ -2,6 +2,7 @@
 // transaction stages use the same exact-call journal as the historical pilot.
 import fs from 'node:fs';
 import {recoverExecutorOperation,recoverResearchOperation,temporaryResearchFailure} from './research-recovery.mjs';
+import {STUDIO_READ_EXIT,STUDIO_READ_MESSAGE,busyRead,contractReadLimit} from './studio-overload.mjs';
 import os from 'node:os';
 import path from 'node:path';
 import {execFile} from 'node:child_process';
@@ -23,7 +24,7 @@ import {journaledTransaction} from './journaled-transaction.mjs';
 import {walletIntake} from '../src/wallet-intake.mjs';
 import {journaledReview} from './review-transaction.mjs';
 import {routedImpactCall} from './federation-worker.mjs';
-import {clientFor,read,readAccepted,clean,sleep,retry,studioTransactionStatus,FinalizedExecutionError,STUDIO_CLIENT_ENDPOINT} from './runtime.mjs';
+import {clientFor,read,readAccepted,clean,sleep,retryStudioRead,studioTransactionStatus,FinalizedExecutionError,STUDIO_CLIENT_ENDPOINT} from './runtime.mjs';
 import {studioReadInterval,withStudioBatchPacing} from './batch-studio-client.mjs';
 import {classifyOpenWorkerStatus} from '../scripts/open-agent.mjs';
 import {requiresSubmittedClaim} from '../src/hosted-lean.mjs';
@@ -656,6 +657,8 @@ export async function verifierRun(problem,candidate,protocolRoot=PROTOCOL_ROOT,e
   }catch(error){
    // Older pinned verifiers use a single stderr line for transport failures.
    const diagnostic=error.stderr?.trim()||'';
+   // The SDK may have already logged a failed read to stderr.
+   if(error.code===STUDIO_READ_EXIT&&diagnostic.split(/\r?\n/).at(-1)===STUDIO_READ_MESSAGE)throw busyRead();
    if(/^(fetch failed|GitHub (408|429|500|502|503|504)|GitHub public identity request timed out|GitHub public identity lookup failed|The operation was aborted due to timeout)$/.test(diagnostic))
     throw Object.assign(Error('Network unavailable during proof verification'),{code:'RESEARCH_NETWORK'});
    if(diagnostic==='Isolated verifier rejected: Isolated stage rejected input: Proof reference reduction budget exceeded')
@@ -1158,10 +1161,11 @@ export function createOpenOperatorClients(d,env=process.env,observeRpc){
  // Counting requests is for the step log only: it must never stop a job.
  let rpc;
  try{rpc=observeRpc?.(executor[STUDIO_CLIENT_ENDPOINT]);}catch{}
- const reader=withStudioBatchPacing(executor,{intervalMs:studioReadInterval(env),runRequest:rpc?.asReader});
+ const contractRead=contractReadLimit();
+ const reader=withStudioBatchPacing(executor,{contractRead,intervalMs:studioReadInterval(env),runRequest:rpc?.asReader});
  const native=(method,args)=>read(reader,d.contract,method,args);
  const nativeAccepted=(method,args)=>readAccepted(reader,d.contract,method,args);
- return {verifier,executor,reader,native,nativeAccepted,rpc};
+ return {verifier,executor,reader,native,nativeAccepted,rpc,contractRead};
 }
 
 let nextClaimOptions;
@@ -1508,7 +1512,7 @@ async function main(){
   if(accepted.pending())await accepted.settle();
   // A saved release that Studio never executed is set aside first, so the PR is checked again.
   await retireUnexecutedRelease({report,save,
-   transactionStatus:async hash=>studioTransactionStatus(await retry(()=>executor.getTransaction({hash}))),
+   transactionStatus:async hash=>studioTransactionStatus(await retryStudioRead(()=>executor.getTransaction({hash}))),
    recordStatus:async()=>(await recordState()).status});
   const expired=await expireStaleUnmergedClaim({
    pr:current,claim,branchHead:branch=>github.branchHead(branch),
@@ -1616,7 +1620,8 @@ async function main(){
     const adjudicated=report.transactions[`adjudicate-r${current.round}`];
     const registry=new Map([[id,{mode:'live',evidenceJSON:report.evidenceJSON,evidenceDigest:digest(report.evidenceJSON),
      adjudicationTx:adjudicated.hash,round:current.round}]]);
-    const chain=new StudioAuthorityV6({client:executor,contract:d.contract,chainId:d.chainId,
+    // The authority only reads finalized state. The journal below owns the write.
+    const chain=new StudioAuthorityV6({client:reader,contract:d.contract,chainId:d.chainId,
      policy:problem.policyHash,priorPolicies:d.priorPolicyHashes??[],registry,github,appId:d.appId,verifierAppId:d.verifierAppId,branch:d.branch});
     chain.confirmMerge=async(_,head,merge)=>tx('merge',executor,'confirm_merge',[id,head,merge],current.status==='credited');
     return executeDecision({id,chain,github,evidenceCheck:'open-mathematics/evidence',journal:mergeJournal});
@@ -1706,7 +1711,7 @@ async function main(){
   // accepted transaction again), so the report says what it would say with the switch off.
   if(await settleOpenAcceptedRecord({report,readFinal:recordState,save,
    address:d.contract,sender:d.verifier,verified:verifiedRegistration,receiptForm,onDropped:error=>{cause=error;},
-   readRegistration:hash=>retry(()=>verifier.getTransaction({hash}))}).catch(readError=>{
+   readRegistration:hash=>retryStudioRead(()=>verifier.getTransaction({hash}))}).catch(readError=>{
    if(readError instanceof EvidenceChangedElsewhere)throw readError;
    failure+='\nFinalized record: '+safeError(readError);return 'unread';
   })==='dropped')console.warn('Registration did not finalize as accepted; the accepted record was dropped.');

@@ -5,6 +5,7 @@ import {abi,createAccount} from 'genlayer-js';
 import {studionet} from 'genlayer-js/chains';
 import {createStudioClient} from '../src/studio-client.mjs';
 import {rpcRateLimit,STUDIO_RATE_LIMIT_CODE} from '../src/rpc-errors.mjs';
+import {studioRead,readDelay} from './studio-overload.mjs';
 import {digest} from '../src/security.mjs';
 import {acceptedOutcome,normalize,verifyReceipt,verifyReceiptCall,verifyFinalizedOutcome} from '../src/studio.mjs';
 export const clean=x=>JSON.parse(JSON.stringify(normalize(x)),(k,v)=>['node_config','contract_state','execution_stats'].includes(k)?undefined:v);
@@ -92,10 +93,11 @@ export async function retry(fn,{wait=sleep}={}){
     throw Object.assign(Error(`Studio RPC rate limit reached (${STUDIO_RATE_LIMIT_CODE}).${guidance}`),{code:STUDIO_RATE_LIMIT_CODE,data});
    }
    if(attempt===5)throw error;
-   await wait(1500*attempt);
+   await wait(readDelay(1500*attempt,error));
   }
  }
 }
+export const retryStudioRead=(operation,options)=>retry(()=>studioRead(operation),options);
 const knownRegistrationErrors=new Set([
  'statement already reserved or credited',
  'duplicate or invalid contribution id',
@@ -232,7 +234,7 @@ async function pollFinality(client,hash,expected,acceptAccepted,{
   wait,
   now,
   step:async()=>{
-   const r=await retry(()=>client.getTransaction({hash}),{wait});
+   const r=await retryStudioRead(()=>client.getTransaction({hash}),{wait});
    const status=studioTransactionStatus(r);
    const receipt=finalReceipt(r,status,hash,expected,{trackPendingMerge,deferPendingMerge,deferPendingRegistration});
    if(receipt)return {settled:true,receipt,final:true};
@@ -264,8 +266,8 @@ export async function acceptedOrFinalized(client,hash,expected,options){
 }
 // Contract state including transactions that are ACCEPTED and not yet FINALIZED. It may
 // steer the worker; it never feeds a merge decision or a published number.
-export const readAccepted=async(client,address,method,args)=>normalize(await retry(()=>client.readContract({address,functionName:method,args,transactionHashVariant:'latest-nonfinal'})));
-export const read=async(client,address,method,args)=>normalize(await retry(()=>client.readContract({address,functionName:method,args,transactionHashVariant:'latest-final'})));
+export const readAccepted=async(client,address,method,args)=>normalize(await retryStudioRead(()=>client.readContract({address,functionName:method,args,transactionHashVariant:'latest-nonfinal'})));
+export const read=async(client,address,method,args)=>normalize(await retryStudioRead(()=>client.readContract({address,functionName:method,args,transactionHashVariant:'latest-final'})));
 export function saveJSON(file,value){
  const target=path.resolve(file),temporary=target+'.'+randomBytes(8).toString('hex')+'.tmp';
  let fd;
