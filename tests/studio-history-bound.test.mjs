@@ -122,7 +122,93 @@ test('a smaller page still has to match the original snapshot, exact offset and 
   }
 });
 
-test('a total that changes between pages of a bounded scan is refused', async () => {
+function prepended({ count = 43, added = 1, change, shrink = false } = {}) {
+  const calls = [];
+  const readPage = async request => {
+    const { page, limit } = request;
+    calls.push([page, limit]);
+    if (shrink && page === 2 && limit === 20) throw Object.assign(Error('Too big'), { code: 'RESPONSE_BYTE_LIMIT' });
+    const extra = calls.length === 1 ? 0 : added;
+    const history = explorer(count + extra, { at: i => T0 - (i - extra) * 60_000 });
+    const response = await history.readPage(request);
+    for (const row of response.transactions) {
+      const index = Number(row.hash) - extra;
+      row.hash = hashOf(index + 100);
+      if (index !== 0) row.type = 1;
+    }
+    change?.(response, calls.length);
+    return response;
+  };
+  return { calls, readPage };
+}
+
+test('a shifted page restarts once and recovers the new first-page call without broadcasting', async () => {
+  const history = prepended({ added: 2 });
+  const receipt = { hash: hashOf(100), from_address: sender, to_address: address, statusName: 'FINALIZED', result: 6,
+    result_name: 'MAJORITY_AGREE', leader_only: false, data: { calldata: { raw: [...Buffer.from(calldata, 'base64')] } },
+    consensus_data: { leader_receipt: [{ execution_result: 'SUCCESS' }],
+      validators: [{ mode: 'validator', vote: 'agree', execution_result: 'SUCCESS' }] } };
+  const transactions = {}, fetched = [];
+  await journaledTransaction({
+    client: { account: { address: sender },
+      readOperatorHistory: query => readOperatorHistory(query, history.readPage),
+      getTransaction: async ({ hash }) => { fetched.push(hash); return receipt; },
+      writeContract: async () => assert.fail('must never send a duplicate call') },
+    address, sender, method: 'adjudicate', args: ['id', 0], transactions, stage: 'adjudicate-r0',
+    save: async () => {}, notBefore: T0 - 30 * 60_000,
+  });
+  assert.deepEqual(history.calls, [[1, 20], [2, 20], [1, 20], [2, 20]]);
+  assert.deepEqual(fetched, [receipt.hash]);
+  assert.equal(transactions['adjudicate-r0'].hash, receipt.hash);
+});
+
+test('restart retains narrowed page size, complete history and exact ordered rows', async () => {
+  const history = prepended({ count: 25, shrink: true });
+  const rows = await readOperatorHistory({ address, sender, since: T0 - 3_600_000 }, history.readPage);
+  assert.deepEqual(history.calls, [[1, 20], [2, 20], [6, 4], ...Array.from({ length: 7 }, (_, i) => [i + 1, 4])]);
+  assert.deepEqual(rows.map(row => row.hash), Array.from({ length: 26 }, (_, i) => hashOf(100 + i)));
+  const full = prepended({ count: 10 });
+  const all = await readOperatorHistory({ address, sender, since: T0, complete: true }, full.readPage);
+  assert.deepEqual(full.calls, [[1, 4], [2, 4], [1, 4], [2, 4], [3, 4]]);
+  assert.equal(all.length, 11);
+});
+
+test('a second change, loss of a prior call or disorder aborts the restarted scan', async () => {
+  for (const [step, mutate] of [
+    [3, r => r.pagination.total++], [4, r => r.pagination.total++],
+    [3, r => r.transactions[1].hash = hashOf(999)], [4, r => r.transactions[1].hash = hashOf(999)],
+    [3, r => r.transactions[1].data.calldata = 'different'], [4, r => r.transactions[1].type = 2],
+    [3, r => r.transactions[0].created_at = new Date(T0 - 86_400_000).toISOString()],
+  ]) {
+    const history = prepended({ change: (r, n) => { if (n === step) mutate(r); } });
+    await assert.rejects(readOperatorHistory({ address, sender, since: T0 - 30 * 60_000 }, history.readPage),
+      /Incomplete or changing Studio history/);
+    assert.equal(history.calls.length, step);
+  }
+});
+
+test('a changed total cannot hide invalid metadata, rows, order, byte limits or the row cap', async () => {
+  for (const corrupt of [
+    r => r.pagination.page++, r => r.pagination.limit++, r => r.pagination.totalPages++,
+    r => r.transactions.pop(), r => r.transactions[0].hash = hashOf(999),
+    r => r.transactions[1].hash = r.transactions[0].hash,
+    r => r.transactions[1].from_address = address, r => r.transactions[1].type = 9,
+    r => { r.transactions[1].type = 2; delete r.transactions[1].data; },
+    r => r.transactions[1].data.calldata = 'a'.repeat(32 * 1024 * 1024),
+    r => r.transactions[1].created_at = new Date(T0).toISOString(),
+    r => delete r.transactions[1].created_at,
+  ]) {
+    const history = prepended({ change: (r, n) => { if (n === 2) corrupt(r); } });
+    await assert.rejects(readOperatorHistory({ address, sender, since: T0 - 30 * 60_000 }, history.readPage),
+      /Incomplete or changing|overlapping|Unexpected|Missing Studio history calldata|byte limit/);
+    assert.equal(history.calls.length, 2);
+  }
+  const cap = prepended({ count: MAX_HISTORY_SCAN_ROWS });
+  await assert.rejects(readOperatorHistory({ address, sender }, cap.readPage), /Incomplete or changing/);
+  assert.deepEqual(cap.calls, [[1, 4], [2, 4]]);
+});
+
+test('a changed total without the corresponding shifted rows is refused', async () => {
   const history = explorer(40, { totals: call => call === 1 ? 40 : 41 });
   await assert.rejects(readOperatorHistory({ address, sender, since: T0 - 30 * 60_000 }, history.readPage),
     /Incomplete or changing Studio history/);

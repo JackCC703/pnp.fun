@@ -10,10 +10,10 @@ import path from 'node:path';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {fileURLToPath,pathToFileURL} from 'node:url';
-import {createAccount} from 'genlayer-js';
+import {abi,createAccount} from 'genlayer-js';
 import {GitHub,executeDecision,latestCheck} from '../src/github.mjs';
 import {EvidenceChangedElsewhere,gitBlobSha,readEvidenceFile,serializeEvidenceFile} from './evidence-file.mjs';
-import {StudioAuthority,StudioAuthorityV6} from '../src/studio.mjs';
+import {StudioAuthority,StudioAuthorityV6,verifyFinalizedOutcome} from '../src/studio.mjs';
 import {ratchetBeats} from '../src/ratchet.mjs';
 import {canonical,digest} from '../src/security.mjs';
 import {verifyOpenCheckout,withPolicyGrace} from '../src/open-research.mjs';
@@ -305,6 +305,41 @@ export async function recordOpenFailure({report,error,failure=String(error.messa
   'The verifier reached its limit tracing proof reuse. The operator must resolve attribution before GenLayer review.',report.id);
  else if(registrationRejection)await check('open-mathematics/finalized','failure','GenLayer registration rejected',registrationRejection.reason,registrationRejection.hash);
  else if(report.status!=='credited'&&!preserveFinalized)await check(report.attestation?'open-mathematics/finalized':'open-mathematics/evidence','failure','Contribution processing stopped',report.error,report.id);
+}
+
+// A fresh concurrent registration can fail without opening a native window.
+// Only the exact failed call observed by this worker can release its slot.
+// The scheduler still checks the published report and terminal index entry.
+const duplicateRegistrations=new WeakMap();
+function duplicateRegistration(report,error,d,writer){
+ const entry=report.transactions.register,failed=entry?.failedReceipt;
+ if(!(error instanceof FinalizedExecutionError)||error.stage!=='register'||
+    error.reason!=='statement or artifact already reserved credited or historical'||
+    report.status!=='rejected'||report.registrationRejection?.reason!==error.reason||
+    report.registrationRejection.hash!==error.hash||report.temporaryFailure!==false||
+    report.record||report.recordAcceptedOnly||report.blockedConsensus||report.operatorStop||report.registrationPendingSince||
+    !Number.isFinite(Date.parse(report.completedAt))||Object.keys(report.transactions).length!==1||
+    entry?.hash!==error.hash||!/^0x[0-9a-f]{64}$/.test(error.hash)||!Number.isSafeInteger(entry.nonce)||entry.nonce<0||
+    !Number.isFinite(Date.parse(entry.signedAt))||Object.keys(entry).length!==5||
+    failed?.txExecutionResultName!=='FINISHED_WITH_ERROR'||failed.hash!==entry.hash||failed.method!=='register'||
+    failed.from_address?.toLowerCase()!==d.verifier.toLowerCase()||failed.to_address?.toLowerCase()!==d.contract.toLowerCase()||
+    canonical(failed)!==canonical(error.receipt)||typeof report.evidenceJSON!=='string')return;
+ verifyFinalizedOutcome(failed,{execution:'ERROR'});
+ const argsSha256=digest(abi.calldata.encode([report.evidenceJSON]));
+ if(failed.argsSha256!==argsSha256||canonical(entry.intent)!==canonical({
+  address:d.contract.toLowerCase(),sender:d.verifier.toLowerCase(),method:'register',argsSha256,independent:false,
+ }))return;
+ const result=Object.freeze({id:report.id,commentId:report.commentId,status:'registration-rejected',hash:entry.hash});
+ duplicateRegistrations.set(result,{writer,reportDigest:digest(clean(report))});
+ return result;
+}
+
+// Saved evidence alone cannot stand in for the native error on this exact
+// attempt. A restarted writer must follow the usual recovery path.
+export function confirmedDuplicateRegistration(result,writer,report){
+ const witness=duplicateRegistrations.get(result);
+ duplicateRegistrations.delete(result);
+ return Boolean(witness&&witness.writer===writer&&!writer.stopped&&witness.reportDigest===digest(report));
 }
 
 export async function bindOpenRegistration({github,report,candidate,problem,expire,save}){
@@ -1081,6 +1116,15 @@ export function openIndexEntry({report,problem,claim,id,commentId,reportPath=`re
  };
 }
 
+// The exact published row includes the first decision time on intake-enabled
+// tracks. A fresh registration rejection has no earlier decision to inherit.
+export function publishedOpenIndexEntry(args,previous){
+ const entry=openIndexEntry(args);
+ if([6,7].includes(args.problem.policy?.version)&&['approved','credited','invalid','rejected'].includes(entry.status)&&intakeMode('cooldown')!=='off')
+  entry.decidedAt=previous?.decidedAt||(previous?.status===entry.status?previous.updatedAt:entry.updatedAt);
+ return entry;
+}
+
 // updateIndex (optional) owns the index read-modify-write: it hands apply the current index
 // and may call it again on a fresh read when its write was refused.
 export async function writeOpenReport({report,problem,claim,id,commentId,getFile,putFile,updateIndex}){
@@ -1099,9 +1143,7 @@ export async function writeOpenReport({report,problem,claim,id,commentId,getFile
   index.mode='live-github-studio';
   index.deployment=Object.fromEntries(['protocolVersion','contract','problem','repository','branch','chainId','windowSeconds'].map(key=>[key,d[key]]));
   const previous=index.entries.find(appliesToClaim);
-  const entry=openIndexEntry({report,problem,claim,id,commentId,reportPath});
-  if([6,7].includes(problem.policy?.version)&&['approved','credited','invalid','rejected'].includes(entry.status)&&intakeMode('cooldown')!=='off')
-   entry.decidedAt=previous?.decidedAt||(previous?.status===entry.status?previous.updatedAt:entry.updatedAt);
+  const entry=publishedOpenIndexEntry({report,problem,claim,id,commentId,reportPath},previous);
   index.entries=index.entries.filter(entry=>!appliesToClaim(entry));
   index.entries.unshift(entry);
  };
@@ -1860,6 +1902,10 @@ async function main(){
   // Retry publishing the known outcome without recomputing the submitted proof.
   await recordOpenFailure({report,error:cause,failure,save:()=>recoverResearchOperation(save),check,finalizedCheck,releaseOnly:candidate.recoveryOnly===true});
   if(temporaryResearchFailure(cause))throw cause;
+  if(reservation&&!options.writer.stopped&&cause===error&&cause===verifiedRegistration){
+   const duplicate=duplicateRegistration(report,cause,d,options.writer);
+   if(duplicate)return duplicate;
+  }
   throw Error(failure);
  }
  if(creditPending)return {id,commentId,status:'credit-pending',dueAt:openCreditDueAt(report)};

@@ -32,11 +32,16 @@ export const MAX_HISTORY_SCAN_ROWS = 1000;
 export async function readOperatorHistory({ address, sender, since, complete = false }, readPage = fetchHistoryPage) {
   if (!addressPattern.test(address) || !addressPattern.test(sender)) throw Error('Invalid Studio history addresses');
   if (since !== undefined && !(Number.isSafeInteger(since) && since > 0)) throw Error('Invalid Studio history lower bound');
-  const contract = address.toLowerCase(), operator = sender.toLowerCase();
-  const seen = new Set(), rows = [];
   // Only fresh, time-bounded worker calls need the wider page. Retain the
   // original page size for uncertain broadcasts and full-history readers.
-  let total, offset = 0, limit = since !== undefined && !complete ? 20 : 4, calldataBytes = 0;
+  return scanHistory({ address, sender, since, complete }, readPage, since !== undefined && !complete ? 20 : 4);
+}
+
+async function scanHistory(query, readPage, limit, restart) {
+  const { address, sender, since, complete } = query;
+  const contract = address.toLowerCase(), operator = sender.toLowerCase();
+  const seen = new Map(), rows = [];
+  let total, offset = 0, calldataBytes = 0, lostOrder = false;
   let bounded = since !== undefined, newest = Infinity, reachedBound = false;
   do {
     const page = offset / limit + 1;
@@ -53,21 +58,30 @@ export async function readOperatorHistory({ address, sender, since, complete = f
     const meta = result?.pagination, items = result?.transactions;
     if (!meta || meta.page !== page || meta.limit !== limit || !Number.isSafeInteger(meta.total) ||
         meta.total < 0 || meta.totalPages !== Math.ceil(meta.total / limit) ||
-        (total !== undefined && meta.total !== total) || !Array.isArray(items) ||
+        (restart && meta.total !== restart.total) || !Array.isArray(items) ||
         items.length !== Math.min(limit, meta.total - offset)) throw Error('Incomplete or changing Studio history');
+    let shifted;
+    if (total !== undefined && meta.total !== total) {
+      // Only allow a prepend with exactly the expected overlap.
+      // Pin the fields relevant to receipt recovery, never reuse partial results.
+      const added = meta.total - total;
+      if (added < 1 || added > Math.min(offset, limit)) throw Error('Incomplete or changing Studio history');
+      shifted = new Array(added).concat([...seen.values()]);
+      for (let i = 0; i < added; i++) seen.delete(shifted[offset + i][0]);
+      newest = Infinity; // Validate this shifted page in its own chronological order.
+    }
     total = meta.total;
     // A history that fits is read whole when the caller asked for a complete scan.
     if (bounded && complete && total <= MAX_HISTORY_SCAN_ROWS) bounded = false;
     if (!bounded && total > MAX_HISTORY_SCAN_ROWS) throw Error('Incomplete or changing Studio history');
-    for (const row of items) {
+    for (const [i, row] of items.entries()) {
       if (!hashPattern.test(row?.hash) || seen.has(row.hash.toLowerCase())) throw Error('Invalid or overlapping Studio history page');
-      seen.add(row.hash.toLowerCase());
       if (bounded) {
         const created = typeof row.created_at === 'string' ? Date.parse(row.created_at) : NaN;
         if (!Number.isFinite(created) || created > newest) {
           // Without a trustworthy order the bound proves nothing; read everything instead.
-          bounded = false; reachedBound = false;
-          if (total > MAX_HISTORY_SCAN_ROWS) throw Error('Incomplete or changing Studio history');
+          bounded = false; reachedBound = false; lostOrder = true;
+          if (restart || total > MAX_HISTORY_SCAN_ROWS) throw Error('Incomplete or changing Studio history');
         } else {
           newest = created;
           if (created < since) reachedBound = true;
@@ -75,7 +89,15 @@ export async function readOperatorHistory({ address, sender, since, complete = f
       }
       // The explorer's address filter is bidirectional. Only an outbound operator call can match.
       const from = row.from_address?.toLowerCase(), to = row.to_address?.toLowerCase();
-      if (from !== operator || to !== contract) {
+      const hash = row.hash.toLowerCase();
+      const outbound = from === operator && to === contract;
+      const witness = [hash, bounded ? newest : null, outbound];
+      if (outbound) witness.push(row.type, row.nonce, row.triggered_by_hash, row.data?.calldata);
+      const expected = (shifted ?? restart?.prefix)?.[offset + i];
+      if (expected && expected.some((value, j) => value !== witness[j])) throw Error('Incomplete or changing Studio history');
+      if (shifted) shifted[offset + i] = witness;
+      seen.set(hash, witness);
+      if (!outbound) {
         if ((from === contract && to === operator) || (operator === contract && (from === contract || to === contract))) continue;
         throw Error('Unexpected transaction in filtered Studio history');
       }
@@ -91,7 +113,14 @@ export async function readOperatorHistory({ address, sender, since, complete = f
     if (bounded && !reachedBound && offset >= MAX_HISTORY_SCAN_ROWS && offset < total) {
       throw Error('Incomplete or changing Studio history');
     }
+    if (shifted) {
+      if (lostOrder) throw Error('Incomplete or changing Studio history');
+      // Restart only after validating the whole page. Keep any byte-limit
+      // fallback, and pin the new total even on the next first page.
+      return scanHistory(query, readPage, limit, { total, prefix: shifted });
+    }
   } while (total === undefined || (offset < total && !(bounded && reachedBound)));
+  if (restart && offset < restart.prefix.length) throw Error('Incomplete or changing Studio history');
   return rows;
 }
 

@@ -4,6 +4,7 @@
 // finalized state only and `nativeAccepted` from accepted state. Every Studio read and write
 // is logged in order in `state.events`.
 import test from 'node:test';
+import {crc32} from 'node:zlib';
 import {EvidenceChangedElsewhere} from '../github/evidence-file.mjs';
 import {REGISTRATION_WAIT_MS,legacyRegistrationFence} from '../github/open-select.mjs';
 import assert from 'node:assert/strict';
@@ -263,7 +264,7 @@ async function acceptedWorld({large=false,signedPolicy}={}){
  const since=()=>{const events=state.events.slice(mark);mark=state.events.length;return events;};
  const eventPath=path.join(temp,'dispatch.json');
  fs.writeFileSync(eventPath,JSON.stringify({inputs:{comment_id:String(COMMENT)}}));
- return {state,saved,id,tx,script,since,github,clients,problem,candidate,
+ return {state,saved,id,tx,script,since,github,clients,problem,candidate,root,files,
   snapshot:()=>({files:[...files],pr:state.pr,txs:state.txs}),
   restore(snapshot){
    for(const [name,value] of snapshot.files)files.set(name,value);
@@ -1422,3 +1423,124 @@ test('a resumed confirmation still at ACCEPTED waits for FINALIZED on the same h
  assert.ok(events.indexOf('native:get:credited')>events.indexOf('read:confirm_merge:FINALIZED'));
  assert.equal(events.some(e=>e.startsWith('write:')),false);
 });
+
+// A signed artifact for a fresh reservation. Exercise the real cache reader,
+// signer journal, failure publication and scheduler without contacting GitHub.
+function storedPreverify(id,attestation){
+ const data=Buffer.from(JSON.stringify({version:1,id,ok:true,attestation})),name=Buffer.from('preverify.json');
+ const local=Buffer.alloc(30),central=Buffer.alloc(46),end=Buffer.alloc(22);
+ local.writeUInt32LE(0x04034b50);local.writeUInt16LE(name.length,26);
+ central.writeUInt32LE(0x02014b50);central.writeUInt16LE(name.length,28);
+ for(const [b,o] of [[local,14],[central,16]]){
+  b.writeUInt32LE(crc32(data),o);b.writeUInt32LE(data.length,o+4);b.writeUInt32LE(data.length,o+8);
+ }
+ end.writeUInt32LE(0x06054b50);end.writeUInt16LE(1,8);end.writeUInt16LE(1,10);
+ end.writeUInt32LE(central.length+name.length,12);end.writeUInt32LE(local.length+name.length+data.length,16);
+ return Buffer.concat([local,name,data,central,name,end]);
+}
+const duplicateContent='statement or artifact already reserved credited or historical';
+async function duplicatePass(t,{reason=duplicateContent,mutate,fail,large=false}={}){
+ const w=await acceptedWorld({large});
+ t.after(w.cleanup);
+ const {problem,candidate,files,github,clients,id}=w;
+ const attestation=w.saved().attestation,zip=storedPreverify(id,attestation);
+ files.delete(`reports/${id}.json`);files.set('index.json',{entries:[]});
+ t.mock.method(globalThis,'fetch',async()=>new Response(zip));
+ const request=github.request;
+ let checks=0;
+ github.request=async(path,options)=>{
+  if(path.startsWith('/actions/artifacts?'))return {artifacts:[{name:'open-preverify-'+id,id:1,size_in_bytes:zip.length}]};
+  const result=await request(path,options);
+  if(path==='/check-runs'&&options.body.name==='open-mathematics/finalized'){
+   checks++;
+   if(fail==='check')throw Error('check response lost');
+  }
+  return result;
+ };
+ w.state.fail.register=true;
+ w.state.alterReceipt=r=>{
+  r.consensus_data.leader_receipt[0].result.payload=reason;
+  if(fail==='wrong sender')r.from_address=address('6');
+  return r;
+ };
+ clients.verifier.writeContractWithIntent=async(call,before)=>{
+  await before({nonce:5,signedAt:new Date().toISOString()});
+  const hash=await clients.verifier.writeContract(call);
+  if(fail==='broadcast')throw Error('broadcast response lost');
+  return hash;
+ };
+ const next={id:'next',claim:{...candidate.claim,pr:PR+1},commentId:COMMENT+1,createdAt:CREATED};
+ const calls=[],log=[];
+ const env={GITHUB_RUN_ID:'1',OPEN_WORKER_CONCURRENCY:'8',OPEN_WORKER_SHORT_RECEIPTS:'1',GITHUB_EVENT_NAME:'schedule'};
+ const execute=drainClaimExecutor({env,github,clients,problem,protocolRoot:w.root,pipeline:true,actOnAccepted:true});
+ const result=await drainOpenClaimPipeline({env,github,problem,maxClaims:2,strictBranch:async()=>false,
+  intake:{contract:address('7'),has:async()=>true},readEvidence:async file=>structuredClone(files.get(file)??null),
+  selectClaim:async({excludeCommentIds})=>[candidate,next].find(c=>!excludeCommentIds.has(c.commentId)),
+  planBuild:async()=>({needs_lean:false}),
+  claimKeys:async({selected})=>({id:selected.id,author:AUTHOR,wallet:candidate.claim.wallet.toLowerCase(),known:true,
+   dependencies:[],paths:[],ratchet:null,...(selected===candidate?{proof:digest(attestation.evidence)}:{})}),
+  executeClaim:async args=>{
+   calls.push(args.commentId);
+   if(args.commentId===COMMENT+1)return {id:next.id,commentId:next.commentId,status:'invalid'};
+   const outcome=await execute(args);
+   if(fail==='stopped')args.writer.stop();
+   const changed=mutate?.(w.saved(),w.index(),files,outcome);
+   return changed?.status==='registration-rejected'?changed:outcome;
+  },log:{log:s=>log.push(s),warn:s=>log.push(s)}});
+ return {result,w,calls,checks,log};
+}
+test('the first intake decision timestamp is part of the exact duplicate registration entry',async t=>{
+ const before=process.env.OPEN_INTAKE_COOLDOWN;
+ process.env.OPEN_INTAKE_COOLDOWN='report';
+ t.after(()=>{if(before===undefined)delete process.env.OPEN_INTAKE_COOLDOWN;else process.env.OPEN_INTAKE_COOLDOWN=before;});
+ const {w,calls,log}=await duplicatePass(t,{large:true});
+ assert.equal(w.saved().registrationRejection?.reason,duplicateContent,JSON.stringify(log));
+ assert.equal(w.index().decidedAt,w.saved().updatedAt);
+ assert.deepEqual(calls,[COMMENT,COMMENT+1],JSON.stringify(log));
+});
+
+test('a finalized duplicate registration releases the slot after publishing the exact report and index',async t=>{
+ const {result,w,calls,checks,log}=await duplicatePass(t);
+ assert.equal(w.saved().registrationRejection?.reason,duplicateContent,JSON.stringify(log));
+ assert.deepEqual(calls,[COMMENT,COMMENT+1],JSON.stringify(log));
+ assert.equal(result.stopReason,'batch-limit');
+ assert.equal(checks,1);
+ assert.deepEqual(w.state.events.filter(e=>e.startsWith('write:')),['write:register']);
+ assert.equal(w.index().needsResume,false);
+});
+
+for(const [name,mutate] of [
+ ['missing report',(r,i,files)=>files.delete(i.report)],
+ ['stale report',r=>r.updatedAt=CREATED],
+ ['stale index',(r,i)=>i.updatedAt=CREATED],
+ ['missing index',(r,i,files)=>files.get('index.json').entries=[]],
+ ['missing index file',(r,i,files)=>files.delete('index.json')],
+ ['wrong decision timestamp',(r,i)=>i.decidedAt=CREATED],
+ ['wrong deployment',(r,i,files)=>files.get('index.json').deployment.contract=address('6')],
+ ['duplicate entry',(r,i,files)=>files.get('index.json').entries.push(structuredClone(i))],
+ ['resumable entry',(r,i)=>i.needsResume=true],
+ ['wrong scope',(r,i)=>i.contract=address('6')],
+ ['wrong claim',r=>r.claim.claim.nonce=hash('a')],
+ ['wrong head',(r,i)=>i.head=commit('5')],
+ ['wrong comment',r=>r.commentId++],
+ ['wrong hash',r=>r.transactions.register.hash=REVIEW],
+ ['wrong nonce',r=>r.transactions.register.nonce++],
+ ['no receipt',r=>delete r.transactions.register.failedReceipt],
+ ['changed calldata',r=>r.evidenceJSON+=' '],
+ ['success receipt',r=>r.transactions.register.receipt={hash:REGISTER}],
+ ['other stage',r=>r.transactions['adjudicate-r0']={hash:REVIEW}],
+ ['unconfirmed response',(r,i,files,outcome)=>({...outcome})],
+])test('parallel registration stops on '+name,async t=>{
+ const {result,calls,w}=await duplicatePass(t,{mutate,large:name==='wrong decision timestamp'});
+ assert.equal(result.stopReason,'concurrent-recovery');
+ assert.deepEqual(calls,[COMMENT]);
+ assert.deepEqual(w.state.events.filter(e=>e.startsWith('write:')),['write:register']);
+});
+
+for(const fail of ['broadcast','check','stopped','wrong sender','other rejection'])
+ test('parallel registration cannot continue on '+fail,async t=>{
+  const {result,calls,w}=await duplicatePass(t,{fail,reason:fail==='other rejection'?REJECTION:duplicateContent});
+  assert.equal(result.stopReason,'concurrent-recovery');
+  assert.deepEqual(calls,[COMMENT]);
+  assert.deepEqual(w.state.events.filter(e=>e.startsWith('write:')),['write:register']);
+ });
