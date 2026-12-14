@@ -123,13 +123,30 @@ test('a late wake leaves an active sweep to finish that exact claim',async()=>{
  const q=await queue(1),[claim]=q.claims;
  const request=q.github.request;
  q.github.request=async url=>{
-  if(url==='/actions/workflows/preverify.yml/runs?per_page=100')return {workflow_runs:[
+  if(url==='/actions/workflows/preverify.yml/runs?status=in_progress&per_page=100')return {workflow_runs:[
    {id:123,status:'in_progress',display_title:'Open research pre-verification',event:'schedule'}]};
   if(url==='/actions/runs/123/artifacts?per_page=100')return {artifacts:[
    {name:preverifyStartedName(claim.id),created_at:new Date().toISOString()}]};
   return request(url);
  };
  assert.equal(await commentTrigger(q,claim,{body:'Open-Mathematics-Process: '+claim.commentId,submitted:async()=>true}),null);
+});
+
+test('a late wake ignores its own issue run but yields to a manual verification of this comment after a long queue',async()=>{
+ const q=await queue(1),[claim]=q.claims;
+ const request=q.github.request;
+ const runs=[{id:7,event:'issue_comment',status:'in_progress',display_title:'Open research pre-verification PR 1',
+  actor:{id:AUTHOR},created_at:new Date().toISOString()}];
+ q.github.request=async url=>{
+  if(url==='/actions/workflows/preverify.yml/runs?status=in_progress&per_page=100')return {workflow_runs:runs};
+  if(url==='/actions/runs/8/jobs?filter=latest&per_page=1')return {jobs:[{run_id:8,status:'in_progress',started_at:new Date().toISOString()}]};
+  return request(url);
+ };
+ const wake=()=>commentTrigger(q,claim,{body:'Open-Mathematics-Process: '+claim.commentId,submitted:async()=>true});
+ assert.equal((await wake())?.candidate.id,claim.id);
+ runs.push({id:8,event:'workflow_dispatch',status:'in_progress',display_title:'Open research pre-verification comment '+claim.commentId,
+  created_at:new Date(Date.now()-2*PREVERIFY_RUN_MAX_AGE_MS).toISOString()});
+ assert.equal(await wake(),null);
 });
 
 test('the sweep takes the oldest funded claim that has no result, no run and no index entry',async()=>{
