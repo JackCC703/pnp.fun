@@ -111,6 +111,12 @@ export function loadOpenProblem(directory,{requireDeployment=true}={}){
    validateRetiredClaims(problem,data);
    problem.retiredClaims=data;
   }
+  const archive='.open-math/retired-archive.json';
+  if(fs.lstatSync(path.join(root,archive),{throwIfNoEntry:false})){
+   const data=parseProblemJSON(readProblemFile(root,archive,192*1024),'Retired archive');
+   validateRetiredArchive(problem,data);
+   problem.retiredArchive=data;
+  }
  }
  return problem;
 }
@@ -154,7 +160,7 @@ export function acceptedOpenProtocolCommits(problem){
  return [problem.descriptor.protocol.commit,...(problem.descriptor.protocol.previousCommits||[])];
 }
 
-// Versions 2 and 3 are specific to these two ledger and policy pairs. A new
+// Versions 2 through 4 are specific to these two ledger and policy pairs. A new
 // deployment or policy rotation must not inherit these exceptions.
 const retiredClaimLedgers=new Map([
  ['verified-ethereum',{contract:'0x10092E065eA4cdbc29Be45Fc832E987b12192899',
@@ -168,7 +174,7 @@ function retiredClaimScope(problem,data){
     data.repository!==d.repository||data.chainId!==d.chainId||data.contract!==d.contract)return false;
  if(data.version===1)return d.problem==='verified-ethereum';
  const ledger=retiredClaimLedgers.get(d.problem);
- return (data.version===2||data.version===3)&&ledger&&ledger.contract===d.contract&&ledger.policyHash===problem.policyHash&&
+ return [2,3,4].includes(data.version)&&ledger&&ledger.contract===d.contract&&ledger.policyHash===problem.policyHash&&
   data.policyHash===problem.policyHash&&d.policyHash===problem.policyHash;
 }
 const retiredCommit=(data,row)=>data.version===1?data.protocolCommit:row.protocolCommit;
@@ -176,11 +182,25 @@ const retiredCommit=(data,row)=>data.version===1?data.protocolCommit:row.protoco
 // Optional data in the trusted main checkout. Never extend the general pin
 // list, including for CLI signing, or read an exception from the PR branch.
 export function validateRetiredClaims(problem,data){
+ need(data?.version!==4,'invalid retired claim scope');
+ validateRetiredRows(problem,data,false);
+}
+
+// Keep the small legacy file readable by workers still draining older jobs.
+// The archive preserves individual signed comments when a busy pin retires.
+export function validateRetiredArchive(problem,data){
+ need(data?.version===4,'invalid retired claim archive version');
+ validateRetiredRows(problem,data,true);
+}
+
+function validateRetiredRows(problem,data,archive){
  const v1=data?.version===1,v3=data?.version===3;
  need(exact(data,['version','repository','chainId','contract',v1?'protocolCommit':'policyHash','claims'])&&
   retiredClaimScope(problem,data)&&
-  Array.isArray(data.claims)&&data.claims.length>=1&&data.claims.length<=(v3?12:8),'invalid retired claim scope');
- const ids=new Set(),digests=new Set(),pins=new Set(),active=acceptedOpenProtocolCommits(problem);
+  Array.isArray(data.claims)&&data.claims.length>=1&&data.claims.length<=(archive?512:v3?12:8),'invalid retired claim scope');
+ const legacy=archive?problem.retiredClaims?.claims??[]:[];
+ const ids=new Set(legacy.map(row=>row.commentId)),legacyDigests=new Set(legacy.map(row=>row.claimDigest));
+ const digests=new Map(),pins=new Set(),active=acceptedOpenProtocolCommits(problem);
  const fields=['claimDigest','commentId','createdAt','authorId'];
  if(!v1)fields.push('protocolCommit');
  for(const row of data.claims){
@@ -188,20 +208,28 @@ export function validateRetiredClaims(problem,data){
    [row.commentId,row.authorId].every(n=>Number.isSafeInteger(n)&&n>0)&&
    typeof row.createdAt==='string'&&/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(row.createdAt)&&
    Number.isFinite(Date.parse(row.createdAt))&&new Date(row.createdAt).toISOString()===row.createdAt.slice(0,-1)+'.000Z'&&
-   !ids.has(row.commentId)&&!digests.has(row.claimDigest),'invalid or duplicate retired claim');
+   !ids.has(row.commentId)&&!legacyDigests.has(row.claimDigest),'invalid or duplicate retired claim');
   const pin=retiredCommit(data,row);
   need(isCommit(pin)&&!active.includes(pin),'invalid retired claim pin');
+  // A repost has its own GitHub identity and funding. Never substitute one
+  // comment for another, even when both carry the same signed envelope.
+  const prior=digests.get(row.claimDigest);
+  need(!prior||(archive&&prior.authorId===row.authorId&&prior.protocolCommit===pin),'duplicate retired claim digest');
   pins.add(pin);
-  need(pins.size<=(v3?3:2),'too many retired claim pins');
+  need(pins.size<=(archive?8:v3?3:2),'too many retired claim pins');
   ids.add(row.commentId);
-  digests.add(row.claimDigest);
+  digests.set(row.claimDigest,row);
  }
+}
+
+export function retiredOpenComment(problem,commentId){
+ return problem.retiredClaims?.claims.find(row=>row.commentId===commentId)??
+  problem.retiredArchive?.claims.find(row=>row.commentId===commentId);
 }
 
 export function acceptedOpenClaimPin(problem,claim,{commentId,createdAt,authorId}={}){
  if(acceptedOpenProtocolCommits(problem).includes(claim.protocol_commit))return true;
- const data=problem.retiredClaims;
- return Boolean(data&&retiredClaimScope(problem,data)&&claim.policy===problem.policyHash&&
+ return [problem.retiredClaims,problem.retiredArchive].some(data=>data&&retiredClaimScope(problem,data)&&claim.policy===problem.policyHash&&
   claim.repository===data.repository&&claim.chainId===data.chainId&&claim.contract===data.contract&&
   data.claims.some(row=>row.commentId===commentId&&row.createdAt===createdAt&&row.authorId===authorId&&
    retiredCommit(data,row)===claim.protocol_commit&&row.claimDigest===digest(claim)));
