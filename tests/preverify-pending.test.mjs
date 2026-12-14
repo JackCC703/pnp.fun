@@ -175,14 +175,14 @@ test('the run list is read once within the ttl and again after it',async()=>{
  assert.equal(calls.list,2);
 });
 
-test('the default ttl is twenty-five seconds',async()=>{
+test('the default ttl is forty-five seconds',async()=>{
  const clock={t:0};
  const {pending,calls}=reader({prs:new Map(),clock});
  await pending(candidate());
- clock.t=24_999;
+ clock.t=44_999;
  await pending(candidate());
  assert.equal(calls.list,1);
- clock.t=25_000;
+ clock.t=45_000;
  await pending(candidate());
  assert.equal(calls.list,2);
 });
@@ -959,13 +959,13 @@ test('a late active job is checked only for its matching author or manual dispat
  assert.equal(await pending(candidate(12)),false,'a stale job cannot renew its own clock');
  assert.equal(await pending(candidate(99,777)),false);
  assert.deepEqual(calls,[123,125]);
- clock+=30_000;
+ clock+=45_000;
  runs[0].run_attempt=2;
  starts.set(123,clock);
  assert.equal(await pending(candidate(12)),true);
  assert.deepEqual(calls,[123,125,123]);
  runs.length=0;
- clock+=30_000;
+ clock+=45_000;
  assert.equal(await pending(candidate(12)),false,'completed run is dropped');
 });
 

@@ -1,3 +1,4 @@
+import {AsyncLocalStorage} from 'node:async_hooks';
 import {createHash} from 'node:crypto';
 import {canonical,digest} from './security.mjs';
 
@@ -62,11 +63,38 @@ class GitObjectCache {
   }
 }
 
+function classifySite(path,method){
+  if(method!=='GET')return typeof path==='string'&&path.startsWith('/contents/')?'contents.write':'other';
+  if(typeof path!=='string')return 'other';
+  if(/^\/pulls\/\d+(?:$|\?)/.test(path))return 'pulls.get';
+  if(/^\/pulls(?:$|\?)/.test(path))return 'pulls.list';
+  if(/^\/issues\/comments\/\d+(?:$|\?)/.test(path))return 'issues.comments.get';
+  if(/^\/issues(?:\/\d+)?\/comments(?:$|\?)/.test(path))return 'issues.comments.list';
+  if(path.startsWith('/contents/research/submissions/'))return 'contents.submission.get';
+  if(path.startsWith('/contents/'))return 'contents.evidence.get';
+  if(path.startsWith('/git/ref/'))return 'git.ref';
+  if(path.startsWith('/compare/'))return 'git.compare';
+  if(path.startsWith('/git/trees/'))return 'git.tree';
+  if(path.startsWith('/git/blobs/'))return 'git.blob';
+  if(/^\/actions\/artifacts(?:$|\?)/.test(path))return /[?&]name=/.test(path)?'actions.artifacts.byName':'actions.artifacts.page';
+  if(/^\/actions\/(?:workflows\/[^/]+\/runs|runs(?:\/|$|\?))/.test(path))return 'actions.runs';
+  if(/^\/rules(?:ets)?\//.test(path))return 'rules';
+  if(/^\/commits\/[a-f0-9]{40}\/check-runs(?:$|\?)/.test(path))return 'checks.get';
+  return 'other';
+}
+
 export class GitHub {
   #objects=new GitObjectCache();
   #core=null;
   #totals={cached:0,graphql:0,write:0,evidence:0,actions:0,git:0,pulls:0,other:0};
+  #bySite=new Map();
+  #scope=new AsyncLocalStorage();
+  #byScope=new Map();
   requestCounts(){return {...this.#totals};}
+  noteCacheHit(){this.#totals.cached++;}
+  withScope(scope,fn){const label=typeof scope==='string'&&scope?scope:'unscoped';return this.#scope.run(label,fn);}
+  siteCounts(){return Object.fromEntries([...this.#bySite.entries()].sort(([a],[b])=>a.localeCompare(b)));}
+  scopeCounts(){return Object.fromEntries([...this.#byScope.entries()].sort(([a],[b])=>a.localeCompare(b)));}
   constructor({repository,token,fetcher=fetch}){if(!/^[\w.-]+\/[\w.-]+$/.test(repository))throw Error('Repository enrollment required');this.repository=repository;this.token=token;this.fetcher=fetcher;this.requests=0;this.rate=null;}
   // Keep the latest response for logging. For admission use the core budget
   // separately: other resources may have a different allowance and reset time.
@@ -99,6 +127,10 @@ export class GitHub {
       path.startsWith('/actions/')?'actions':/^\/(?:git|compare)\//.test(path)?'git':
       /^\/(?:pulls|issues)\//.test(path)?'pulls':'other';
     this.#totals[category]++;
+    const site=classifySite(path,method);
+    this.#bySite.set(site,(this.#bySite.get(site)||0)+1);
+    const scope=this.#scope.getStore();
+    if(scope)this.#byScope.set(scope,(this.#byScope.get(scope)||0)+1);
     if(!r.ok){
       const err=Error(`GitHub ${r.status}`);
       if((r.status===403||r.status===429)&&r.headers?.get?.('x-ratelimit-remaining')==='0'){
@@ -115,6 +147,8 @@ export class GitHub {
   async graphql(query,variables={}){
     if(!this.token)throw Error('GitHub token required for GraphQL');
     this.#totals.graphql++;
+    const scope=this.#scope.getStore();
+    if(scope)this.#byScope.set(scope,(this.#byScope.get(scope)||0)+1);
     const r=await this.fetcher('https://api.github.com/graphql',{method:'POST',headers:{Accept:'application/vnd.github+json',Authorization:`Bearer ${this.token}`,'X-GitHub-Api-Version':'2022-11-28','Content-Type':'application/json'},body:JSON.stringify({query,variables}),signal:AbortSignal.timeout(20000)});
     if(!r.ok){
       const err=Error(`GitHub ${r.status}`);
@@ -253,7 +287,7 @@ async function waitForMerge({d,github,journal,policy,finalCheck,evidenceCheck,wa
   for(let attempt=0;attempt<=timeoutMs/pollMs;attempt++){
     if(attempt)await wait(Math.min(pollMs,Math.max(0,deadline-now())));
     if(now()>=deadline)timeout();
-    const current=await snapshot(attempt===0?policy:undefined);
+    const current=await snapshot(policy);
     if(current.merged)return current;
     const [finalChecks,evidenceChecks]=await Promise.all([
       github.checks(d.head,'open-mathematics/finalized'),github.checks(d.head,evidenceCheck),
@@ -276,6 +310,9 @@ async function waitForMerge({d,github,journal,policy,finalCheck,evidenceCheck,wa
       if(ready.merged||(ready.mergeable===true&&stateReady(ready.mergeable_state)))return ready;
     }
   }
+  const finalPolicy=await github.protection(d.branch);
+  requireMergePolicy(finalPolicy,d,evidenceCheck);
+  if(canonical(finalPolicy)!==canonical(policy))throw Error('Branch protection changed before merge');
   timeout();
 }
 // The caller supplies a chain adapter, never a user-provided verdict. The chain

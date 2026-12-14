@@ -738,11 +738,24 @@ export async function selectOpenClaim(args){
 
 // Memoize absent reports/<id>.json across repeated scans in the same selection session.
 const sessionMissingReportIds=new WeakMap();
+const BRANCH_HEAD_TTL_MS=20_000;
+const PR_CACHE_TTL_MS=20_000;
+const MISSING_REPORT_TTL_MS=45_000;
+const REPORT_CACHE_TTL_MS=30_000;
+const UP_TO_DATE_TTL_MS=300_000;
+const VERIFIED_NULL_REUSE_MS=10_000;
+const UNFUNDED_BACKOFF_MS=[5*60_000,15*60_000,60*60_000];
+const PR_STATE_SKIP_MS=60*60_000;
+function defineHidden(obj,key,value){
+ if(obj&&typeof obj==='object'&&Object.isExtensible(obj))
+  Object.defineProperty(obj,key,{value,enumerable:false,configurable:true,writable:true});
+}
 
 // pollIntake:false never waits for a wallet submission (the gate job already waited
 // outside the executor lock). skipResumableIds remembers saved claims this pass
 // found unselectable, so a repeated scan does not re-read them.
-async function scanOpenClaim({github,problem,event={},eventName,readEvidence,intake,wait=delay,excludeCommentIds,skipCommentIds,pollIntake=true,skipResumableIds,missingReportIds,
+async function scanOpenClaim({github,problem,event={},eventName,readEvidence,intake,wait=delay,excludeCommentIds,skipCommentIds,
+ permanentSkips,mutableSkips,turnExcludedCommentIds,drainCache,pollIntake=true,skipResumableIds,missingReportIds,
  listPulls=listOpenPullRequests,listComments=pullRequestComments,checkBudget,selectedAuthors,capHoldState,
  env=process.env,now=Date.now,log=console,listArtifactState=listPreverifyArtifactState,fetchPreverify=fetchVerifiedPreverifyArtifact},stats,time=(_key,read)=>read()){
  const excluded=excludeCommentIds?new Set(Array.from(excludeCommentIds,Number).filter(positiveId)):null;
@@ -847,13 +860,102 @@ async function scanOpenClaim({github,problem,event={},eventName,readEvidence,int
   });
   return updated.byPrNumber.get(pr.number)??null;
  }
- let canonicalHead=await time('head',()=>github.branchHead(d.branch));
+
+ async function readBranchHead(forceFresh=false){
+  if(!forceFresh&&drainCache?.branchHead){
+   const entry=drainCache.branchHead instanceof Map?drainCache.branchHead.get(d.branch):drainCache.branchHead;
+   if(typeof entry==='string')return entry;
+   if(entry&&typeof entry.sha==='string'&&Number.isFinite(entry.at)&&now()-entry.at<BRANCH_HEAD_TTL_MS)return entry.sha;
+  }
+  const sha=await time('head',()=>github.branchHead(d.branch));
+  if(drainCache){
+   if(drainCache.branchHead instanceof Map)drainCache.branchHead.set(d.branch,{sha,at:now()});
+   else drainCache.branchHead={sha,at:now()};
+  }
+  return sha;
+ }
+ function cachedPrMatchesItem(cachedPr,item){
+  if(!item||typeof item!=='object')return true;
+  if(item.state&&cachedPr.state&&cachedPr.state!==item.state)return false;
+  if(typeof item.draft==='boolean'&&Boolean(cachedPr.draft)!==item.draft)return false;
+  if(item.head?.sha&&cachedPr.head?.sha!==item.head.sha)return false;
+  if(item.base?.ref&&cachedPr.base?.ref!==item.base.ref)return false;
+  if(item.base?.sha&&cachedPr.base?.sha!==item.base.sha)return false;
+  if(item.mergeable!=null&&cachedPr.mergeable!==item.mergeable)return false;
+  return true;
+ }
+ async function readPr(prNumber,forceFresh=false,item=null){
+  if(!forceFresh&&drainCache?.prMap instanceof Map){
+   const cached=drainCache.prMap.get(prNumber);
+   if(cached&&Object.hasOwn(cached,'pr')){
+    if(cached.pr&&Number.isFinite(cached.at)&&now()-cached.at<PR_CACHE_TTL_MS&&cachedPrMatchesItem(cached.pr,item))
+     return {pr:cached.pr,fromCache:true};
+   }else if(cached&&typeof cached==='object'&&positiveId(cached.number)){
+    if((!Number.isFinite(cached._cachedAt)||now()-cached._cachedAt<PR_CACHE_TTL_MS)&&cachedPrMatchesItem(cached,item))
+     return {pr:cached,fromCache:true};
+   }
+  }
+  const pr=await time('pr',()=>github.pr(prNumber));
+  if(drainCache?.prMap instanceof Map&&pr)drainCache.prMap.set(prNumber,{pr,at:now(),user:pr.user});
+  return {pr,fromCache:false};
+ }
+ async function readReport(id){
+  if(drainCache?.reports instanceof Map&&drainCache.reports.has(id)){
+   const cached=drainCache.reports.get(id);
+   if(cached&&Object.hasOwn(cached,'data')&&Number.isFinite(cached.at)){
+    if(now()-cached.at<REPORT_CACHE_TTL_MS)return cached.data;
+    drainCache.reports.delete(id);
+   }else if(cached!==undefined){
+    if(!Number.isFinite(cached?._cachedAt)||now()-cached._cachedAt<REPORT_CACHE_TTL_MS)return cached;
+    drainCache.reports.delete(id);
+   }
+  }
+  if(drainCache?.missingReports instanceof Map&&drainCache.missingReports.has(id)){
+   const at=drainCache.missingReports.get(id);
+   if(Number.isFinite(at)&&now()-at<MISSING_REPORT_TTL_MS)return null;
+   drainCache.missingReports.delete(id);
+  }else if(drainCache?.missingReports instanceof Set&&drainCache.missingReports.has(id)){
+   return null;
+  }
+  const data=await readEvidence(`reports/${id}.json`);
+  if(data==null){
+   if(drainCache?.missingReports instanceof Map)drainCache.missingReports.set(id,now());
+   else if(drainCache?.missingReports instanceof Set)drainCache.missingReports.add(id);
+  }else{
+   drainCache?.missingReports?.delete?.(id);
+   if(drainCache?.reports instanceof Map){
+    if(drainCache.missingReports instanceof Set)drainCache.reports.set(id,data);
+    else drainCache.reports.set(id,{data,at:now()});
+   }
+  }
+  return data;
+ }
+
+ let canonicalHead=await readBranchHead(false);
  // One selection pass memoizes ancestry per SHA and reads the live tree lazily,
  // only when a candidate was signed on an older canonical commit.
  const ancestry=new Map();let canonicalTree,strictBranch;
  const isAncestor=(a,b)=>{const key=a+'...'+b;if(!ancestry.has(key))ancestry.set(key,isCanonicalAncestor(github,a,b));return ancestry.get(key);};
  const loadTree=()=>canonicalTree??=readCommitTree(github,canonicalHead);
- const upToDateRequired=()=>strictBranch??=requiresUpToDateBranch(github,d.branch);
+ const upToDateRequired=()=>{
+  if(strictBranch!==undefined)return strictBranch;
+  if(drainCache?.upToDate){
+   const entry=drainCache.upToDate instanceof Map?drainCache.upToDate.get(d.branch):drainCache.upToDate;
+   if(typeof entry==='boolean'){strictBranch=Promise.resolve(entry);return strictBranch;}
+   if(entry&&typeof entry.value==='boolean'&&Number.isFinite(entry.at)&&now()-entry.at<UP_TO_DATE_TTL_MS){
+    strictBranch=Promise.resolve(entry.value);
+    return strictBranch;
+   }
+  }
+  strictBranch=Promise.resolve(requiresUpToDateBranch(github,d.branch)).then(value=>{
+   if(drainCache&&typeof value==='boolean'){
+    if(drainCache.upToDate instanceof Map)drainCache.upToDate.set(d.branch,{value,at:now()});
+    else drainCache.upToDate={value,at:now()};
+   }
+   return value;
+  });
+  return strictBranch;
+ };
  async function baseCurrent(claim,pr){
   if(pr.mergeable===false||pr.base?.ref!==d.branch)return false;
   if(claim.base===canonicalHead&&pr.base.sha===canonicalHead)return true;
@@ -873,11 +975,12 @@ async function scanOpenClaim({github,problem,event={},eventName,readEvidence,int
   return ready;
  }
 
- let waitingForIntake;
- async function candidate(comment,pr,{commentId=comment?.id,requireSaved=false,explicit=false,capChecked=false}={}){
-  if(excluded?.has(commentId))return null;
+ let waitingForIntake,lastCandidateRejectReason;
+ async function candidate(comment,pr,{commentId=comment?.id,requireSaved=false,explicit=false,capChecked=false,preloadedReport,prFromCache=false,onLivePr}={}){
+  lastCandidateRejectReason=undefined;
+  if(excluded?.has(commentId)||turnExcludedCommentIds?.has(commentId))return null;
   checkBudget?.();
-  let item,report;
+  let item,report=preloadedReport;
   try{
    item=await readOpenClaimComment({comment,problem,commentId});
    requireClaimAuthor(item,comment,pr,d);
@@ -885,12 +988,15 @@ async function scanOpenClaim({github,problem,event={},eventName,readEvidence,int
    try{
     const prior=await readOpenClaimComment({comment,problem,commentId,allowPriorPolicies:true});
     requireClaimAuthor(prior,comment,pr,d);
-    const saved=await readEvidence(`reports/${prior.id}.json`);
-    if(!saved?.transactions?.register)return null;
+    const saved=await readReport(prior.id);
+    if(!saved?.transactions?.register){lastCandidateRejectReason='parse-failed';return null;}
     item=prior;report=saved;
-   }catch{return null;}
+   }catch{
+    lastCandidateRejectReason=positiveId(pr?.user?.id)&&positiveId(comment?.user?.id)&&pr.user.id!==comment.user.id?'author-mismatch':'parse-failed';
+    return null;
+   }
   }
-  if(!report)report=await readEvidence(`reports/${item.id}.json`);
+  if(report===undefined)report=await readReport(item.id);
   if(requireSaved&&!report)return null;
   if(!explicit&&report?.operatorStop)return null;
   const open=pr.state==='open'&&pr.merged===false&&pr.head?.sha===item.claim.head&&pr.base?.ref===d.branch;
@@ -915,15 +1021,15 @@ async function scanOpenClaim({github,problem,event={},eventName,readEvidence,int
   }
   // A release under way on the ordinary path waits out a failure like any other release.
   if(!explicit&&releaseUnfinished(report)&&releaseFailedRecently(report))return null;
-  if(!eligibleOpenClaim({candidate:item,pr,deployment:d,canonicalHead,report,entries,explicit,baseEligible}))return null;
-  if(!report){
-   // The branch may advance during selection; a fresh claim stays eligible only if
-   // it is still an ancestor snapshot of the new head with no path collision.
-   const latest=await time('head',()=>github.branchHead(d.branch));
-   if(latest!==canonicalHead){
-    canonicalHead=latest;canonicalTree=undefined;
-    if(!await baseCurrent(item.claim,pr))return null;
-   }
+  if(!eligibleOpenClaim({candidate:item,pr,deployment:d,canonicalHead,report,entries,explicit,baseEligible})){
+   if(!report&&pr.head?.sha!==item.claim.head)lastCandidateRejectReason='head-mismatch';
+   else if(!report&&pr.draft===true)lastCandidateRejectReason='draft';
+   else if(!report&&pr.mergeable===false)lastCandidateRejectReason='conflict';
+   else if(entries.some(e=>e.id===item.id&&(terminalEntry(e)||(!explicit&&e.status==='credited'&&e.needsResume!==true)))||
+     (report&&(TERMINAL.has(report.status)||(report.status==='rejected'&&report.completedAt)||(!explicit&&report.completedAt))))
+    lastCandidateRejectReason='terminal';
+   else lastCandidateRejectReason='ineligible';
+   return null;
   }
   if(cap.enabled&&!capChecked&&!report&&!item.retryHash&&!item.recoveryOnly){
    logReportModeStreak(pr.user?.id);
@@ -943,21 +1049,70 @@ async function scanOpenClaim({github,problem,event={},eventName,readEvidence,int
   if(intake&&!report?.transactions?.register){
    const poll=current && eventName==='issue_comment' && event.issue?.number===item.claim.pr &&
     (event.comment?.id===item.commentId || (wakePR===item.claim.pr && requested===item.commentId));
-   if(!await finalizedRequest(item,undefined,poll))return null;
+   if(!await finalizedRequest(item,undefined,poll)){
+    lastCandidateRejectReason='unfunded';
+    return null;
+   }
   }
+  let hasVerifiedResult=false,verifiedResult;
   // Only the checked PR supplies this identity. The map belongs to the
   // current selection and is never part of a candidate or executor call.
   if(!report&&[6,7].includes(problem.policy?.version)){
-   if(await preverifyBeforeStart({github,problem,candidate:item,authorId:pr.user.id,env})===WAIT_FOR_PREVERIFY){
+   const preverify=await preverifyBeforeStart({github,problem,candidate:item,authorId:pr.user.id,env});
+   if(preverify===WAIT_FOR_PREVERIFY){
     waitingForIntake=commentId;
+    turnExcludedCommentIds?.add(commentId);
     return null;
+   }
+   if(preverify!==undefined){
+    hasVerifiedResult=true;
+    verifiedResult=preverify;
    }
    if(!cap.enabled){
     const until=cooldownUntil(entries,item.claim.wallet,env,now());
     if(until)log.log(`Intake cooldown (report only): would delay ${item.id} until ${until}.`);
    }
   }
-  if(positiveId(pr.user?.id))selectedAuthors?.set(item,pr.user.id);
+  let verifiedPr=pr;
+  if(prFromCache){
+   const live=await readPr(item.claim.pr,true);
+   verifiedPr=live.pr;
+   onLivePr?.(verifiedPr);
+   if(!verifiedPr){lastCandidateRejectReason='ineligible';return null;}
+   try{requireClaimAuthor(item,comment,verifiedPr,d);}
+   catch{lastCandidateRejectReason='author-mismatch';return null;}
+   const liveOpen=verifiedPr.state==='open'&&verifiedPr.merged===false&&
+    verifiedPr.head?.sha===item.claim.head&&verifiedPr.base?.ref===d.branch;
+   const liveBaseEligible=liveOpen&&await baseCurrent(item.claim,verifiedPr);
+   if(!eligibleOpenClaim({candidate:item,pr:verifiedPr,deployment:d,canonicalHead,report,entries,explicit,baseEligible:liveBaseEligible})){
+    lastCandidateRejectReason=!report&&verifiedPr.head?.sha!==item.claim.head?'head-mismatch'
+     :!report&&verifiedPr.draft===true?'draft'
+     :!report&&verifiedPr.mergeable===false?'conflict'
+     :'ineligible';
+    return null;
+   }
+  }
+  if(!report){
+   // The branch may advance during selection; a fresh claim stays eligible only if
+   // it is still an ancestor snapshot of the new head with no path collision.
+   const latest=await readBranchHead(true);
+   if(latest!==canonicalHead){
+    canonicalHead=latest;canonicalTree=undefined;
+    if(!await baseCurrent(item.claim,verifiedPr)){
+     lastCandidateRejectReason='ineligible';
+     return null;
+    }
+   }
+  }
+  if(positiveId(verifiedPr.user?.id)){
+   selectedAuthors?.set(item,verifiedPr.user.id);
+   defineHidden(item,'_authorId',verifiedPr.user.id);
+  }
+  defineHidden(item,'_report',report??null);
+  if(hasVerifiedResult){
+   defineHidden(item,'_verified',verifiedResult);
+   if(verifiedResult===null)defineHidden(item,'_verifiedAt',now());
+  }
   return item;
  }
 
@@ -983,7 +1138,7 @@ async function scanOpenClaim({github,problem,event={},eventName,readEvidence,int
  }else if(!['schedule','workflow_run','push'].includes(eventName))return null;
 
  async function byCommentId(commentId,options={}){
-  if(excluded?.has(commentId))return null;
+  if(excluded?.has(commentId)||turnExcludedCommentIds?.has(commentId))return null;
   let comment;
   try{comment=await github.request(`/issues/comments/${commentId}`);}
   catch(error){if(error.message!=='GitHub 404')throw error;}
@@ -1075,6 +1230,29 @@ async function scanOpenClaim({github,problem,event={},eventName,readEvidence,int
  checkBudget?.();
  const prs=await listPulls(github,d.branch,openQueuePageLimit(d.repository),{capFiles:cap.enabled});
  if(!prs)throw Error('Malformed PR queue');
+ const hasSplitSkips=Boolean(permanentSkips||mutableSkips);
+ const addPermanentSkip=id=>{
+  if(!positiveId(id))return;
+  permanentSkips?.add(id);
+  if(!hasSplitSkips)skipCommentIds?.add(id);
+ };
+ const addMutableSkip=(id,prInfo,reason,priorEntry)=>{
+  if(!positiveId(id))return;
+  if(mutableSkips){
+   const t=now();
+   const attempts=reason==='unfunded'&&priorEntry?.reason==='unfunded'
+    ?Math.min(UNFUNDED_BACKOFF_MS.length,(priorEntry.attempts??1)+1):1;
+   const retryAt=reason==='unfunded'?t+UNFUNDED_BACKOFF_MS[attempts-1]:t+PR_STATE_SKIP_MS;
+   mutableSkips.set(id,{
+    prHeadSha:prInfo?.head?.sha??null,
+    isDraft:Boolean(prInfo?.draft),
+    reason,
+    retryAt,
+    attempts,
+   });
+  }
+  if(!hasSplitSkips)skipCommentIds?.add(id);
+ };
  if(cap.enabled){
   // Dynamic candidate-level slot evaluation: Tier-1 reservations come from index.json
   // (independent of listing horizon); unfunded/stale/unrunnable Tier-2 claims never consume slots.
@@ -1089,17 +1267,34 @@ async function scanOpenClaim({github,problem,event={},eventName,readEvidence,int
    const skipCapForNonSubmission=item.isSubmission===false;
    const comments=await listComments(github,item,MAX_COMMENT_PAGES);
    if(!comments)throw Error('Malformed comment queue');
-   let pr=null;
+   let pr=null,prFromCache=false;
    for(const comment of comments.sort(oldest)){
     checkBudget?.();
     if(stats)stats.comments++;
+    if(permanentSkips?.has(comment?.id)){if(stats)stats.skips++;continue;}
     if(skipCommentIds?.has(comment?.id)){if(stats)stats.skips++;continue;}
-    if(typeof comment?.body!=='string'||!comment.body.startsWith('Open-Mathematics-Claim: ')){if(positiveId(comment?.id))skipCommentIds?.add(comment.id);continue;}
+    const isActiveExcluded=Boolean(excluded?.has(comment?.id)||waiting.has(comment?.id));
+    if(!isActiveExcluded&&turnExcludedCommentIds?.has(comment?.id)){if(stats)stats.excluded++;continue;}
+    let priorMutable;
+    if(!isActiveExcluded&&mutableSkips?.has(comment?.id)){
+     const entry=mutableSkips.get(comment.id);
+     const headChanged=typeof item.head?.sha==='string'&&entry.prHeadSha&&item.head.sha!==entry.prHeadSha;
+     const draftCleared=entry.isDraft===true&&item.draft===false;
+     if(headChanged||draftCleared){
+      mutableSkips.delete(comment.id);
+     }else if(!Number.isFinite(entry.retryAt)||now()<entry.retryAt){
+      if(stats)stats.skips++;
+      continue;
+     }else{
+      priorMutable=entry;
+     }
+    }
+    if(typeof comment?.body!=='string'||!comment.body.startsWith('Open-Mathematics-Claim: ')){addPermanentSkip(comment?.id);continue;}
     let parsed;
-    try{parsed=await readOpenClaimComment({comment,problem,commentId:comment.id});}catch{if(stats)stats.invalid++;if(positiveId(comment?.id))skipCommentIds?.add(comment.id);continue;}
-    if(parsed.claim.pr!==item.number||(positiveId(item.user?.id)&&comment.user?.id!==item.user.id))continue;
-    if(entries.some(e=>e.id===parsed.id&&(terminalEntry(e)||(e.status==='credited'&&e.needsResume!==true)))){if(stats)stats.terminal++;skipCommentIds?.add(comment.id);continue;}
-    if(excluded?.has(comment?.id)||waiting.has(comment?.id)){
+    try{parsed=await readOpenClaimComment({comment,problem,commentId:comment.id});}catch{if(stats)stats.invalid++;addPermanentSkip(comment?.id);continue;}
+    if(parsed.claim.pr!==item.number||(positiveId(item.user?.id)&&comment.user?.id!==item.user.id)){permanentSkips?.add(comment.id);continue;}
+    if(entries.some(e=>e.id===parsed.id&&(terminalEntry(e)||(e.status==='credited'&&e.needsResume!==true)))){if(stats)stats.terminal++;addPermanentSkip(comment.id);continue;}
+    if(isActiveExcluded){
      if(stats)stats.excluded++;
      if(!skipCapForNonSubmission&&item.mergeable!==false&&(typeof item.head?.sha!=='string'||parsed.claim.head===item.head.sha)&&
         !isTier1Claim(capState.scopedEntries,{prNumber:item.number,headSha:item.head?.sha,claimId:parsed.id,commentId:comment.id})){
@@ -1107,6 +1302,7 @@ async function scanOpenClaim({github,problem,event={},eventName,readEvidence,int
      }
      continue;
     }
+    let preloadedReport;
     if(!skipCapForNonSubmission){
      logReportModeStreak(item.user?.id);
      const evalResult=evaluateCandidateForSelection({
@@ -1124,11 +1320,13 @@ async function scanOpenClaim({github,problem,event={},eventName,readEvidence,int
       // C6: an exact saved worker journal is never held even if its index write failed.
       let saved=null;
       if(!absentReports.has(parsed.id)){
-       saved=await readEvidence(`reports/${parsed.id}.json`);
+       saved=await readReport(parsed.id);
        if(!saved)absentReports.add(parsed.id);
       }
       const hasSavedJournal=Boolean(saved&&exactOpenReport(parsed,saved,d));
-      if(!hasSavedJournal){
+      if(hasSavedJournal){
+       preloadedReport=saved;
+      }else{
        const canCheckExempt=evalResult.tier===2&&milestoneHashes.size>0&&item.mergeable!==false&&
         (typeof item.head?.sha!=='string'||parsed.claim.head===item.head.sha);
        if(canCheckExempt&&await isMilestoneExempt({candidate:parsed,authorId:item.user?.id})){
@@ -1141,7 +1339,7 @@ async function scanOpenClaim({github,problem,event={},eventName,readEvidence,int
          evalResult.holdReasons.every(r=>r==='account-cap'||r==='uncredited-pool');
         if(onlyCapOrPool&&item.mergeable!==false&&(typeof item.head?.sha!=='string'||parsed.claim.head===item.head.sha)){
          workConservingHeld.push({
-          item,comment,parsed,
+          item,comment,parsed,priorMutable,
           cap:evalResult.cap,
           credited14d:evalResult.credited14d,
           createdAtMs:Date.parse(item.created_at??'')||0,
@@ -1155,11 +1353,34 @@ async function scanOpenClaim({github,problem,event={},eventName,readEvidence,int
       log.log(`Intake cap (report only): would hold PR #${item.number} (${parsed.id}, ${evalResult.holdReason||'failure-lockout'}).`);
      }
     }
-    pr??=await time('pr',()=>github.pr(item.number));
-    if(pr.state!=='open'||pr.draft===true||pr.mergeable===false||pr.base?.ref!==d.branch){skipCommentIds?.add(comment.id);break;}
-    const selected=await candidate(comment,pr,{capChecked:true});
-    if(selected)return selected;
-    if(waitingForIntake!==comment.id)skipCommentIds?.add(comment.id);
+    if(item.mergeable===false){addMutableSkip(comment.id,item,'conflict',priorMutable);break;}
+    if(preloadedReport===undefined&&typeof item.head?.sha==='string'&&item.head.sha!==parsed.claim.head){
+     preloadedReport=await readReport(parsed.id);
+     if(!preloadedReport){addMutableSkip(comment.id,item,'head-mismatch',priorMutable);continue;}
+    }
+    if(!pr){
+     const loaded=await readPr(item.number,false,item);
+     pr=loaded.pr;
+     prFromCache=loaded.fromCache;
+    }
+    if(pr.state!=='open'||pr.draft===true||pr.mergeable===false||pr.base?.ref!==d.branch){
+     const reason=pr.draft===true?'draft':pr.mergeable===false?'conflict':'pr-state';
+     addMutableSkip(comment.id,{head:pr.head??item.head,draft:pr.draft===true},reason,priorMutable);
+     break;
+    }
+    const selected=await candidate(comment,pr,{capChecked:true,preloadedReport,prFromCache,onLivePr:livePr=>{if(livePr)pr=livePr;prFromCache=false;}});
+    if(selected){
+     mutableSkips?.delete(comment.id);
+     return selected;
+    }
+    if(waitingForIntake!==comment.id){
+     if(lastCandidateRejectReason==='author-mismatch'||lastCandidateRejectReason==='parse-failed'||lastCandidateRejectReason==='terminal'){
+      addPermanentSkip(comment.id);
+     }else{
+      const prInfo={head:pr.head??item.head,draft:pr.draft===true||lastCandidateRejectReason==='draft'};
+      addMutableSkip(comment.id,prInfo,lastCandidateRejectReason||'ineligible',priorMutable);
+     }
+    }
    }
   }
   // Brief Addition #9: if the primary pass found no runnable claim, release held
@@ -1175,52 +1396,104 @@ async function scanOpenClaim({github,problem,event={},eventName,readEvidence,int
    const prCache=new Map();
    for(const held of workConservingHeld){
     checkBudget?.();
-    let pr=prCache.get(held.item.number);
-    if(!pr){
-     pr=await time('pr',()=>github.pr(held.item.number));
-     prCache.set(held.item.number,pr);
+    let entry=prCache.get(held.item.number);
+    if(!entry){
+     entry=await readPr(held.item.number,false,held.item);
+     prCache.set(held.item.number,entry);
     }
-    if(pr.state!=='open'||pr.draft===true||pr.mergeable===false||pr.base?.ref!==d.branch){skipCommentIds?.add(held.comment.id);continue;}
-    const selected=await candidate(held.comment,pr,{capChecked:true});
+    let pr=entry.pr,heldFromCache=entry.fromCache;
+    if(pr.state!=='open'||pr.draft===true||pr.mergeable===false||pr.base?.ref!==d.branch){
+     const reason=pr.draft===true?'draft':pr.mergeable===false?'conflict':'pr-state';
+     addMutableSkip(held.comment.id,{head:pr.head??held.item.head,draft:pr.draft===true},reason,held.priorMutable);
+     continue;
+    }
+    const selected=await candidate(held.comment,pr,{capChecked:true,prFromCache:heldFromCache,onLivePr:livePr=>{if(livePr){entry.pr=livePr;pr=livePr;}entry.fromCache=false;heldFromCache=false;}});
     if(selected){
+     mutableSkips?.delete(held.comment.id);
      log.log(`Intake cap: work-conserving release selected PR #${held.item.number} (${held.parsed.id}, cap=${held.cap}, credited14d=${held.credited14d}).`);
      return selected;
     }
-    if(waitingForIntake!==held.comment.id)skipCommentIds?.add(held.comment.id);
+    if(waitingForIntake!==held.comment.id){
+     if(lastCandidateRejectReason==='author-mismatch'||lastCandidateRejectReason==='parse-failed'||lastCandidateRejectReason==='terminal'){
+      addPermanentSkip(held.comment.id);
+     }else{
+      const prInfo={head:pr.head??held.item.head,draft:pr.draft===true||lastCandidateRejectReason==='draft'};
+      addMutableSkip(held.comment.id,prInfo,lastCandidateRejectReason||'ineligible',held.priorMutable);
+     }
+    }
    }
   }
   return firstResumable(resumable.filter(entry=>waiting.has(entry.commentId)||entry.status==='credited'));
  }
  for await(const item of Array.isArray(prs)?prs.sort(oldest):prs){
-  checkBudget?.();
-  if(stats)stats.rows++;
-  // The list summary carries state/draft/base; only mergeable needs the full PR read,
-  // which is deferred until a comment could actually be selected.
-  if(item.state!=='open'||item.draft===true||item.base?.ref!==d.branch)continue;
-  const comments=await listComments(github,item,MAX_COMMENT_PAGES);
-  if(!comments)throw Error('Malformed comment queue');
-  let pr=null;
-  for(const comment of comments.sort(oldest)){
    checkBudget?.();
-   if(stats)stats.comments++;
-   if(excluded?.has(comment?.id)||waiting.has(comment?.id)){if(stats)stats.excluded++;continue;}
-   if(skipCommentIds?.has(comment?.id)){if(stats)stats.skips++;continue;}
-   // Exact pre-filters of candidate(): unparseable claims and terminal/credited index
-   // entries can never be selected. No head-SHA pre-filter: a saved report stays
-   // eligible on a moved head (eligibleOpenClaim recovery path).
-   if(typeof comment?.body!=='string'||!comment.body.startsWith('Open-Mathematics-Claim: ')){if(positiveId(comment?.id))skipCommentIds?.add(comment.id);continue;}
-   let parsed;
-   try{parsed=await readOpenClaimComment({comment,problem,commentId:comment.id});}catch{if(stats)stats.invalid++;if(positiveId(comment?.id))skipCommentIds?.add(comment.id);continue;}
-   if(entries.some(e=>e.id===parsed.id&&(terminalEntry(e)||(e.status==='credited'&&e.needsResume!==true)))){if(stats)stats.terminal++;skipCommentIds?.add(comment.id);continue;}
-   pr??=await time('pr',()=>github.pr(item.number));
-   // PRs signed on an ancestor of the live branch are scanned too (FIFO); candidate() checks ancestry and paths.
-   if(pr.state!=='open'||pr.draft===true||pr.mergeable===false||pr.base?.ref!==d.branch){skipCommentIds?.add(comment.id);break;}
-   const selected=await candidate(comment,pr);
-   if(selected)return selected;
-   // A replacement may arrive during this same batch.
-   if(waitingForIntake!==comment.id)skipCommentIds?.add(comment.id);
+   if(stats)stats.rows++;
+   // The list summary carries state/draft/base; only mergeable needs the full PR read,
+   // which is deferred until a comment could actually be selected.
+   if(item.state!=='open'||item.draft===true||item.base?.ref!==d.branch)continue;
+   const comments=await listComments(github,item,MAX_COMMENT_PAGES);
+   if(!comments)throw Error('Malformed comment queue');
+   let pr=null,prFromCache=false;
+   for(const comment of comments.sort(oldest)){
+    checkBudget?.();
+    if(stats)stats.comments++;
+    if(excluded?.has(comment?.id)||turnExcludedCommentIds?.has(comment?.id)||waiting.has(comment?.id)){if(stats)stats.excluded++;continue;}
+    if(permanentSkips?.has(comment?.id)){if(stats)stats.skips++;continue;}
+    let priorMutable;
+    if(mutableSkips?.has(comment?.id)){
+     const entry=mutableSkips.get(comment.id);
+     const headChanged=typeof item.head?.sha==='string'&&entry.prHeadSha&&item.head.sha!==entry.prHeadSha;
+     const draftCleared=entry.isDraft===true&&item.draft===false;
+     if(headChanged||draftCleared){
+      mutableSkips.delete(comment.id);
+     }else if(!Number.isFinite(entry.retryAt)||now()<entry.retryAt){
+      if(stats)stats.skips++;
+      continue;
+     }else{
+      priorMutable=entry;
+     }
+    }
+    if(skipCommentIds?.has(comment?.id)){if(stats)stats.skips++;continue;}
+    // Exact pre-filters of candidate(): unparseable claims and terminal/credited index
+    // entries can never be selected.
+    if(typeof comment?.body!=='string'||!comment.body.startsWith('Open-Mathematics-Claim: ')){addPermanentSkip(comment?.id);continue;}
+    let parsed;
+    try{parsed=await readOpenClaimComment({comment,problem,commentId:comment.id});}catch{if(stats)stats.invalid++;addPermanentSkip(comment?.id);continue;}
+    if(entries.some(e=>e.id===parsed.id&&(terminalEntry(e)||(e.status==='credited'&&e.needsResume!==true)))){if(stats)stats.terminal++;addPermanentSkip(comment.id);continue;}
+    if(positiveId(item.user?.id)&&positiveId(comment.user?.id)&&item.user.id!==comment.user.id){addPermanentSkip(comment.id);continue;}
+    if(item.mergeable===false){addMutableSkip(comment.id,item,'conflict',priorMutable);break;}
+    let preloadedReport;
+    if(typeof item.head?.sha==='string'&&item.head.sha!==parsed.claim.head){
+     preloadedReport=await readReport(parsed.id);
+     if(!preloadedReport){addMutableSkip(comment.id,item,'head-mismatch',priorMutable);continue;}
+    }
+    if(!pr){
+     const loaded=await readPr(item.number,false,item);
+     pr=loaded.pr;
+     prFromCache=loaded.fromCache;
+    }
+    // PRs signed on an ancestor of the live branch are scanned too (FIFO); candidate() checks ancestry and paths.
+    if(pr.state!=='open'||pr.draft===true||pr.mergeable===false||pr.base?.ref!==d.branch){
+     const reason=pr.draft===true?'draft':pr.mergeable===false?'conflict':'pr-state';
+     addMutableSkip(comment.id,{head:pr.head??item.head,draft:pr.draft===true},reason,priorMutable);
+     break;
+    }
+    const selected=await candidate(comment,pr,{preloadedReport,prFromCache,onLivePr:livePr=>{if(livePr)pr=livePr;prFromCache=false;}});
+    if(selected){
+     mutableSkips?.delete(comment.id);
+     return selected;
+    }
+    // A replacement may arrive during this same batch.
+    if(waitingForIntake!==comment.id){
+     if(lastCandidateRejectReason==='author-mismatch'||lastCandidateRejectReason==='parse-failed'||lastCandidateRejectReason==='terminal'){
+      addPermanentSkip(comment.id);
+     }else{
+      const prInfo={head:pr.head??item.head,draft:pr.draft===true||lastCandidateRejectReason==='draft'};
+      addMutableSkip(comment.id,prInfo,lastCandidateRejectReason||'ineligible',priorMutable);
+     }
+    }
+   }
   }
- }
  return firstResumable(resumable.filter(entry=>waiting.has(entry.commentId)||entry.status==='credited'));
 }
 
@@ -1389,15 +1662,24 @@ const NO_BUILD={needs_lean:false,needs_ratchet:false};
  * no Docker image is needed. The worker re-verifies everything it relies on and
  * retries (rather than rejecting) if the cache disappears before it runs.
  */
-export async function selectedBuildPlan({github,problem,selected,readEvidence,isolatedRejections=false,selectedAuthors,
+export async function selectedBuildPlan({github,problem,selected,readEvidence,isolatedRejections=false,selectedAuthors,drainCache,now=Date.now,
  buildPlan=openBuildPlan,fetchPreverify=fetchVerifiedPreverifyArtifact}){
  if(!selected)return {needs_lean:true};
  let authorId;
  try{
-  const saved=await readEvidence(`reports/${selected.id}.json`);
+  const saved=Object.hasOwn(selected,'_report')?selected._report:await readEvidence(`reports/${selected.id}.json`);
   if(saved?.attestation||selected.recoveryOnly===true)return NO_BUILD;
-  authorId=selectedAuthors?.get(selected)??(await github.pr(selected.claim.pr))?.user?.id;
-  const cached=await fetchPreverify({github,problem,candidate:selected,authorId,...(saved?{since:null}:{})});
+  const cachedPr=drainCache?.prMap instanceof Map?drainCache.prMap.get(selected.claim.pr):undefined;
+  const prAuthor=cachedPr&&Object.hasOwn(cachedPr,'pr')
+   ?(cachedPr.pr&&Number.isFinite(cachedPr.at)&&now()-cachedPr.at<PR_CACHE_TTL_MS?cachedPr.pr.user?.id:undefined)
+   :cachedPr?.user?.id;
+  authorId=selectedAuthors?.get(selected)??(positiveId(selected._authorId)?selected._authorId:undefined)??prAuthor??(await github.pr(selected.claim.pr))?.user?.id;
+  const hasReusableVerified=Object.hasOwn(selected,'_verified')&&(
+   selected._verified!==null||
+   (Number.isFinite(selected._verifiedAt)&&now()-selected._verifiedAt<VERIFIED_NULL_REUSE_MS)
+  );
+  const cached=hasReusableVerified?selected._verified
+   :await fetchPreverify({github,problem,candidate:selected,authorId,...(saved?{since:null}:{})});
   // A claim using the preceding policy still needs the ordinary grace checks.
   if(isolatedRejections&&!saved&&!selected.retryHash&&selected.claim.policy===problem.policyHash&&
      isolatedProofRejection(cached))

@@ -28,6 +28,38 @@ function requireCommit(value, label) {
   if (!isCommit(value)) throw Error(`Invalid ${label} commit SHA`);
 }
 
+const TREE_CACHE_MAX = 16;
+const ANCESTOR_CACHE_MAX = 512;
+
+function lruGet(map, key) {
+  if (!map.has(key)) return undefined;
+  const value = map.get(key);
+  map.delete(key);
+  map.set(key, value);
+  return value;
+}
+
+function lruSet(map, key, value, max) {
+  if (map.has(key)) map.delete(key);
+  else if (map.size >= max) map.delete(map.keys().next().value);
+  map.set(key, value);
+}
+
+let clientCaches = new WeakMap();
+function cachesFor(github) {
+  if (!github || typeof github !== 'object' || typeof github.noteCacheHit !== 'function' || typeof github.repository !== 'string') return null;
+  let entry = clientCaches.get(github);
+  if (!entry) {
+    entry = {trees: new Map(), ancestors: new Map()};
+    clientCaches.set(github, entry);
+  }
+  return entry;
+}
+
+export function clearCanonicalCaches() {
+  clientCaches = new WeakMap();
+}
+
 /**
  * True when `ancestorSha` is `descendantSha` or one of its first-class ancestors
  * at most MAX_CANONICAL_ANCESTOR_LAG commits behind. Equal SHAs make no API call.
@@ -37,6 +69,15 @@ export async function isCanonicalAncestor(github, ancestorSha, descendantSha) {
   requireCommit(ancestorSha, 'ancestor');
   requireCommit(descendantSha, 'descendant');
   if (ancestorSha === descendantSha) return true;
+  const cache = cachesFor(github);
+  const cacheKey = cache && `${github.repository}:${ancestorSha}...${descendantSha}`;
+  if (cache) {
+    const cached = lruGet(cache.ancestors, cacheKey);
+    if (cached !== undefined) {
+      github.noteCacheHit();
+      return cached;
+    }
+  }
   let c;
   try {
     c = await github.request(`/compare/${ancestorSha}...${descendantSha}`);
@@ -45,9 +86,11 @@ export async function isCanonicalAncestor(github, ancestorSha, descendantSha) {
     throw error;
   }
   if (!c || typeof c !== 'object') throw Error('Malformed GitHub compare response');
-  return (c.status === 'ahead' || c.status === 'identical') && c.behind_by === 0 &&
+  const ok = (c.status === 'ahead' || c.status === 'identical') && c.behind_by === 0 &&
     c.merge_base_commit?.sha === ancestorSha && Number.isSafeInteger(c.ahead_by) &&
     c.ahead_by >= 0 && c.ahead_by <= MAX_CANONICAL_ANCESTOR_LAG;
+  if (cache) lruSet(cache.ancestors, cacheKey, ok, ANCESTOR_CACHE_MAX);
+  return ok;
 }
 
 /** Validate a complete, non-truncated recursive tree with unique string paths. */
@@ -101,9 +144,19 @@ export function contributionPathPair(paths) {
 
 export async function readCanonicalTree(github, treeSha) {
   requireCommit(treeSha, 'tree');
+  const cache = cachesFor(github);
+  const cacheKey = cache && `${github.repository}:${treeSha}`;
+  if (cache) {
+    const cached = lruGet(cache.trees, cacheKey);
+    if (cached !== undefined) {
+      github.noteCacheHit();
+      return structuredClone(cached);
+    }
+  }
   const tree = await github.request(`/git/trees/${treeSha}?recursive=1`);
   requireCompleteTree(tree);
   if (tree.sha !== treeSha) throw Error('Complete immutable tree with unique paths required');
+  if (cache) lruSet(cache.trees, cacheKey, structuredClone(tree), TREE_CACHE_MAX);
   return tree;
 }
 

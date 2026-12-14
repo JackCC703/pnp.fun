@@ -8,6 +8,16 @@ import {validateOpenClaim,decodeOpenSubmission,sha256,shouldRequireSubmissionLic
 const RECORD_LIMIT=16000;
 const RESPONSE_LIMIT=32768;
 const ENCODED_LIMIT=Math.ceil(RECORD_LIMIT/3)*4;
+const BUILD_PLAN_CACHE_MAX=256;
+
+let buildPlanCaches=new WeakMap();
+export function clearBuildPlanCache(){buildPlanCaches=new WeakMap();}
+function buildPlanCacheFor(github){
+ if(!github||typeof github!=='object'||typeof github.repository!=='string')return null;
+ let map=buildPlanCaches.get(github);
+ if(!map){map=new Map();buildPlanCaches.set(github,map);}
+ return map;
+}
 
 /**
  * Uncertain input always retains the existing Lean-image build path. Policy v8
@@ -28,6 +38,15 @@ export async function openBuildPlan({github,problem,candidate,authorId}={}){
   validateOpenClaim(claim,problem,{now:created,commentId:candidate.commentId,createdAt:candidate.createdAt,authorId});
   if((await recoverMessageAddress({message:message(claim),signature:envelope.signature})).toLowerCase()!==claim.wallet.toLowerCase())
    return doubt;
+  const cache=buildPlanCacheFor(github);
+  const cacheKey=cache&&`${github.repository}:${claim.head}:${claim.submission_path}:${claim.submission_hash}:${claim.wallet.toLowerCase()}:${claim.protocol_commit??''}:${authorId??''}:${problem.policyHash??''}:${problem.policy?.version??''}:${candidate.commentId??''}:${candidate.createdAt??''}`;
+  if(cache&&cache.has(cacheKey)){
+   const hit=cache.get(cacheKey);
+   cache.delete(cacheKey);
+   cache.set(cacheKey,hit);
+   github.noteCacheHit?.();
+   return {...hit};
+  }
   const blob=await github.request(`/contents/${claim.submission_path}?ref=${claim.head}`,{maxResponseBytes:RESPONSE_LIMIT});
   if(blob?.type!=='file'||blob.path!==claim.submission_path||Object.hasOwn(blob,'target')||Object.hasOwn(blob,'submodule_git_url')||
    typeof blob.sha!=='string'||!/^[a-f0-9]{40}$/.test(blob.sha)||
@@ -43,9 +62,22 @@ export async function openBuildPlan({github,problem,candidate,authorId}={}){
   const record=decodeOpenSubmission(bytes,{wallet:claim.wallet,problem,requireLicense:shouldRequireSubmissionLicense(problem,claim.protocol_commit)});
   const slug=claim.submission_path.slice('research/submissions/'.length,-'.json'.length);
   const kind=record.evidence.kind,path=record.evidence.artifact_path;
-  if(kind==='research-note')return path===`research/notes/${slug}.md`?plan(false):doubt;
-  // Ratchet artifacts are checked by the pinned ratchet image, never by Lean.
-  if(kind==='ratchet')return v8&&path===`research/artifacts/${slug}.json`?plan(false,true):doubt;
-  return plan(true);
+  let result;
+  if(kind==='research-note'){
+   if(path!==`research/notes/${slug}.md`)return doubt;
+   result=plan(false);
+  }else if(kind==='ratchet'){
+   // Ratchet artifacts are checked by the pinned ratchet image, never by Lean.
+   if(!v8||path!==`research/artifacts/${slug}.json`)return doubt;
+   result=plan(false,true);
+  }else{
+   result=plan(true);
+  }
+  if(cache){
+   if(cache.has(cacheKey))cache.delete(cacheKey);
+   else if(cache.size>=BUILD_PLAN_CACHE_MAX)cache.delete(cache.keys().next().value);
+   cache.set(cacheKey,{...result});
+  }
+  return result;
  }catch{return doubt;}
 }

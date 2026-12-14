@@ -982,9 +982,9 @@ async function readAheadQueue(readAhead,{arrives=false,change,failFirst=false,el
 test('two signed claims use one index per turn and move the listing and candidate reads out of the gap',async()=>{
  const off=await readAheadQueue(false),on=await readAheadQueue(true);
  assert.deepEqual(on.result,off.result);
- assert.deepEqual(off.initial,['index','ref','list','pr1','report1','ref','report1','artifact1']);
+ assert.deepEqual(off.initial,['index','ref','list','pr1','report1','ref','artifact1']);
  assert.deepEqual(off.step,[]);
- assert.deepEqual(off.gap,['index','report1','ref','list','pr2','report2','ref','report2','artifact2','report2']);
+ assert.deepEqual(off.gap,['index','report1','ref','list','pr2','report2','ref','artifact2']);
  assert.deepEqual(off.tail,Array(8).fill('index'));
  assert.deepEqual(on.tail,off.tail);
  assert.deepEqual(on.initial,off.initial);
@@ -1011,7 +1011,7 @@ test('a comment posted during the step is picked up exactly one scan later',asyn
  const off=await readAheadQueue(false,{arrives:true}),on=await readAheadQueue(true,{arrives:true});
  assert.deepEqual(on.result,off.result);
  assert.deepEqual(off.gap.slice(0,4),['index','report1','ref','list']);
- assert.deepEqual(on.gap.slice(0,6),['index','report1','ref','index','ref','list']);
+ assert.deepEqual(on.gap.slice(0,5),['index','report1','ref','index','list']);
  assert.equal(on.gap.filter(r=>r==='pr2').length,off.gap.filter(r=>r==='pr2').length);
 });
 
