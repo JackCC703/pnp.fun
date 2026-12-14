@@ -152,7 +152,7 @@ export function acceptedOpenProtocolCommits(problem){
  return [problem.descriptor.protocol.commit,...(problem.descriptor.protocol.previousCommits||[])];
 }
 
-// Version 2 is specific to these two ledger and policy pairs. A new
+// Versions 2 and 3 are specific to these two ledger and policy pairs. A new
 // deployment or policy rotation must not inherit these exceptions.
 const retiredClaimLedgers=new Map([
  ['verified-ethereum',{contract:'0x10092E065eA4cdbc29Be45Fc832E987b12192899',
@@ -166,7 +166,7 @@ function retiredClaimScope(problem,data){
     data.repository!==d.repository||data.chainId!==d.chainId||data.contract!==d.contract)return false;
  if(data.version===1)return d.problem==='verified-ethereum';
  const ledger=retiredClaimLedgers.get(d.problem);
- return data.version===2&&ledger&&ledger.contract===d.contract&&ledger.policyHash===problem.policyHash&&
+ return (data.version===2||data.version===3)&&ledger&&ledger.contract===d.contract&&ledger.policyHash===problem.policyHash&&
   data.policyHash===problem.policyHash&&d.policyHash===problem.policyHash;
 }
 const retiredCommit=(data,row)=>data.version===1?data.protocolCommit:row.protocolCommit;
@@ -174,10 +174,10 @@ const retiredCommit=(data,row)=>data.version===1?data.protocolCommit:row.protoco
 // Optional data in the trusted main checkout. Never extend the general pin
 // list, including for CLI signing, or read an exception from the PR branch.
 export function validateRetiredClaims(problem,data){
- const v1=data?.version===1;
+ const v1=data?.version===1,v3=data?.version===3;
  need(exact(data,['version','repository','chainId','contract',v1?'protocolCommit':'policyHash','claims'])&&
   retiredClaimScope(problem,data)&&
-  Array.isArray(data.claims)&&data.claims.length>=1&&data.claims.length<=8,'invalid retired claim scope');
+  Array.isArray(data.claims)&&data.claims.length>=1&&data.claims.length<=(v3?12:8),'invalid retired claim scope');
  const ids=new Set(),digests=new Set(),pins=new Set(),active=acceptedOpenProtocolCommits(problem);
  const fields=['claimDigest','commentId','createdAt','authorId'];
  if(!v1)fields.push('protocolCommit');
@@ -190,7 +190,7 @@ export function validateRetiredClaims(problem,data){
   const pin=retiredCommit(data,row);
   need(isCommit(pin)&&!active.includes(pin),'invalid retired claim pin');
   pins.add(pin);
-  need(pins.size<=2,'too many retired claim pins');
+  need(pins.size<=(v3?3:2),'too many retired claim pins');
   ids.add(row.commentId);
   digests.add(row.claimDigest);
  }
