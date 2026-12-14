@@ -32,7 +32,9 @@ export async function readOperatorHistory({ address, sender, since, complete = f
   if (since !== undefined && !(Number.isSafeInteger(since) && since > 0)) throw Error('Invalid Studio history lower bound');
   const contract = address.toLowerCase(), operator = sender.toLowerCase();
   const seen = new Set(), rows = [];
-  let total, offset = 0, limit = 4, calldataBytes = 0;
+  // Only fresh, time-bounded worker calls need the wider page. Retain the
+  // original page size for uncertain broadcasts and full-history readers.
+  let total, offset = 0, limit = since !== undefined && !complete ? 20 : 4, calldataBytes = 0;
   let bounded = since !== undefined, newest = Infinity, reachedBound = false;
   do {
     const page = offset / limit + 1;
@@ -40,9 +42,10 @@ export async function readOperatorHistory({ address, sender, since, complete = f
     try {
       result = await readPage({ address, sender, page, limit });
     } catch (error) {
-      // Resume at the same offset with single rows if four heavy receipts exceed the byte cap.
+      // Each smaller size divides the previous one, so pagination resumes at
+      // exactly this offset. All three sizes also divide the 1,000-row cap.
       if (limit === 1 || error.code !== 'RESPONSE_BYTE_LIMIT') throw error;
-      limit = 1;
+      limit = limit === 20 ? 4 : 1;
       continue;
     }
     const meta = result?.pagination, items = result?.transactions;
