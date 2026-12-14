@@ -3,12 +3,17 @@ set -euo pipefail
 
 # These are disposable runner tools. Never remove anything on contributor
 # machines, self-hosted runners, or jobs outside the trusted workflow.
-if [[ ${GITHUB_ACTIONS:-} != true || ${RUNNER_ENVIRONMENT:-} != github-hosted ||
+workflow=
+case "${GITHUB_JOB:-}" in
+    preverify) workflow=preverify ;;
+    process) workflow=research ;;
+esac
+if [[ -z $workflow || ${GITHUB_ACTIONS:-} != true || ${RUNNER_ENVIRONMENT:-} != github-hosted ||
       ${RUNNER_OS:-} != Linux || ${RUNNER_ARCH:-} != X64 ||
-      ${GITHUB_JOB:-} != preverify || ${GITHUB_REF:-} != refs/heads/main ||
-      ${GITHUB_WORKFLOW_REF:-} != "${GITHUB_REPOSITORY:-}/.github/workflows/preverify.yml@refs/heads/main" ||
+      ${GITHUB_REF:-} != refs/heads/main || -z ${GITHUB_REPOSITORY:-} ||
+      ${GITHUB_WORKFLOW_REF:-} != "${GITHUB_REPOSITORY:-}/.github/workflows/${workflow}.yml@refs/heads/main" ||
       -z ${GITHUB_ENV:-} ]]; then
-    echo 'Lean pre-verification setup requires the GitHub-hosted preverify job on main.' >&2
+    echo 'Lean setup requires the GitHub-hosted preverify or research process job on main.' >&2
     exit 1
 fi
 
