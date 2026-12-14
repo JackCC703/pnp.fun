@@ -24,7 +24,9 @@ The optional file uses normalized two-space JSON, at most 4,096 bytes. All versi
 - Version 2 requires the reviewed contract and `policyHash` for each track on chain 61999. Include `policyHash` at the top level and `protocolCommit` in each row. Each file allows up to eight rows across two retired commits. To migrate, copy the version 1 commit into each pending row and remove the top-level `protocolCommit`.
 - Version 3 uses the same fields and exact ledger and policy pairs as version 2. Each file allows up to twelve rows across three retired commits. Keep all pending version 2 rows unchanged when upgrading.
 
-Update the pinned worker and contributor tools in the same release. The current reader accepts all three versions. Readers supporting only versions 1 and 2 reject version 3.
+For larger queues, leave the existing file intact and add `.open-math/retired-archive.json` in the same trusted checkout. This optional version 4 file has the same fields and ledger restrictions as version 3, with at most 512 rows, eight retired commits and 192 KiB of normalized JSON. Recheck original envelopes against the live PR and the old worker. Retain every distinct eligible comment identity. Each comment ID must be unique and neither IDs nor digests may overlap the legacy file. Repeated digests within the archive require the same author and protocol commit. Each repost still requires its own funding check. The claim ID stays the same.
+
+Update the pinned worker and contributor tools in the same release. Older readers ignore the archive and can miss these signatures. Never retire an active journal to free a slot. If the inventory is incomplete or exceeds the bounds, stop the rotation.
 
 Only the exact posted claim under the current policy qualifies. Retired pins stay unavailable for new signatures. Wallet funding, verification, eligibility and queue order still apply. Keep each row through final settlement and remove the file once all entries are resolved.
 

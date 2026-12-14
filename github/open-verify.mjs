@@ -15,7 +15,7 @@ import {fetchGitHubIdentity,validateGitHubIdentityEvidence} from '../src/github-
 import {canonical,digest,message} from '../src/security.mjs';
 import {
  decodeOpenSubmission,openSubmissionBlobs,parseProblemJSON,requireOpenConfiguration,sha256,shouldRequireSubmissionLicense,stableJSON,
- validateOpenArtifactBytes,validateOpenClaim,verifyOpenCheckout,readOpenRecordInheritance,openLedgerPolicies,acceptedOpenClaimPin,
+ validateOpenArtifactBytes,validateOpenClaim,verifyOpenCheckout,readOpenRecordInheritance,openLedgerPolicies,acceptedOpenClaimPin,retiredOpenComment,
 } from '../src/open-research.mjs';
 import {CanonicalMergeMismatch,isCanonicalAncestor,pathsAbsentFromTree,requiresUpToDateBranch,verifyCanonicalMergeCommit} from '../src/canonical-ancestor.mjs';
 import {STUDIO_READ_BUSY,STUDIO_READ_EXIT,studioRead} from './studio-overload.mjs';
@@ -592,7 +592,7 @@ async function main(){
  const client=clientFor();
  const problem=await withChainPolicyGrace(loaded,client);
  const {claim,signature}=JSON.parse(fs.readFileSync(claimFile,'utf8'));
- const retired=problem.retiredClaims?.claims.find(row=>row.commentId===commentId);
+ const retired=retiredOpenComment(problem,commentId);
  validateOpenClaim(claim,problem,{now:Date.parse(createdAt),commentId,createdAt,authorId:retired?.authorId});
  ensure(typeof signature==='string'&&SIGNATURE.test(signature),'Invalid claim signature');
  const signer=await recoverMessageAddress({message:message(claim),signature});

@@ -8,7 +8,7 @@ import {execFileSync} from 'node:child_process';
 import {privateKeyToAccount} from 'viem/accounts';
 import {canonical,digest,message} from '../src/security.mjs';
 import {readOpenClaimComment,readOpenRecoveryClaim,selectOpenClaim,selectedBuildPlan} from '../github/open-select.mjs';
-import {acceptedOpenProtocolCommits,loadOpenProblem,openNativeConfiguration,validateOpenClaim,validateRetiredClaims} from '../src/open-research.mjs';
+import {acceptedOpenProtocolCommits,loadOpenProblem,openNativeConfiguration,retiredOpenComment,validateOpenClaim,validateRetiredArchive,validateRetiredClaims} from '../src/open-research.mjs';
 import {FULL_LEAN,V7_LIBRARIES} from '../src/full-lean.mjs';
 import {noteResult} from '../github/open-verify.mjs';
 import {
@@ -232,6 +232,56 @@ for(const track of retiredTracks)test('v3 binds twelve comments across three ret
   const {repository,chainId,contract,policyHash}=deployment;
   assert.throws(()=>check({repository,chainId,contract,policyHash},{...f.before,deployment,policyHash}),/retired claim/);
  }
+});
+
+for(const track of retiredTracks)test('an archived signature still needs its exact GitHub identity, funding and attestation on '+track.name,async()=>{
+ const f=await retiredV2(track),[first,signed]=f.data.claims;
+ const legacy={...f.data,version:3,claims:[first]};
+ const before={...f.before,retiredClaims:legacy};
+ const extra=Array.from({length:511},(_,i)=>({...signed,claimDigest:digest(String(i)),commentId:COMMENT+10+i}));
+ const data={...f.data,version:4,claims:[...extra,signed]};
+ validateRetiredArchive(before,data);
+ const problem={...before,retiredArchive:data};
+ assert.equal(retiredOpenComment(problem,COMMENT),signed);
+ assert.equal(retiredOpenComment(problem,first.commentId),first);
+ assert.equal(retiredOpenComment(problem,COMMENT+1),undefined);
+ await checkRetiredClaim({...f,before,problem});
+});
+
+test('archive preserves separate repost identities without overwriting legacy rows or accepting different pins or authors',async()=>{
+ const f=await retiredV2(retiredTracks[1]),[first,signed]=f.data.claims;
+ const before={...f.before,retiredClaims:{...f.data,version:3,claims:[first]}};
+ const repost={...signed,commentId:COMMENT+2};
+ const data={...f.data,version:4,claims:[signed,repost]};
+ const check=patch=>validateRetiredArchive(before,{...data,...patch});
+ check({});
+ const problem={...before,retiredArchive:data};
+ const read=id=>readOpenClaimComment({problem,comment:{...f.comment,id},commentId:id});
+ assert.equal((await read(COMMENT)).id,(await read(repost.commentId)).id);
+ assert.equal((await read(repost.commentId)).commentId,repost.commentId);
+ await assert.rejects(read(COMMENT+1),/worker pin/);
+ assert.throws(()=>validateRetiredClaims(before,data),/retired claim/);
+ const rows=Array.from({length:513},(_,i)=>({...signed,commentId:COMMENT+i}));
+ for(const patch of [{version:3},{policyHash:retiredTracks[0].policyHash},{contract:retiredTracks[0].contract},
+   {claims:[]},{claims:rows},{claims:[signed,signed]},{claims:[first]},
+   {claims:[{...signed,commentId:first.commentId}]},{claims:[{...signed,claimDigest:first.claimDigest}]},
+   {claims:[signed,{...repost,authorId:AUTHOR+1}]},{claims:[signed,{...repost,protocolCommit:commit('c')}]},
+   {claims:[{...signed,protocolCommit:commit('2')}]},{claims:[{...signed,createdAt:'2025-02-31T00:00:00Z'}]},
+   {claims:rows.slice(0,9).map((r,i)=>({...r,claimDigest:digest(String(i)),protocolCommit:(100+i).toString().padStart(40,'0')}))}])
+  assert.throws(()=>check(patch),/retired claim/);
+});
+
+test('the archive is bounded, normalized, scoped and separate from the legacy file',async t=>{
+ const {load,root,data}=await retiredFixture(t),file=path.join(root,'retired-archive.json');
+ fs.writeFileSync(file,json(data));
+ assert.throws(load,/retired claim archive/);
+ fs.writeFileSync(file,JSON.stringify(data));
+ assert.throws(load,/normalized JSON/);
+ fs.writeFileSync(file,' '.repeat(192*1024+1));
+ assert.throws(load,/bounded regular file/);
+ fs.unlinkSync(file);
+ fs.symlinkSync('retired-claims.json',file);
+ assert.throws(load,/symlink/);
 });
 
 test('retired VE claims are bounded, normalized, unique and scoped to one retired worker and ledger',async t=>{
