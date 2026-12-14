@@ -13,6 +13,7 @@ import {validateGitHubAccountsDeployment,collectGitHubAccountsSnapshot,validateG
 import {collectFederationSnapshot,validateFederationDeployment,validateFederationSnapshot} from '../src/federation-snapshot.mjs';
 import {clientFor,read} from '../github/runtime.mjs';
 import {withStudioBatchPacing} from '../github/batch-studio-client.mjs';
+import {busyRead,readDelay} from '../github/studio-overload.mjs';
 import deployments from '../public/open/wallet-tracks.json' with {type:'json'};
 import {releaseProfileLabels,releaseProfileRequest} from './release-profiles.mjs';
 import {trackNames,trackResources,readTrackFeed,otherTrackContracts} from '../public/open/problem-directory.mjs';
@@ -73,6 +74,35 @@ export async function publishAccountSnapshot(capture, lastPublished) {
 // Presentation may ship independently. The problem's protocol pin still owns
 // all submission tools and snapshot capture; a renderer release never replaces it.
 //
+// The primary capture runs under the problem's own pin. Older pins surface
+// Studio's -32006 slot exhaustion as an SDK version error across the process
+// boundary. The version error alone is never a reason to repeat a capture.
+export async function capturePrimaryLedger({protocolRoot,directory,destination},
+ {env=process.env,wait=ms=>new Promise(resolve=>setTimeout(resolve,ms))}={}){
+ const output=path.resolve(destination,'ledger-snapshot.json');
+ const args=[path.join(protocolRoot,'scripts/capture-open-ledger.mjs'),path.resolve(directory),output];
+ const pages=env.GITHUB_ACTIONS==='true'&&env.GITHUB_REPOSITORY==='MuncleUscles/pnp.fun'&&
+  env.GITHUB_WORKFLOW_REF==='MuncleUscles/pnp.fun/.github/workflows/pages.yml@refs/heads/main';
+ if(!pages)return execFileSync(process.execPath,args,{cwd:protocolRoot,stdio:'inherit'});
+ for(let attempt=1;attempt<=2;attempt++){
+  try{return execFileSync(process.execPath,args,{cwd:protocolRoot,encoding:'utf8',stdio:['ignore','inherit','pipe']});}
+  catch(error){
+   fs.rmSync(output,{force:true});
+   fs.rmSync(output+'.pending',{force:true});
+   if(attempt===2||error.status!==1||error.signal||typeof error.stderr!=='string')throw error;
+   const lines=error.stderr.split(/\r?\n/);
+   const rpc=lines.findLast(line=>line.startsWith('GenLayer RPC error ('));
+   const busy=rpc?.match(/^GenLayer RPC error \(gen_call\): (Server busy: all \d+ execution slots occupied(?:, retry later)?)$/i);
+   if(!busy||!lines.includes('JsonRpcVersionUnsupportedError: Version of JSON-RPC protocol is not supported.')||
+      lines.findLast(line=>line.startsWith('Details: '))!=='Details: '+busy[1])throw error;
+  }
+  // One delayed, serial restart. Never reuse partial reads or the prior clock.
+  const delay=readDelay(30000,busyRead());
+  console.warn(`Studio execution slots busy. Retrying the pinned ledger capture once in ${delay} ms.`);
+  await wait(delay);
+ }
+}
+
 // A build reads the ledgers (`snapshot`), or republishes the data of the last deployed site
 // (`published`, a directory holding that site). A push to main uses the second: it changes the
 // presentation, and the scheduled build keeps the data current. When the last deploy's data is
@@ -126,7 +156,7 @@ export async function buildOpenSite({directory,destination,preview=false,snapsho
  fs.rmSync(path.join(destination,'federation-snapshot.json'),{force:true});
  fs.rmSync(path.join(destination,'ledger-snapshot.json'),{force:true});
  if(reuse)publish('ledger-snapshot.json');
- else if(snapshot)execFileSync(process.execPath,[path.join(protocolRoot,'scripts/capture-open-ledger.mjs'),path.resolve(directory),path.resolve(destination,'ledger-snapshot.json')],{cwd:protocolRoot,stdio:'inherit'});
+ else if(snapshot)await capturePrimaryLedger({protocolRoot,directory,destination});
  snapshotTiming('primary-ledger');
  const profileIds = new Set();
  let nativeProfiles = [];
