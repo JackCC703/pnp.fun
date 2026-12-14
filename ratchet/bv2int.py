@@ -1107,7 +1107,43 @@ def _normalize_mod(formulas, expansions, var_bounds, definitions, linear, budget
     return [n.norm(f) for f in formulas]
 
 
+def _split_zero_byte_ors(formula):
+    """Expose the individual zero bytes in a packed high-byte guard.
+
+    A bitwise OR equals zero iff every operand equals zero. Rewrite the
+    equality itself so add_facts sees the bounds and T need not translate
+    the original OR through BV2Int. Only look for asserted conjuncts.
+    """
+    items = []
+    _conjuncts(formula, items)
+    replacements = {}
+    for item in items:
+        if not z3.is_eq(item):
+            continue
+        term, value = item.children()
+        if z3.is_bv_value(term):
+            term, value = value, term
+        if not (z3.is_bv_value(value) and value.as_long() == 0 and
+                z3.is_app_of(term, z3.Z3_OP_BOR) and term.size() == 8):
+            continue
+        operands = []
+        stack = [term]
+        seen = set()
+        while stack:
+            child = stack.pop()
+            if child.get_id() in seen:
+                continue
+            seen.add(child.get_id())
+            if z3.is_app_of(child, z3.Z3_OP_BOR):
+                stack.extend(reversed(child.children()))
+            else:
+                operands.append(child == value)
+        replacements[item.get_id()] = (item, z3.And(operands))
+    return z3.substitute(formula, *replacements.values()) if replacements else formula
+
+
 def lift(formulas):
+    formulas = [_split_zero_byte_ors(f) for f in formulas]
     lifter = Lifter()
     for f in formulas:
         lifter.add_facts(f)
