@@ -1,4 +1,7 @@
+import {addsResearchRecord,isResearchSubmissionPr} from './intake-submission.mjs';
+import {buildCapIndex,capConfig,classifyOpenPrsForCap,countTier1Reservations,evaluateCandidateForSelection,hasEnforcedReason,isTier1Claim,trackScopeAddresses} from '../src/intake-cap.mjs';
 import {cooldownUntil} from '../src/formal-intake.mjs';
+import {intakeIndexPath,validateIntakeRows} from './intake-index.mjs';
 // Select one eligible signed comment using reviewed problem data. The worker
 // and verifier independently enforce the submission, receipt and merge gates.
 import fs from 'node:fs';
@@ -13,9 +16,9 @@ import {clearEvidence,deploymentCatchup,deploymentSuccessor} from './open-handof
 import {readEvidenceFile} from './evidence-file.mjs';
 import {walletIntake} from '../src/wallet-intake.mjs';
 import {openBuildPlan} from './open-build-plan.mjs';
-import {fetchVerifiedPreverifyArtifact,isolatedProofRejection,preverifyBeforeStart,WAIT_FOR_PREVERIFY,preverifyHoldProbe,preverifyPendingReader} from './preverify-cache.mjs';
+import {fetchVerifiedPreverifyArtifact,intakeSince,isolatedProofRejection,listPreverifyArtifactState,preverifyBeforeStart,WAIT_FOR_PREVERIFY,preverifyHoldProbe,preverifyPendingReader} from './preverify-cache.mjs';
 import {canonical,digest,message} from '../src/security.mjs';
-import {loadOpenProblem,validateOpenClaim,verifyOpenCheckout,withPolicyGrace} from '../src/open-research.mjs';
+import {loadOpenProblem,policyMilestones,validateOpenClaim,verifyOpenCheckout,withPolicyGrace} from '../src/open-research.mjs';
 import {isCanonicalAncestor,openClaimStillMergeable,pathsAbsentFromTree,readCommitTree,requiresUpToDateBranch,submissionSlugCandidatePaths} from '../src/canonical-ancestor.mjs';
 
 const PROTOCOL_ROOT=process.env.OPEN_MATH_VERIFIER_DIR||fileURLToPath(new URL('../',import.meta.url));
@@ -70,6 +73,39 @@ export const OPEN_PR_QUEUE_QUERY=`query($owner:String!,$name:String!,$branch:Str
   }
 }`;
 
+export const OPEN_PR_QUEUE_CAP_QUERY=`query($owner:String!,$name:String!,$branch:String!,$cursor:String,$size:Int!){
+  repository(owner:$owner,name:$name){
+    pullRequests(states:OPEN,baseRefName:$branch,first:$size,after:$cursor,orderBy:{field:CREATED_AT,direction:ASC}){
+      pageInfo{hasNextPage endCursor}
+      nodes{
+        databaseId number state isDraft mergeable createdAt baseRefName baseRefOid headRefOid
+        files(first:20){pageInfo{hasNextPage} nodes{path changeType}}
+        author{__typename ...on User{databaseId login} ...on Bot{databaseId} ...on Organization{databaseId} ...on Mannequin{databaseId}}
+        comments(first:100){
+          pageInfo{hasNextPage}
+          nodes{
+            databaseId body createdAt updatedAt
+            author{__typename ...on User{databaseId} ...on Bot{databaseId} ...on Organization{databaseId} ...on Mannequin{databaseId}}
+          }
+        }
+      }
+    }
+  }
+}`;
+
+export const OPEN_PR_SUMMARY_QUERY=`query($owner:String!,$name:String!,$branch:String!,$cursor:String,$size:Int!){
+  repository(owner:$owner,name:$name){
+    pullRequests(states:OPEN,baseRefName:$branch,first:$size,after:$cursor,orderBy:{field:CREATED_AT,direction:ASC}){
+      pageInfo{hasNextPage endCursor}
+      nodes{
+        databaseId number isDraft createdAt baseRefName headRefOid
+        files(first:20){pageInfo{hasNextPage} nodes{path changeType}}
+        author{__typename ...on User{databaseId login} ...on Bot{databaseId} ...on Organization{databaseId} ...on Mannequin{databaseId}}
+      }
+    }
+  }
+}`;
+
 const mapActor=actor=>positiveId(actor?.databaseId)?{id:actor.databaseId,type:actor.__typename==='Bot'?'Bot':'User'}:null;
 
 // Pull requests per GraphQL page. GitHub cuts a query off at about 10 s: a page of 100
@@ -90,7 +126,7 @@ const validPullPage=data=>Array.isArray(data?.repository?.pullRequests?.nodes);
 // per pull request, with a logged REST fallback when GraphQL is unavailable.
 // Every selection under the executor lock pays for this listing, so the query must
 // stay valid against GitHub's schema: `EnterpriseUserAccount` has no `databaseId`.
-async function* openPullPages(github,branch,maxPages,log,readPage){
+async function* openPullPages(github,branch,maxPages,log,readPage,capFiles){
  if(typeof github?.graphql==='function'&&github.token&&typeof github.repository==='string'){
   const [owner,name]=github.repository.split('/');
   if(owner&&name){
@@ -100,8 +136,9 @@ async function* openPullPages(github,branch,maxPages,log,readPage){
      let data;
      for(;;){
       const variables={owner,name,branch,cursor,size:Math.min(size,limit-fetched)};
+      const query=capFiles?OPEN_PR_QUEUE_CAP_QUERY:OPEN_PR_QUEUE_QUERY;
       try{
-       data=await readPage(`pull-page:${JSON.stringify(variables)}`,()=>github.graphql(OPEN_PR_QUEUE_QUERY,variables),validPullPage);
+       data=await readPage(`pull-page:${capFiles?'cap:':''}${JSON.stringify(variables)}`,()=>github.graphql(query,variables),validPullPage);
        break;
       }
       catch(err){
@@ -133,6 +170,8 @@ async function* openPullPages(github,branch,maxPages,log,readPage){
        base:{ref:node.baseRefName,sha:node.baseRefOid},
        head:{sha:node.headRefOid},
        _inlineComments:inline,
+       ...(capFiles&&typeof node.author?.login==='string'?{authorLogin:node.author.login}:{}),
+       ...(capFiles?{isSubmission:node.baseRefName!==branch?false:addsResearchRecord(node.files)}:{}),
       });
      }
      if(conn.pageInfo?.hasNextPage&&fetched>=limit&&maxPages>MAX_OPEN_PR_PAGES)
@@ -160,13 +199,79 @@ async function* openPullPages(github,branch,maxPages,log,readPage){
  yield {items,rest:true};
 }
 
-export async function listOpenPullRequests(github,branch,maxPages=MAX_OPEN_PR_PAGES,{log=console}={}){
+export async function listOpenPullRequests(github,branch,maxPages=MAX_OPEN_PR_PAGES,{log=console,capFiles=capConfig().enabled}={}){
  const result=[];
- for await(const {items,rest} of openPullPages(github,branch,maxPages,log,directPage)){
+ for await(const {items,rest} of openPullPages(github,branch,maxPages,log,directPage,capFiles)){
   if(rest||!items)return items;
   result.push(...items);
  }
  return result;
+}
+
+/**
+ * Lightweight GraphQL listing of open PRs without comments (100 PRs per page,
+ * ~15-20 GraphQL points for 1,500-2,000 PRs), with a bounded REST fallback.
+ */
+export async function listOpenPrSummaries(github,{owner,repo,baseRefName,maxPrs=2000,log=console}={}){
+ const [defaultOwner,defaultRepo]=typeof github?.repository==='string'?github.repository.split('/'):[];
+ const targetOwner=owner||defaultOwner,targetRepo=repo||defaultRepo;
+ if(typeof github?.graphql==='function'&&github.token&&targetOwner&&targetRepo){
+  try{
+   const prs=[];
+   let cursor=null,size=PAGE_SIZE,fetched=0,truncated=false;
+   while(fetched<maxPrs){
+    let data;
+    for(;;){
+     const variables={owner:targetOwner,name:targetRepo,branch:baseRefName,cursor,size:Math.min(size,maxPrs-fetched)};
+     try{
+      data=await github.graphql(OPEN_PR_SUMMARY_QUERY,variables);
+      break;
+     }catch(err){
+      if(!pageTooHeavy(err)||size<=GRAPHQL_PR_PAGE_MIN)throw err;
+      size=Math.max(GRAPHQL_PR_PAGE_MIN,Math.ceil(size/2));
+      log.warn(`Open PR summaries: a GraphQL page failed (${oneLine(err)}); asking again for ${size} pull requests.`);
+     }
+    }
+    if(!validPullPage(data))throw Error('Malformed PR summary page');
+    const conn=data.repository.pullRequests;
+    fetched+=Math.max(1,conn.nodes.length);
+    for(const node of conn.nodes){
+     if(!node||!positiveId(node.number))continue;
+     prs.push({
+      number:node.number,
+      isSubmission:node.baseRefName!==baseRefName?false:addsResearchRecord(node.files),
+      id:node.databaseId??null,
+      createdAt:node.createdAt??null,
+      headSha:node.headRefOid??null,
+      authorId:positiveId(node.author?.databaseId)?node.author.databaseId:null,
+      authorLogin:typeof node.author?.login==='string'?node.author.login:null,
+      isDraft:Boolean(node.isDraft),
+     });
+    }
+    if(conn.pageInfo?.hasNextPage&&fetched>=maxPrs){truncated=true;break;}
+    if(!conn.pageInfo?.hasNextPage||!conn.pageInfo.endCursor)break;
+    cursor=conn.pageInfo.endCursor;
+   }
+   return {prs,truncated};
+  }catch(err){
+   if(err?.code==='GITHUB_RATE_LIMIT')throw err;
+   log.warn(`::warning::Open PR summaries: GraphQL listing failed (${oneLine(err)}); falling back to REST.`);
+  }
+ }
+ const restPages=Math.min(Math.max(1,Math.ceil(maxPrs/PAGE_SIZE)),MAX_OPEN_PR_PAGES);
+ const url=`/pulls?state=open&base=${encodeURIComponent(baseRefName)}&sort=created&direction=asc`;
+ const items=await requestPages(github,url,restPages);
+ if(!items)throw Error('Malformed PR queue');
+ const prs=items.slice(0,maxPrs).filter(pr=>pr&&positiveId(pr.number)).map(pr=>({
+  number:pr.number,
+  id:pr.id??null,
+  createdAt:pr.created_at??null,
+  headSha:pr.head?.sha??null,
+  authorId:positiveId(pr.user?.id)?pr.user.id:null,
+  authorLogin:typeof pr.user?.login==='string'?pr.user.login:null,
+  isDraft:Boolean(pr.draft),
+ }));
+ return {prs,truncated:items.length>=restPages*PAGE_SIZE};
 }
 
 // GitHub orders by creation time only. Keep the entire trailing timestamp until
@@ -197,14 +302,14 @@ async function* oldestPullBatches(pages){
 
 // A scan may select repeatedly with different exclusions. Each reader starts
 // at the oldest PR and can extend the same listing after another reader stops.
-export function lazyOpenPullRequests(github,branch,maxPages=MAX_OPEN_PR_PAGES,{log=console,readPage=directPage}={}){
+export function lazyOpenPullRequests(github,branch,maxPages=MAX_OPEN_PR_PAGES,{log=console,readPage=directPage,capFiles=capConfig().enabled}={}){
  let reads=0,loads=0,elapsed=0;
  async function timedRead(key,load,...options){
   const start=Date.now();
   try{return await readPage(key,()=>{loads++;return load();},...options);}
   finally{reads++;elapsed+=Date.now()-start;}
  }
- const source=oldestPullBatches(openPullPages(github,branch,maxPages,log,timedRead)),batches=[];
+ const source=oldestPullBatches(openPullPages(github,branch,maxPages,log,timedRead,capFiles)),batches=[];
  // A speculative reader can use the completed prefix without owning a live
  // cursor. Capture the length now, even if another scan later reads farther.
  return {pageUsage:()=>({reads,loads,elapsed}),
@@ -237,6 +342,176 @@ export function openIndexScope(entry,deployment){
 // candidates too; callers must still confirm each record on the current contract.
 export const openTrackScope=deployment=>entry=>openIndexScope(entry,deployment)||
  (typeof deployment.predecessor?.address==='string'&&openIndexScope(entry,{...deployment,contract:deployment.predecessor.address}));
+
+// Cap accounting and milestone exemption include the full track contract lineage
+// (including pagedPredecessor) without changing worker or jury scope.
+export const capTrackScope=deployment=>{
+ const addresses=trackScopeAddresses(deployment);
+ return entry=>openIndexScope(entry,deployment)||(entry?.repository===deployment.repository&&entry.chainId===deployment.chainId&&
+  typeof entry.contract==='string'&&addresses.has(entry.contract.toLowerCase()));
+};
+
+/** Load live milestones from the contract for cap milestone exemption; fail closed on any error. */
+export async function withLiveMilestones(problem,reader,{env=process.env,readContract=read,log=console}={}){
+ if(!capConfig(env).enabled||policyMilestones(problem.policy).length===0)return problem;
+ try{
+  const liveMilestones=await readContract(reader,problem.deployment.contract,'get_milestones',[]);
+  if(Array.isArray(liveMilestones))return {...problem,liveMilestones};
+  log.warn?.('Intake cap: live get_milestones returned non-array; milestone exemption disabled (fail-closed).');
+  return {...problem,liveMilestones:null};
+ }catch(error){
+  log.warn?.(`Intake cap: live get_milestones unavailable (${oneLine(error)}); milestone exemption disabled (fail-closed).`);
+  return {...problem,liveMilestones:null};
+ }
+}
+
+/** Active unretired, unclaimed milestone statement hashes from the track policy. */
+export function activeMilestoneHashes(policy,{claimedHashes,liveMilestones}={}){
+ const policyList=policyMilestones(policy);
+ if(!policyList.length)return new Set();
+ // Fail closed: require confirmed live milestones from the contract.
+ if(!Array.isArray(liveMilestones))return new Set();
+ const inactiveIds=new Set(),inactiveHashes=new Set();
+ for(const m of liveMilestones){
+  if(!m||typeof m!=='object')continue;
+  if(m.retired||m.claimed===true||(m.claimed_by!==undefined&&m.claimed_by!==null)){
+   if(typeof m.id==='string')inactiveIds.add(m.id);
+   if(typeof m.statement_hash==='string')inactiveHashes.add(m.statement_hash.toLowerCase());
+  }
+ }
+ const hashes=new Set();
+ for(const m of policyList){
+  if(!m||typeof m.statement_hash!=='string')continue;
+  if(m.retired||m.claimed===true||(m.claimed_by!==undefined&&m.claimed_by!==null))continue;
+  if(typeof m.id==='string'&&inactiveIds.has(m.id))continue;
+  const h=m.statement_hash.toLowerCase();
+  if(inactiveHashes.has(h)||claimedHashes?.has(h))continue;
+  hashes.add(h);
+ }
+ return hashes;
+}
+
+/** Create dynamic selection cap state seeded directly from index.json Tier 1 reservations. */
+export function createSelectionCapState({indexEntries,deployment,config,now=Date.now()}){
+ const scopedEntries=Array.isArray(indexEntries)?indexEntries:[];
+ const lockoutSinceMs=config?.lockoutSinceMs??null;
+ const capIndex=buildCapIndex(scopedEntries,{deployment,now,lockoutSinceMs});
+ const tier1Reservations=countTier1Reservations(scopedEntries,deployment,{capIndex,now,lockoutSinceMs});
+ return {
+  capIndex,
+  scopedEntries,
+  tier1Reservations,
+  accountTier1Counts:new Map(tier1Reservations.byAccount),
+  walletTier1Counts:new Map(tier1Reservations.byWallet),
+  uncreditedTier1Count:tier1Reservations.uncreditedTier1Count,
+  accountInFlightCounts:new Map(),
+  walletInFlightCounts:new Map(),
+ };
+}
+
+/** Reserve an active non-Tier-1 slot in selection cap state (e.g. pipeline-excluded or already-verified claim). */
+export function reserveActiveSlot(capState,{authorId,wallet,prNumber,reservedPrs,config,now=Date.now()}){
+ if(reservedPrs&&positiveId(prNumber)){
+  if(reservedPrs.has(prNumber))return;
+  reservedPrs.add(prNumber);
+ }
+ const aKey=positiveId(Number(authorId))?String(Number(authorId)):null;
+ const wKey=typeof wallet==='string'&&wallet.trim()?wallet.trim().toLowerCase():null;
+ if(aKey)capState.accountTier1Counts.set(aKey,(capState.accountTier1Counts.get(aKey)||0)+1);
+ if(wKey)capState.walletTier1Counts.set(wKey,(capState.walletTier1Counts.get(wKey)||0)+1);
+ const stats=capState.capIndex.combinedStats({authorId:aKey,wallet:wKey,lockoutMode:config?.lockoutMode??'off',now});
+ if(stats.inUncreditedPool)capState.uncreditedTier1Count++;
+}
+
+/**
+ * Extract locally signature-verified signed claims from already-fetched inline
+ * GraphQL comments (zero network calls; never reads contributor submission.json).
+ */
+async function extractInlineSignedClaims(item,problem){
+ if(!Array.isArray(item?._inlineComments)||!positiveId(item?.user?.id))return {signedWallet:null,hasCurrentHeadClaim:false,claims:[]};
+ const claims=[];
+ let headWallet=null,fallbackWallet=null;
+ for(const comment of [...item._inlineComments].sort(oldest)){
+  if(typeof comment?.body!=='string'||!comment.body.startsWith('Open-Mathematics-Claim: '))continue;
+  if(comment.user?.id!==item.user.id)continue;
+  let parsed;
+  try{parsed=await readOpenClaimComment({comment,problem,commentId:comment.id});}catch{continue;}
+  if(parsed.claim.pr!==item.number)continue;
+  claims.push({comment,parsed});
+  if(typeof item.head?.sha==='string'&&parsed.claim.head===item.head.sha)headWallet=parsed.claim.wallet;
+  fallbackWallet=parsed.claim.wallet;
+ }
+ return {signedWallet:headWallet??fallbackWallet,hasCurrentHeadClaim:Boolean(headWallet),claims};
+}
+
+/** Single-pass cap classification over a queue PR listing using inline verified wallets only. */
+export async function classifyQueuePrsForCap({prs,problem,indexEntries,config,now=Date.now()}){
+ const inlineClaimsByPr=new Map();
+ const capPrs=[];
+ for(const item of prs){
+  if(!item||!positiveId(item.number)||item.isSubmission===false)continue;
+  const extracted=await extractInlineSignedClaims(item,problem);
+  if(extracted.claims.length)inlineClaimsByPr.set(item.number,extracted.claims);
+  const explicitWallet=typeof item.signedWallet==='string'&&item.signedWallet?item.signedWallet:null;
+  const signedWallet=explicitWallet??extracted.signedWallet;
+  const isDraft=Boolean(item.draft??item.isDraft);
+  const hasCurrentHeadClaim=Boolean(explicitWallet)||extracted.hasCurrentHeadClaim;
+  const selectable=item.selectable!==undefined?Boolean(item.selectable):(!isDraft&&item.mergeable!==false&&hasCurrentHeadClaim);
+  capPrs.push({
+   number:item.number,
+   id:item.id??null,
+   createdAt:item.created_at??item.createdAt??null,
+   headSha:item.head?.sha??item.headSha??null,
+   authorId:positiveId(item.user?.id)?item.user.id:(positiveId(item.authorId)?item.authorId:null),
+   authorLogin:typeof item.user?.login==='string'?item.user.login:(typeof item.authorLogin==='string'?item.authorLogin:null),
+   isDraft,
+   selectable,
+   ...(signedWallet?{signedWallet}:{}),
+  });
+ }
+ const classification=classifyOpenPrsForCap({
+  prs:capPrs,
+  indexEntries,
+  deployment:problem.deployment,
+  config,
+  now,
+ });
+ return {classification,inlineClaimsByPr};
+}
+
+export function shouldHoldForCap(decision,config){
+ if(!decision||decision.tier===1)return false;
+ if(Array.isArray(decision.holdReasons)&&decision.holdReasons.length>0){
+  return hasEnforcedReason(decision.holdReasons,config);
+ }
+ if(decision.tier===3&&decision.overCapAtOpen){
+  if(Array.isArray(decision.openCloseReasons))return hasEnforcedReason(decision.openCloseReasons,config);
+  if(decision.openCloseReason==='failure-lockout')return config.lockoutMode==='enforce';
+  return config.mode==='enforce';
+ }
+ if(decision.eligibleForSelection)return false;
+ if(decision.holdReason==='failure-lockout')return config.lockoutMode==='enforce';
+ if(decision.holdReason==='account-cap'||decision.holdReason==='uncredited-pool')return config.mode==='enforce';
+ return false;
+}
+
+export function wouldHoldInReport(decision,config){
+ if(!decision||decision.tier===1||shouldHoldForCap(decision,config))return false;
+ const reasons=Array.isArray(decision.holdReasons)&&decision.holdReasons.length
+  ?decision.holdReasons
+  :(decision.tier===3&&Array.isArray(decision.openCloseReasons)?decision.openCloseReasons:[]);
+ if(reasons.some(r=>(r==='failure-lockout'&&config.lockoutMode==='report')||((r==='account-cap'||r==='uncredited-pool')&&config.mode==='report')))return true;
+ if(!decision.eligibleForSelection&&decision.tier===2&&decision.holdReason)return config.mode==='report'||config.lockoutMode==='report';
+ if(decision.lockedOut&&config.lockoutMode==='report')return true;
+ return false;
+}
+
+export function wouldHoldEvalInReport(evalResult,config){
+ if(!evalResult||evalResult.tier===1||evalResult.enforcedHold)return false;
+ const reasons=Array.isArray(evalResult.holdReasons)?evalResult.holdReasons:[];
+ return reasons.some(r=>(r==='failure-lockout'&&config.lockoutMode==='report')||
+  ((r==='account-cap'||r==='uncredited-pool')&&config.mode==='report'));
+}
 
 export function loadWorkflowOpenProblem(environment){
  if(!environment.OPEN_MATH_PROBLEM_DIR)throw Error('Reviewed problem directory required');
@@ -461,17 +736,117 @@ export async function selectOpenClaim(args){
  }
 }
 
+// Memoize absent reports/<id>.json across repeated scans in the same selection session.
+const sessionMissingReportIds=new WeakMap();
+
 // pollIntake:false never waits for a wallet submission (the gate job already waited
 // outside the executor lock). skipResumableIds remembers saved claims this pass
 // found unselectable, so a repeated scan does not re-read them.
-async function scanOpenClaim({github,problem,event={},eventName,readEvidence,intake,wait=delay,excludeCommentIds,skipCommentIds,pollIntake=true,skipResumableIds,
- listPulls=listOpenPullRequests,listComments=pullRequestComments,checkBudget,selectedAuthors},stats,time=(_key,read)=>read()){
+async function scanOpenClaim({github,problem,event={},eventName,readEvidence,intake,wait=delay,excludeCommentIds,skipCommentIds,pollIntake=true,skipResumableIds,missingReportIds,
+ listPulls=listOpenPullRequests,listComments=pullRequestComments,checkBudget,selectedAuthors,capHoldState,
+ env=process.env,now=Date.now,log=console,listArtifactState=listPreverifyArtifactState,fetchPreverify=fetchVerifiedPreverifyArtifact},stats,time=(_key,read)=>read()){
  const excluded=excludeCommentIds?new Set(Array.from(excludeCommentIds,Number).filter(positiveId)):null;
+ let absentReports=missingReportIds;
+ if(!absentReports){
+  const sessionKey=skipResumableIds||skipCommentIds;
+  if(sessionKey&&typeof sessionKey==='object'){
+   absentReports=sessionMissingReportIds.get(sessionKey);
+   if(!absentReports){absentReports=new Set();sessionMissingReportIds.set(sessionKey,absentReports);}
+  }else absentReports=new Set();
+ }
+ const loggedStreakAccounts=new Set();
  const {deployment:d}=problem;
  if(![5,6].includes(d.protocolVersion)||github.repository!==d.repository)throw Error('Reviewed open research deployment required');
  const index=await readEvidence('index.json');
  if(index&&(!Array.isArray(index.entries)||index.entries.some(e=>!e||typeof e.id!=='string')))throw Error('Malformed evidence index');
  const entries=(index?.entries||[]).filter(entry=>openIndexScope(entry,d));
+ const cap=capConfig(env);
+ const trackEntries=cap.enabled?(index?.entries||[]).filter(capTrackScope(d)):null;
+ const capState=cap.enabled?createSelectionCapState({indexEntries:trackEntries,deployment:d,config:cap,now:now()}):null;
+ const logReportModeStreak=authorId=>{
+  if(cap.lockoutMode!=='report'||!capState||!positiveId(authorId)||loggedStreakAccounts.has(authorId))return;
+  loggedStreakAccounts.add(authorId);
+  const acctStats=capState.capIndex.accountStats(authorId,now());
+  if(acctStats.penaltyStreak>0){
+   const feed=(acctStats.penaltyFailures||[]).map(f=>`${f.pr!=null?`#${f.pr}`:'?'}:${f.failureKind}`).join(', ');
+   log.log(`Intake lockout (report only): authorId=${authorId} streak=${acctStats.penaltyStreak}/${acctStats.lockoutThreshold}${acctStats.zeroUntilMs>now()?' (would pause)':''} failures=[${feed}].`);
+  }
+ };
+ const milestoneHashes=cap.enabled?activeMilestoneHashes(problem.policy,{liveMilestones:problem.liveMilestones}):new Set();
+ const since=intakeSince(problem,env);
+ let artifactStatePromise,byCommentCapPromise,claimedStatementsPromise;
+ const loadArtifactState=()=>{
+  artifactStatePromise??=Promise.resolve(listArtifactState({github,now:now(),since})).catch(()=>null);
+  return artifactStatePromise;
+ };
+ const loadClaimedStatementHashes=()=>{
+  claimedStatementsPromise??=(async()=>{
+   const hashes=new Set();
+   for(const addr of trackScopeAddresses(d)){
+    try{
+     const data=await readEvidence(intakeIndexPath(addr));
+     if(data){
+      for(const row of validateIntakeRows(data))hashes.add(row.statement_hash.toLowerCase());
+     }
+    }catch(error){
+     log.warn?.(`Intake cap: claimed-statement index ${intakeIndexPath(addr)} unavailable (${oneLine(error)}); milestone exemption disabled (fail-closed).`);
+     return null;
+    }
+   }
+   return hashes;
+  })();
+  return claimedStatementsPromise;
+ };
+ async function isMilestoneExempt({candidate:parsed,authorId}){
+  if(!milestoneHashes.size||!positiveId(authorId))return false;
+  const artState=await loadArtifactState();
+  if(!artState?.verified?.has(parsed.id))return false;
+  const cached=await fetchPreverify({github,problem,candidate:parsed,authorId,since,staleResult:null,unavailableResult:null});
+  const stmtHash=cached?.ok===true&&typeof cached.attestation?.evidence?.statement_hash==='string'
+   ?cached.attestation.evidence.statement_hash.toLowerCase():null;
+  if(!stmtHash||!milestoneHashes.has(stmtHash))return false;
+  const claimedStatements=await loadClaimedStatementHashes();
+  if(!claimedStatements)return false;
+  return !claimedStatements.has(stmtHash);
+ }
+ async function classifyForByComment(pr,wallet,parsed){
+  if(isTier1Claim(trackEntries,{prNumber:pr.number,headSha:pr.head?.sha,claimId:parsed?.id,commentId:parsed?.commentId})){
+   return {tier:1,eligibleForSelection:true,enforcedHold:false,holdReason:null,holdReasons:[]};
+  }
+  byCommentCapPromise??=(async()=>{
+   const listed=await listPulls(github,d.branch,openQueuePageLimit(d.repository),{capFiles:cap.enabled});
+   if(!listed)throw Error('Malformed PR queue');
+   return Array.isArray(listed)?[...listed].sort(oldest):await Array.fromAsync(listed);
+  })();
+  const allPrs=await byCommentCapPromise;
+  const listedEntry=allPrs.find(item=>item?.number===pr.number);
+  if(listedEntry?.isSubmission===false)return null;
+  let workingPrs=allPrs;
+  if(!listedEntry||listedEntry.isSubmission==null){
+   if(!await isResearchSubmissionPr(github,pr.number))return null;
+   workingPrs=listedEntry
+    ?allPrs.map(item=>item?.number===pr.number?{...item,isSubmission:true,signedWallet:wallet}:item)
+    :[...allPrs,{...pr,isSubmission:true,signedWallet:wallet}];
+  }
+  const {classification}=await classifyQueuePrsForCap({
+   prs:workingPrs,problem,indexEntries:trackEntries,config:cap,now:now(),
+  });
+  const existing=classification.byPrNumber.get(pr.number);
+  // C7: another claim's Tier-1 or terminal row on this PR/head never exempts a different claimId.
+  if(!existing||existing.tier===1){
+   return evaluateCandidateForSelection({
+    authorId:pr.user?.id,wallet,prNumber:pr.number,headSha:pr.head?.sha??parsed?.claim?.head,
+    claimId:parsed?.id,commentId:parsed?.commentId,capState,config:cap,now:now(),
+   });
+  }
+  if(existing.wallet?.toLowerCase()===wallet?.toLowerCase())return existing;
+  // Triggering comment may not be in the listing's inline comments yet or may carry a newer wallet; re-classify with its verified wallet.
+  const withWallet=workingPrs.map(item=>item?.number===pr.number?{...item,signedWallet:wallet}:item);
+  const {classification:updated}=await classifyQueuePrsForCap({
+   prs:withWallet,problem,indexEntries:trackEntries,config:cap,now:now(),
+  });
+  return updated.byPrNumber.get(pr.number)??null;
+ }
  let canonicalHead=await time('head',()=>github.branchHead(d.branch));
  // One selection pass memoizes ancestry per SHA and reads the live tree lazily,
  // only when a candidate was signed on an older canonical commit.
@@ -499,7 +874,7 @@ async function scanOpenClaim({github,problem,event={},eventName,readEvidence,int
  }
 
  let waitingForIntake;
- async function candidate(comment,pr,{commentId=comment?.id,requireSaved=false,explicit=false}={}){
+ async function candidate(comment,pr,{commentId=comment?.id,requireSaved=false,explicit=false,capChecked=false}={}){
   if(excluded?.has(commentId))return null;
   checkBudget?.();
   let item,report;
@@ -550,6 +925,21 @@ async function scanOpenClaim({github,problem,event={},eventName,readEvidence,int
     if(!await baseCurrent(item.claim,pr))return null;
    }
   }
+  if(cap.enabled&&!capChecked&&!report&&!item.retryHash&&!item.recoveryOnly){
+   logReportModeStreak(pr.user?.id);
+   const decision=await classifyForByComment(pr,item.claim.wallet,item);
+   if(shouldHoldForCap(decision,cap)){
+    if(await isMilestoneExempt({candidate:item,authorId:pr.user.id})){
+     log.log(`Intake cap: exempting PR #${pr.number} (${item.id}) — audited statement_hash matches active milestone.`);
+    }else{
+     log.log(`Intake cap: holding PR #${pr.number} (${item.id}, ${decision.holdReason||decision.openCloseReason||'account-cap'}).`);
+     if(capHoldState)capHoldState.held=true;
+     return null;
+    }
+   }else if(wouldHoldInReport(decision,cap)){
+    log.log(`Intake cap (report only): would hold PR #${pr.number} (${item.id}, ${decision.holdReason||'failure-lockout'}).`);
+   }
+  }
   if(intake&&!report?.transactions?.register){
    const poll=current && eventName==='issue_comment' && event.issue?.number===item.claim.pr &&
     (event.comment?.id===item.commentId || (wakePR===item.claim.pr && requested===item.commentId));
@@ -558,12 +948,14 @@ async function scanOpenClaim({github,problem,event={},eventName,readEvidence,int
   // Only the checked PR supplies this identity. The map belongs to the
   // current selection and is never part of a candidate or executor call.
   if(!report&&[6,7].includes(problem.policy?.version)){
-   if(await preverifyBeforeStart({github,problem,candidate:item,authorId:pr.user.id})===WAIT_FOR_PREVERIFY){
+   if(await preverifyBeforeStart({github,problem,candidate:item,authorId:pr.user.id,env})===WAIT_FOR_PREVERIFY){
     waitingForIntake=commentId;
     return null;
    }
-   const until=cooldownUntil(entries,item.claim.wallet);
-   if(until)console.log(`Intake cooldown (report only): would delay ${item.id} until ${until}.`);
+   if(!cap.enabled){
+    const until=cooldownUntil(entries,item.claim.wallet,env,now());
+    if(until)log.log(`Intake cooldown (report only): would delay ${item.id} until ${until}.`);
+   }
   }
   if(positiveId(pr.user?.id))selectedAuthors?.set(item,pr.user.id);
   return item;
@@ -681,8 +1073,124 @@ async function scanOpenClaim({github,problem,event={},eventName,readEvidence,int
  const active=await firstResumable(resumable.filter(entry=>entry.status!=='credited'&&!waiting.has(entry.commentId)));
  if(active)return active;
  checkBudget?.();
- const prs=await listPulls(github,d.branch,openQueuePageLimit(d.repository));
+ const prs=await listPulls(github,d.branch,openQueuePageLimit(d.repository),{capFiles:cap.enabled});
  if(!prs)throw Error('Malformed PR queue');
+ if(cap.enabled){
+  // Dynamic candidate-level slot evaluation: Tier-1 reservations come from index.json
+  // (independent of listing horizon); unfunded/stale/unrunnable Tier-2 claims never consume slots.
+  const allPrs=Array.isArray(prs)?[...prs].sort(oldest):await Array.fromAsync(prs);
+  const reservedPrs=new Set();
+  const workConservingHeld=[];
+  for(const item of allPrs){
+   checkBudget?.();
+   if(stats)stats.rows++;
+   if(item.state!=='open'||item.draft===true||item.base?.ref!==d.branch)continue;
+   // B2/C11: only skip explicit non-submissions (isSubmission === false); incomplete file pages (null) stay under cap.
+   const skipCapForNonSubmission=item.isSubmission===false;
+   const comments=await listComments(github,item,MAX_COMMENT_PAGES);
+   if(!comments)throw Error('Malformed comment queue');
+   let pr=null;
+   for(const comment of comments.sort(oldest)){
+    checkBudget?.();
+    if(stats)stats.comments++;
+    if(skipCommentIds?.has(comment?.id)){if(stats)stats.skips++;continue;}
+    if(typeof comment?.body!=='string'||!comment.body.startsWith('Open-Mathematics-Claim: ')){if(positiveId(comment?.id))skipCommentIds?.add(comment.id);continue;}
+    let parsed;
+    try{parsed=await readOpenClaimComment({comment,problem,commentId:comment.id});}catch{if(stats)stats.invalid++;if(positiveId(comment?.id))skipCommentIds?.add(comment.id);continue;}
+    if(parsed.claim.pr!==item.number||(positiveId(item.user?.id)&&comment.user?.id!==item.user.id))continue;
+    if(entries.some(e=>e.id===parsed.id&&(terminalEntry(e)||(e.status==='credited'&&e.needsResume!==true)))){if(stats)stats.terminal++;skipCommentIds?.add(comment.id);continue;}
+    if(excluded?.has(comment?.id)||waiting.has(comment?.id)){
+     if(stats)stats.excluded++;
+     if(!skipCapForNonSubmission&&item.mergeable!==false&&(typeof item.head?.sha!=='string'||parsed.claim.head===item.head.sha)&&
+        !isTier1Claim(capState.scopedEntries,{prNumber:item.number,headSha:item.head?.sha,claimId:parsed.id,commentId:comment.id})){
+      reserveActiveSlot(capState,{authorId:item.user?.id,wallet:parsed.claim.wallet,prNumber:item.number,reservedPrs,config:cap,now:now()});
+     }
+     continue;
+    }
+    if(!skipCapForNonSubmission){
+     logReportModeStreak(item.user?.id);
+     const evalResult=evaluateCandidateForSelection({
+      authorId:item.user?.id,
+      wallet:parsed.claim.wallet,
+      prNumber:item.number,
+      headSha:item.head?.sha??parsed.claim.head,
+      claimId:parsed.id,
+      commentId:comment.id,
+      capState,
+      config:cap,
+      now:now(),
+     });
+     if(evalResult.enforcedHold){
+      // C6: an exact saved worker journal is never held even if its index write failed.
+      let saved=null;
+      if(!absentReports.has(parsed.id)){
+       saved=await readEvidence(`reports/${parsed.id}.json`);
+       if(!saved)absentReports.add(parsed.id);
+      }
+      const hasSavedJournal=Boolean(saved&&exactOpenReport(parsed,saved,d));
+      if(!hasSavedJournal){
+       const canCheckExempt=evalResult.tier===2&&milestoneHashes.size>0&&item.mergeable!==false&&
+        (typeof item.head?.sha!=='string'||parsed.claim.head===item.head.sha);
+       if(canCheckExempt&&await isMilestoneExempt({candidate:parsed,authorId:item.user?.id})){
+        log.log(`Intake cap: exempting PR #${item.number} (${parsed.id}) — audited statement_hash matches active milestone.`);
+       }else{
+        log.log(`Intake cap: holding PR #${item.number} (${parsed.id}, ${evalResult.holdReason||'account-cap'}).`);
+        // Brief Addition #9: work-conserving release applies ONLY to account-cap / uncredited-pool holds, NEVER failure-lockout.
+        const onlyCapOrPool=evalResult.holdReasons.length>0&&
+         !evalResult.holdReasons.includes('failure-lockout')&&
+         evalResult.holdReasons.every(r=>r==='account-cap'||r==='uncredited-pool');
+        if(onlyCapOrPool&&item.mergeable!==false&&(typeof item.head?.sha!=='string'||parsed.claim.head===item.head.sha)){
+         workConservingHeld.push({
+          item,comment,parsed,
+          cap:evalResult.cap,
+          credited14d:evalResult.credited14d,
+          createdAtMs:Date.parse(item.created_at??'')||0,
+          commentId:comment.id,
+         });
+        }
+        continue;
+       }
+      }
+     }else if(wouldHoldEvalInReport(evalResult,cap)){
+      log.log(`Intake cap (report only): would hold PR #${item.number} (${parsed.id}, ${evalResult.holdReason||'failure-lockout'}).`);
+     }
+    }
+    pr??=await time('pr',()=>github.pr(item.number));
+    if(pr.state!=='open'||pr.draft===true||pr.mergeable===false||pr.base?.ref!==d.branch){skipCommentIds?.add(comment.id);break;}
+    const selected=await candidate(comment,pr,{capChecked:true});
+    if(selected)return selected;
+    if(waitingForIntake!==comment.id)skipCommentIds?.add(comment.id);
+   }
+  }
+  // Brief Addition #9: if the primary pass found no runnable claim, release held
+  // cap/pool candidates best record first (cap DESC, credited14d DESC, createdAt ASC).
+  if(workConservingHeld.length){
+   workConservingHeld.sort((a,b)=>
+    b.cap-a.cap||
+    b.credited14d-a.credited14d||
+    a.createdAtMs-b.createdAtMs||
+    a.item.number-b.item.number||
+    a.commentId-b.commentId
+   );
+   const prCache=new Map();
+   for(const held of workConservingHeld){
+    checkBudget?.();
+    let pr=prCache.get(held.item.number);
+    if(!pr){
+     pr=await time('pr',()=>github.pr(held.item.number));
+     prCache.set(held.item.number,pr);
+    }
+    if(pr.state!=='open'||pr.draft===true||pr.mergeable===false||pr.base?.ref!==d.branch){skipCommentIds?.add(held.comment.id);continue;}
+    const selected=await candidate(held.comment,pr,{capChecked:true});
+    if(selected){
+     log.log(`Intake cap: work-conserving release selected PR #${held.item.number} (${held.parsed.id}, cap=${held.cap}, credited14d=${held.credited14d}).`);
+     return selected;
+    }
+    if(waitingForIntake!==held.comment.id)skipCommentIds?.add(held.comment.id);
+   }
+  }
+  return firstResumable(resumable.filter(entry=>waiting.has(entry.commentId)||entry.status==='credited'));
+ }
  for await(const item of Array.isArray(prs)?prs.sort(oldest):prs){
   checkBudget?.();
   if(stats)stats.rows++;
@@ -901,8 +1409,8 @@ export async function selectedBuildPlan({github,problem,selected,readEvidence,is
 
 // Primary selection, like the batch drain, can stop once it reaches a claim.
 // Larger queues opt in. Sweeps still need the complete listing.
-const primaryListing=(github,branch,pages)=>pages>MAX_OPEN_PR_PAGES?
- lazyOpenPullRequests(github,branch,pages):listOpenPullRequests(github,branch,pages);
+const primaryListing=(github,branch,pages,opts)=>pages>MAX_OPEN_PR_PAGES?
+ lazyOpenPullRequests(github,branch,pages,opts):listOpenPullRequests(github,branch,pages,opts);
 
 export async function selectAndDiagnoseOpenClaim({github,problem,eventName,event,readEvidence,intake,wait=delay,pollIntake=true,primaryScan}){
  const unfunded=new Set();
@@ -917,8 +1425,9 @@ export async function selectAndDiagnoseOpenClaim({github,problem,eventName,event
    return ok;
   },
  }:intake;
- const selected=await selectOpenClaim({github,problem,eventName,event,readEvidence,intake:trackedIntake,wait,pollIntake,listPulls:primaryListing,...primaryScan});
- if(!selected){
+ const capHoldState={held:false};
+ const selected=await selectOpenClaim({github,problem,eventName,event,readEvidence,intake:trackedIntake,wait,pollIntake,listPulls:primaryListing,...primaryScan,capHoldState});
+ if(!selected&&!capHoldState.held){
   const diagnosticIntake=intake?{
    ...intake,
    has:(candidate,prior='')=>{
@@ -953,8 +1462,15 @@ export async function selectOpenClaimOrQueue({github,problem,eventName,event,rea
   if(data)saved.add(file);
   return data;
  }:readEvidence;
- const selected=await select({github,problem,eventName,event,readEvidence:read,intake,pollIntake,primaryScan});
- const queue=()=>scan({github,problem,eventName:'schedule',event:{},readEvidence,intake,pollIntake:false,listPulls:primaryListing,...primaryScan});
+ let sharedListing;
+ const sharePulls=capConfig(primaryScan?.env??process.env).enabled&&pinnedTrigger(eventName,event);
+ const baseListPulls=primaryScan?.listPulls??primaryListing;
+ const missingReportIds=primaryScan?.missingReportIds??new Set();
+ const sharedScan=sharePulls
+  ?{...primaryScan,missingReportIds,listPulls:(...args)=>sharedListing??=baseListPulls(...args)}
+  :{...primaryScan,missingReportIds};
+ const selected=await select({github,problem,eventName,event,readEvidence:read,intake,pollIntake,primaryScan:sharedScan});
+ const queue=()=>scan({github,problem,eventName:'schedule',event:{},readEvidence,intake,pollIntake:false,listPulls:primaryListing,...sharedScan});
  if(!selected&&pinnedTrigger(eventName,event)){
   // Only a comment gate supplies this check. Always diagnose its own trigger
   // first. The executor under lock still scans even if other jobs are waiting.
@@ -1010,7 +1526,7 @@ export function primaryQueueWindow(now=Date.now){
  function check(){
   if(deadline!==undefined&&now()>=deadline)throw Error('Primary look-behind time limit');
  }
- const listPulls=(gh,branch,pages)=>listing??=lazyOpenPullRequests(gh,branch,pages,{readPage:(key,load)=>{
+ const listPulls=(gh,branch,pages,opts)=>listing??=lazyOpenPullRequests(gh,branch,pages,{...opts,readPage:(key,load)=>{
   if(deadline!==undefined){
    check();
    if(!key.startsWith('pull-page:')||remaining--<=0)throw Error('Primary look-behind page limit');
@@ -1018,7 +1534,7 @@ export function primaryQueueWindow(now=Date.now){
   return load();
  }});
  const previous=new WeakMap();
- const options={listPulls,skipCommentIds:new Set(),skipResumableIds:new Set(),
+ const options={listPulls,skipCommentIds:new Set(),skipResumableIds:new Set(),missingReportIds:new Set(),
   listComments:async(gh,pr)=>{
    const comments=await pullRequestComments(gh,pr);
    if(Array.isArray(comments))previous.set(pr,comments);
@@ -1310,7 +1826,7 @@ async function main(){
  const event=JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH,'utf8'));
  async function readEvidence(file){return (await readEvidenceFile(github,file))?.data??null;}
  const reader=withStudioBatchPacing(clientFor());
- const problem=await withChainPolicyGrace(loaded,reader);
+ const problem=await withLiveMilestones(await withChainPolicyGrace(loaded,reader),reader);
  const intake=walletIntake(problem,reader);
  const trigger=await recoverySelectionEvent(github,process.env.GITHUB_EVENT_NAME,event);
  const preferOlder=!gate&&problem.deployment.protocolVersion===6&&process.env.OPEN_SELECT_INTAKE_POLL==='0'&&
@@ -1336,7 +1852,7 @@ async function main(){
  }
  const pending=preverifyWaitEnabled(process.env)?preverifyPendingReader({github}):async()=>false;
  // Scans behind a held claim share what earlier scans ruled out.
- const skipCommentIds=new Set(),skipResumableIds=new Set();
+ const skipCommentIds=new Set(),skipResumableIds=new Set(),missingReportIds=new Set();
  const {selected,fallback,plan,passed,preceded,successor,commentId}=await selectReadyClaim({
   selectFirst:selectQueued,preferVerified,
   // Require the same absence of unresolved registration or settlement
@@ -1350,7 +1866,7 @@ async function main(){
   handoff:selected=>deploymentSuccessor({github,problem,event,selected,env:process.env,readEvidence,
    maxPulls:openQueuePageLimit(github.repository)*PAGE_SIZE}),
   scan:(excludeCommentIds,listPulls=primaryListing,until)=>selectOpenClaim({github,problem,eventName:'schedule',event:{},readEvidence,intake,pollIntake:false,
-   excludeCommentIds,trace,...(until===undefined?{listPulls,skipCommentIds,skipResumableIds}:window.probe(until))}),
+   excludeCommentIds,trace,...(until===undefined?{listPulls,skipCommentIds,skipResumableIds,missingReportIds}:window.probe(until))}),
   plan:candidate=>selectedBuildPlan({github,problem,selected:candidate,readEvidence,isolatedRejections:preferVerified}),
   pending,
   awaiting:preverifyHoldProbe({github,pending}),

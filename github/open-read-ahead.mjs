@@ -1,7 +1,7 @@
 // The scan needs one GraphQL operation. Matching the whole document also excludes a
 // second operation hidden after a query, without needing a GraphQL parser here.
 import {GitHub} from '../src/github.mjs';
-import {OPEN_PR_QUEUE_QUERY} from './open-select.mjs';
+import {OPEN_PR_QUEUE_CAP_QUERY,OPEN_PR_QUEUE_QUERY,OPEN_PR_SUMMARY_QUERY} from './open-select.mjs';
 
 export const readAheadEnabled=env=>/^(1|true|on|continuous)$/i.test(String(env.OPEN_WORKER_READ_AHEAD??'').trim());
 
@@ -15,7 +15,7 @@ export function readOnlyQueueGitHub(client,check=()=>{}){
   },
   graphql(query,variables){
    check();
-   if(query!==OPEN_PR_QUEUE_QUERY)throw Error('Read-ahead requires the open PR query');
+   if(query!==OPEN_PR_QUEUE_QUERY&&query!==OPEN_PR_QUEUE_CAP_QUERY&&query!==OPEN_PR_SUMMARY_QUERY)throw Error('Read-ahead requires the open PR query');
    return client.graphql(query,variables);
   },
   pr:GitHub.prototype.pr,commit:GitHub.prototype.commit,branchHead:GitHub.prototype.branchHead,

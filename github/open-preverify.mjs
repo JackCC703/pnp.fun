@@ -14,7 +14,9 @@ import {requiresSubmittedClaim} from '../src/hosted-lean.mjs';
 import {verifyOpenCheckout} from '../src/open-research.mjs';
 import {readEvidenceFile} from './evidence-file.mjs';
 import {openBuildPlan} from './open-build-plan.mjs';
-import {MAX_COMMENT_PAGES,openQueuePageLimit,listOpenPullRequests,loadWorkflowOpenProblem,openIndexScope,positiveId,pullRequestComments,readOpenClaimComment,requestPages,requireClaimAuthor,withChainPolicyGrace} from './open-select.mjs';
+import {MAX_COMMENT_PAGES,capTrackScope,classifyQueuePrsForCap,createSelectionCapState,openQueuePageLimit,listOpenPullRequests,loadWorkflowOpenProblem,openIndexScope,positiveId,pullRequestComments,readOpenClaimComment,requestPages,requireClaimAuthor,reserveActiveSlot,shouldHoldForCap,withChainPolicyGrace,wouldHoldEvalInReport,wouldHoldInReport} from './open-select.mjs';
+import {isResearchSubmissionPr} from './intake-submission.mjs';
+import {capConfig,evaluateCandidateForSelection,isTier1Claim} from '../src/intake-cap.mjs';
 import {PREVERIFY_SWEEP_EVENTS,WAIT_FOR_PREVERIFY,intakeSince,failedPreverifySweep,fetchVerifiedPreverifyArtifact,listPreverifyArtifactState,listPreverifyArtifacts,preverifyArtifactName,preverifyPendingReader,preverifyStartedName,signPreverifyRejection,PREVERIFY_FILE} from './preverify-cache.mjs';
 import {redactStudioSecrets,verifierRun} from './open-worker.mjs';
 import {clientFor} from './runtime.mjs';
@@ -110,7 +112,7 @@ async function readCandidate({github,problem,comment,commentId}){
  * ask about, the window over them starts one step further each tick, so claims that
  * were signed and never funded cannot hold the head of the line.
  */
-export async function sweepPreverifyCandidate({github,problem,entries,readEvidence,intake,since=intakeSince(problem),slot=0,slots=1,
+export async function sweepPreverifyCandidate({github,problem,entries,trackEntries,readEvidence,intake,env=process.env,since=intakeSince(problem,env),slot=0,slots=1,
  state=listPreverifyArtifactState,pending=preverifyPendingReader({github,markers:async()=>new Set()}),
  mergeable=openClaimStillMergeable,retry=failedPreverifySweep,now=Date.now,log=console}){
  const d=problem.deployment;
@@ -118,13 +120,19 @@ export async function sweepPreverifyCandidate({github,problem,entries,readEviden
  const observedAt=now();
  const known=await state({github,now:observedAt,since});
  if(!known){log.log('Sweep: the artifact list could not be read; nothing selected this time.');return null;}
- const prs=await listOpenPullRequests(github,d.branch,openQueuePageLimit(d.repository));
+ const prs=await listOpenPullRequests(github,d.branch,openQueuePageLimit(d.repository),{capFiles:capConfig(env).enabled});
  if(!prs)throw Error('Malformed PR queue');
+ const cap=capConfig(env);
+ const sortedPrs=[...prs].sort(oldest);
+ const capState=cap.enabled?createSelectionCapState({indexEntries:trackEntries??entries,deployment:d,config:cap,now:observedAt}):null;
+ const reservedPrs=new Set();
  const waiting=[],attempted=[];
- let commentReads=0,skippedReads=0;
- for(const item of prs.sort(oldest)){
+ let commentReads=0,skippedReads=0,heldByCap=0;
+ for(const item of sortedPrs){
   // The listing already carries what a full read would refuse: closed, draft, conflicting or another base.
   if(item.state!=='open'||item.draft===true||item.mergeable===false||item.base?.ref!==d.branch)continue;
+  // B2/C11: only skip explicit non-submissions (isSubmission === false); incomplete file pages (null) stay under cap.
+  const skipCapForNonSubmission=item.isSubmission===false;
   if(!Array.isArray(item._inlineComments)&&++commentReads>MAX_SWEEP_COMMENT_READS){skippedReads++;continue;}
   const comments=await pullRequestComments(github,item,MAX_COMMENT_PAGES);
   if(!comments)throw Error('Malformed comment queue');
@@ -132,16 +140,41 @@ export async function sweepPreverifyCandidate({github,problem,entries,readEviden
    if(typeof comment?.body!=='string'||!comment.body.startsWith('Open-Mathematics-Claim: '))continue;
    let parsed;
    try{parsed=await readOpenClaimComment({comment,problem,commentId:comment.id});}catch{continue;}
-   if(parsed.commentId%slots!==slot)continue;
+   if(parsed.claim.pr!==item.number||(positiveId(item.user?.id)&&comment.user?.id!==item.user.id))continue;
    // Results and worker-owned claims stay out of the sweep; a moved head cannot run.
    if(entries.some(e=>e.id===parsed.id))continue;
-   if(known.verified.has(parsed.id)&&!known.older?.has(parsed.id))continue;
    if(typeof item.head?.sha==='string'&&item.head.sha!==parsed.claim.head)continue;
+   const alreadyVerified=known.verified.has(parsed.id)&&!known.older?.has(parsed.id);
+   if(alreadyVerified){
+    if(cap.enabled&&!skipCapForNonSubmission&&!isTier1Claim(capState.scopedEntries,{prNumber:item.number,headSha:item.head?.sha,claimId:parsed.id,commentId:comment.id})){
+     reserveActiveSlot(capState,{authorId:item.user?.id,wallet:parsed.claim.wallet,prNumber:item.number,reservedPrs,config:cap,now:observedAt});
+    }
+    continue;
+   }
+   if(cap.enabled&&!skipCapForNonSubmission){
+    const evalResult=evaluateCandidateForSelection({
+     authorId:item.user?.id,
+     wallet:parsed.claim.wallet,
+     prNumber:item.number,
+     headSha:item.head?.sha??parsed.claim.head,
+     claimId:parsed.id,
+     commentId:comment.id,
+     capState,
+     config:cap,
+     now:observedAt,
+    });
+    if(evalResult.enforcedHold){heldByCap++;continue;}
+    if(wouldHoldEvalInReport(evalResult,cap)){
+     log.log(`Sweep (report only): would hold PR #${item.number} (${evalResult.holdReason||'failure-lockout'}).`);
+    }
+   }
+   if(parsed.commentId%slots!==slot)continue;
    const retrying=known.attempted.has(parsed.id);
    if(retrying&&!known.retryable.has(parsed.id))continue;
    (retrying?attempted:waiting).push({item,comment,parsed,retrying});
   }
  }
+ if(heldByCap)log.log(`Sweep: held ${heldByCap} pull request${heldByCap===1?'':'s'} under the in-flight cap.`);
  if(skippedReads)log.log(`Sweep: ${skippedReads} pull requests were left out because their comments need a request each.`);
  const tick=Math.floor(observedAt/SWEEP_TICK_MS);
  const retryWindow=sweepWindow(attempted,MAX_SWEEP_RETRY_CHECKS,tick);
@@ -210,9 +243,12 @@ export async function resolvePreverifyCandidate({github,problem,env=process.env,
   return null;
  }
  const index=await readEvidence('index.json');
- const entries=(Array.isArray(index?.entries)?index.entries:[]).filter(e=>e&&openIndexScope(e,d));
+ const allIndexEntries=Array.isArray(index?.entries)?index.entries:[];
+ const entries=allIndexEntries.filter(e=>e&&openIndexScope(e,d));
+ const cap=capConfig(env);
+ const trackEntries=cap.enabled?allIndexEntries.filter(e=>e&&capTrackScope(d)(e)):entries;
  if(commentId===undefined&&PREVERIFY_SWEEP_EVENTS.includes(eventName))
-  return sweepPreverifyCandidate({github,problem,entries,readEvidence,intake,since,...sweepSlot(env),...sweep});
+  return sweepPreverifyCandidate({github,problem,entries,trackEntries,readEvidence,intake,env,since,...sweepSlot(env),...sweep});
  if(commentId!==undefined){
   if(!positiveId(commentId))return null;
   let comment;
@@ -222,6 +258,46 @@ export async function resolvePreverifyCandidate({github,problem,env=process.env,
   if(!found)return null;
   const {candidate,pr}=found;
   if(poll&&event.issue?.number!==candidate.claim.pr)return null;
+  if(cap.enabled&&!isTier1Claim(trackEntries,{prNumber:pr.number,headSha:pr.head?.sha,claimId:candidate.id,commentId:candidate.commentId})){
+   const prs=await listOpenPullRequests(github,d.branch,openQueuePageLimit(d.repository),{capFiles:cap.enabled});
+   if(!prs)throw Error('Malformed PR queue');
+   const allPrs=[...prs].sort(oldest);
+   const listedEntry=allPrs.find(item=>item?.number===pr.number);
+   let decision=null;
+   if(listedEntry?.isSubmission!==false){
+    let workingPrs=allPrs;
+    let skipNonSub=false;
+    if(!listedEntry||listedEntry.isSubmission==null){
+     if(!await isResearchSubmissionPr(github,pr.number))skipNonSub=true;
+     else workingPrs=listedEntry
+      ?allPrs.map(item=>item?.number===pr.number?{...item,isSubmission:true,signedWallet:candidate.claim.wallet}:item)
+      :[...allPrs,{...pr,isSubmission:true,signedWallet:candidate.claim.wallet}];
+    }
+    if(!skipNonSub){
+     const nowMs=(sweep?.now??Date.now)();
+     let {classification}=await classifyQueuePrsForCap({prs:workingPrs,problem,indexEntries:trackEntries,config:cap,now:nowMs});
+     decision=classification.byPrNumber.get(pr.number)??null;
+     if(!decision||decision.tier===1){
+      const capState=createSelectionCapState({indexEntries:trackEntries,deployment:d,config:cap,now:nowMs});
+      decision=evaluateCandidateForSelection({
+       authorId:pr.user?.id,wallet:candidate.claim.wallet,prNumber:pr.number,headSha:pr.head?.sha??candidate.claim.head,
+       claimId:candidate.id,commentId:candidate.commentId,capState,config:cap,now:nowMs,
+      });
+     }else if(decision.wallet?.toLowerCase()!==candidate.claim.wallet?.toLowerCase()){
+      const withWallet=workingPrs.map(item=>item?.number===pr.number?{...item,signedWallet:candidate.claim.wallet}:item);
+      ({classification}=await classifyQueuePrsForCap({prs:withWallet,problem,indexEntries:trackEntries,config:cap,now:nowMs}));
+      decision=classification.byPrNumber.get(pr.number)??null;
+     }
+    }
+   }
+   if(shouldHoldForCap(decision,cap)){
+    console.log(`Pre-verification: holding PR #${pr.number} (${candidate.id}, ${decision.holdReason||decision.openCloseReason||'account-cap'}).`);
+    return null;
+   }
+   if(wouldHoldInReport(decision,cap)){
+    console.log(`Pre-verification (report only): would hold PR #${pr.number} (${candidate.id}, ${decision.holdReason||'failure-lockout'}).`);
+   }
+  }
   if(!await needsPreverify({github,problem,candidate,authorId:pr.user.id,entries,readEvidence,since}))return null;
   let ready=await intake.has(candidate),waited=false;
   // The contributor may broadcast just after posting the signed comment.
@@ -250,11 +326,16 @@ export async function resolvePreverifyCandidate({github,problem,env=process.env,
  if(env.PREVERIFY_OFFSET===undefined||env.PREVERIFY_OFFSET==='')return null;
  if(!/^(0|[1-9][0-9]?)$/.test(env.PREVERIFY_OFFSET))return null;
  const offset=Number(env.PREVERIFY_OFFSET),eligible=[];
- const prs=await listOpenPullRequests(github,d.branch,openQueuePageLimit(d.repository));
+ const prs=await listOpenPullRequests(github,d.branch,openQueuePageLimit(d.repository),{capFiles:capConfig(env).enabled});
  if(!prs)throw Error('Malformed PR queue');
+ const sortedPrs=[...prs].sort(oldest);
+ const offsetNow=(sweep?.now??Date.now)();
+ const offsetCapState=cap.enabled?createSelectionCapState({indexEntries:trackEntries,deployment:d,config:cap,now:offsetNow}):null;
+ const offsetReservedPrs=new Set();
  let scanned=0;
- for(const item of prs.sort(oldest)){
+ for(const item of sortedPrs){
   if(item.state!=='open'||item.draft===true||item.base?.ref!==d.branch)continue;
+  const skipCapForNonSubmission=item.isSubmission===false;
   const comments=await pullRequestComments(github,item,MAX_COMMENT_PAGES);
   if(!comments)throw Error('Malformed comment queue');
   let pr=null;
@@ -262,13 +343,39 @@ export async function resolvePreverifyCandidate({github,problem,env=process.env,
    if(typeof comment?.body!=='string'||!comment.body.startsWith('Open-Mathematics-Claim: '))continue;
    let parsed;
    try{parsed=await readOpenClaimComment({comment,problem,commentId:comment.id});}catch{continue;}
+   if(parsed.claim.pr!==item.number||(positiveId(item.user?.id)&&comment.user?.id!==item.user.id))continue;
    if(entries.some(e=>e.id===parsed.id&&blocked(e)))continue;
+   if(cap.enabled&&!skipCapForNonSubmission){
+    const evalResult=evaluateCandidateForSelection({
+     authorId:item.user?.id,
+     wallet:parsed.claim.wallet,
+     prNumber:item.number,
+     headSha:item.head?.sha??parsed.claim.head,
+     claimId:parsed.id,
+     commentId:comment.id,
+     capState:offsetCapState,
+     config:cap,
+     now:offsetNow,
+    });
+    if(evalResult.enforcedHold){
+     console.log(`Pre-verification: holding PR #${item.number} (${evalResult.holdReason||'account-cap'}).`);
+     continue;
+    }
+    if(wouldHoldEvalInReport(evalResult,cap)){
+     console.log(`Pre-verification (report only): would hold PR #${item.number} (${evalResult.holdReason||'failure-lockout'}).`);
+    }
+   }
    if(++scanned>MAX_SCAN)return eligible[offset]||null;
    pr??=await github.pr(item.number);
    if(!openOnClaim(pr,parsed.claim,d.branch))continue;
    try{requireClaimAuthor(parsed,comment,pr,d);}catch{continue;}
    const artifacts=await listPreverifyArtifacts({github,id:parsed.id});
-   if(artifacts.length&&(since===null||artifacts.every(a=>Date.parse(a.created_at)>=since)))continue;
+   if(artifacts.length&&(since===null||artifacts.every(a=>Date.parse(a.created_at)>=since))){
+    if(cap.enabled&&!skipCapForNonSubmission&&!isTier1Claim(offsetCapState.scopedEntries,{prNumber:item.number,headSha:item.head?.sha,claimId:parsed.id,commentId:comment.id})){
+     reserveActiveSlot(offsetCapState,{authorId:item.user?.id,wallet:parsed.claim.wallet,prNumber:item.number,reservedPrs:offsetReservedPrs,config:cap,now:offsetNow});
+    }
+    continue;
+   }
    if(!await needsPreverify({github,problem,candidate:parsed,authorId:pr.user.id,entries,readEvidence,
     since,listed:artifacts.length>0,checkCache:artifacts.length>0}))continue;
    if(!await intake.has(parsed))continue;
@@ -334,6 +441,9 @@ async function warmSweep({env,github,problem,readEvidence,intake,now,
  if(!/^[a-f0-9]{40}$/.test(env.GITHUB_SHA)||await github.branchHead('main')!==env.GITHUB_SHA)return null;
  const index=await readEvidence('index.json');
  if(!Array.isArray(index?.entries))return null;
+ const cap=capConfig(env);
+ const trackEntries=cap.enabled?index.entries.filter(e=>e&&capTrackScope(d)(e)):null;
+ const capState=cap.enabled?createSelectionCapState({indexEntries:trackEntries,deployment:d,config:cap,now:now()}):null;
  for(const [i,{commentId,id}] of hints.slice(0,MAX_WARM_PROBES).entries()){
   if(!warmTimeLeft(env,now)||!positiveId(commentId)||commentId%slots!==slot)return null;
   if(index.entries.some(entry=>entry.id===id))continue;
@@ -343,6 +453,27 @@ async function warmSweep({env,github,problem,readEvidence,intake,now,
   const found=await readCandidate({github,problem,comment,commentId});
   if(!found||found.candidate.id!==id)continue;
   const {candidate,pr}=found;
+  // C13: re-check hinted claim against current cap/lockout state before starting the warm round.
+  if(cap.enabled){
+   const evalResult=evaluateCandidateForSelection({
+    authorId:pr.user?.id,
+    wallet:candidate.claim.wallet,
+    prNumber:pr.number,
+    headSha:pr.head?.sha??candidate.claim.head,
+    claimId:candidate.id,
+    commentId:candidate.commentId,
+    capState,
+    config:cap,
+    now:now(),
+   });
+   if(evalResult.enforcedHold){
+    console.log(`Sweep: holding warm follow-up PR #${pr.number} (${candidate.id}, ${evalResult.holdReason||'account-cap'}).`);
+    continue;
+   }
+   if(wouldHoldEvalInReport(evalResult,cap)){
+    console.log(`Sweep (report only): would hold warm follow-up PR #${pr.number} (${candidate.id}, ${evalResult.holdReason||'failure-lockout'}).`);
+   }
+  }
   if(await pending(candidate)!==false||!await intake.has(candidate))continue;
   if(!(await mergeable({github,claim:candidate.claim,pr})).ok)continue;
   // A continuation never retries a sweep. A marker from before the cutoff

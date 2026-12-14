@@ -9,7 +9,7 @@ import {verifyOpenCheckout} from '../src/open-research.mjs';
 import {walletIntake} from '../src/wallet-intake.mjs';
 import {EvidenceChangedElsewhere,readEvidenceFile} from './evidence-file.mjs';
 import {recoverExecutorOperation,recoverResearchOperation,temporaryResearchFailure} from './research-recovery.mjs';
-import {lazyOpenPullRequests,listOpenPullRequests,MAX_OPEN_PR_PAGES,pullRequestComments,loadWorkflowOpenProblem,needsDockerPlan,exactOpenReport,openIndexScope,positiveId,preverifyWaitEnabled,releaseOnlyClaim,selectOpenClaim,selectedBuildPlan,signedBefore,withChainPolicyGrace} from './open-select.mjs';
+import {lazyOpenPullRequests,listOpenPullRequests,MAX_OPEN_PR_PAGES,pullRequestComments,loadWorkflowOpenProblem,needsDockerPlan,exactOpenReport,openIndexScope,positiveId,preverifyWaitEnabled,releaseOnlyClaim,selectOpenClaim,selectedBuildPlan,signedBefore,withChainPolicyGrace,withLiveMilestones} from './open-select.mjs';
 import {createOpenOperatorClients,createOpenPriorCache,executeOpenClaim,confirmedDuplicateRegistration,publishedOpenIndexEntry,openCreditDueAt,openPipelineEnabled,safeError,WINDOW_MARGIN_MS} from './open-worker.mjs';
 import {pathsCollide,requiresUpToDateBranch,submissionSlugCandidatePaths} from '../src/canonical-ancestor.mjs';
 import {PREVERIFY_RUN_MAX_AGE_MS,intakeSince,fetchVerifiedPreverifyArtifact,preverifyArtifactName,preverifyHoldProbe,preverifyPendingReader,preverifyStartedName} from './preverify-cache.mjs';
@@ -598,7 +598,7 @@ export async function drainOpenClaimPipeline({
   if(!exactOpenReport(selected,report,d)||report.status!=='rejected'||!report.completedAt||
      report.registrationRejection?.hash!==result.hash||report.transactions?.register?.hash!==result.hash||
      !confirmedDuplicateRegistration(result,writer,report))return false;
-  return digest(entries[0])===digest(publishedOpenIndexEntry({report,problem,claim,id,commentId}));
+  return digest(entries[0])===digest(publishedOpenIndexEntry({report,problem,claim,id,commentId,env}));
  }
  async function waitForProgress(pending){
   // A new provisional review or a due settlement is enough to wake us.
@@ -660,12 +660,12 @@ export async function drainOpenClaimPipeline({
   // miss. Keep live PR and result checks per candidate. Only isolated
   // rejections may reuse this discovery.
   let listing;
-  const listPulls=(gh,branch,pages)=>{
+  const listPulls=(gh,branch,pages,opts)=>{
    if(speculative&&reads.hints)return reads.hints;
-   if(pages<=MAX_OPEN_PR_PAGES)return listing??=(reads.listPulls??listOpenPullRequests)(gh,branch,pages);
+   if(pages<=MAX_OPEN_PR_PAGES)return listing??=(reads.listPulls??listOpenPullRequests)(gh,branch,pages,opts);
    // Larger queues opt in. Each selection gets its own iterator over the
    // listing. Read-ahead can share validated page reads, never a cursor.
-   return listing??=lazyOpenPullRequests(gh,branch,pages,{log,readPage:reads.readPage});
+   return listing??=lazyOpenPullRequests(gh,branch,pages,{...opts,log,readPage:reads.readPage});
   };
   const sweepState=async selected=>{
    checkBudget?.();
@@ -888,7 +888,7 @@ export async function drainOpenClaimPipeline({
    };
   }
   return {...base,github:view,readEvidence:evidence,intake:scanIntake,readPage:read,
-   listPulls:(gh,branch,pages)=>read('pull-list',()=>listOpenPullRequests(gh,branch,pages,{log:ahead?quiet:log}),Array.isArray),
+   listPulls:(gh,branch,pages,opts)=>read('pull-list',()=>listOpenPullRequests(gh,branch,pages,{...opts,log:ahead?quiet:log}),Array.isArray),
    listComments:(gh,item,pages)=>Array.isArray(item._inlineComments)?item._inlineComments:
     read(`comments:${item.number}`,()=>pullRequestComments(gh,item,pages),Array.isArray),
    planBuild:candidateRead('plan',base.planBuild,plan=>!needsDockerPlan(plan)),
@@ -1448,7 +1448,7 @@ async function main(){
  }
  const github=new GitHub({repository:d.repository,token:process.env.GITHUB_TOKEN});
  const clients=createOpenOperatorClients(d,process.env,pipeline?studioRpcUsage:undefined);
- const problem=await withChainPolicyGrace(loaded,clients.reader);
+ const problem=await withLiveMilestones(await withChainPolicyGrace(loaded,clients.reader),clients.reader);
  const intake=walletIntake(problem,clients.reader);
  // A long job reads the evidence branch hundreds of times: one read that fails for a
  // moment is tried again here instead of restarting the whole pass.

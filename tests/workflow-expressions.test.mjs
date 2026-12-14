@@ -268,3 +268,42 @@ test('the short receipt variable reaches the worker verbatim and defaults to emp
    assert.equal(evaluateExpression(expression,{vars:value===undefined?{}:{OPEN_WORKER_SHORT_RECEIPTS:value}}),value??'');
  }
 });
+
+test('intake-cap.yml check and sweep jobs gate on event type and OPEN_INTAKE_CAP',t=>{
+ for(const policy of policies){
+  const capText=render(policy,t)['intake-cap.yml'];
+  const checkCondition=jobCondition(capText,'check');
+  const sweepCondition=jobCondition(capText,'sweep');
+  const runsCheck=(vars,{eventName='pull_request_target',baseRef='research',action='opened',changes=null}={})=>expressionIsTrue(checkCondition,{
+   vars,
+   github:{event_name:eventName,event:{action,changes,pull_request:{base:{ref:baseRef}}}},
+  });
+  const runsSweep=(vars,{eventName='schedule'}={})=>expressionIsTrue(sweepCondition,{
+   vars,
+   github:{event_name:eventName,event:{}},
+  });
+  for(const vars of [{},{OPEN_INTAKE_CAP:''},{OPEN_INTAKE_CAP:'off'},{OPEN_INTAKE_CAP:'0'},{OPEN_INTAKE_CAP:'false'},{OPEN_INTAKE_CAP:'1'}]){
+   assert.equal(runsCheck(vars,{baseRef:'research'}),false,'check '+JSON.stringify(vars));
+   assert.equal(runsSweep(vars,{eventName:'schedule'}),false,'sweep schedule '+JSON.stringify(vars));
+   assert.equal(runsSweep(vars,{eventName:'workflow_dispatch'}),false,'sweep dispatch '+JSON.stringify(vars));
+  }
+  assert.equal(runsCheck({OPEN_INTAKE_CAP:'report'}),true);
+  assert.equal(runsCheck({OPEN_INTAKE_CAP:'enforce'}),true);
+  assert.equal(runsCheck({OPEN_INTAKE_CAP:'REPORT'}),true);
+  assert.equal(runsCheck({OPEN_INTAKE_CAP:'enforce'},{action:'reopened'}),true);
+  assert.equal(runsCheck({OPEN_INTAKE_CAP:'enforce'},{baseRef:'main'}),false);
+  assert.equal(runsCheck({OPEN_INTAKE_CAP:'enforce'},{eventName:'schedule'}),false);
+  assert.equal(runsCheck({OPEN_INTAKE_CAP:'enforce'},{eventName:'workflow_dispatch'}),false);
+  // Title/body edits do not run; retargeting base branch to research does run.
+  assert.equal(runsCheck({OPEN_INTAKE_CAP:'enforce'},{action:'edited',changes:{title:{from:'old'}}}),false);
+  assert.equal(runsCheck({OPEN_INTAKE_CAP:'enforce'},{action:'edited',changes:null}),false);
+  assert.equal(runsCheck({OPEN_INTAKE_CAP:'enforce'},{action:'edited',changes:{base:{ref:{from:'main'}}}}),true);
+  assert.equal(runsCheck({OPEN_INTAKE_CAP:'enforce'},{action:'edited',baseRef:'main',changes:{base:{ref:{from:'research'}}}}),false);
+  // Sweep runs only on schedule and workflow_dispatch when OPEN_INTAKE_CAP is report or enforce.
+  assert.equal(runsSweep({OPEN_INTAKE_CAP:'report'},{eventName:'schedule'}),true);
+  assert.equal(runsSweep({OPEN_INTAKE_CAP:'enforce'},{eventName:'schedule'}),true);
+  assert.equal(runsSweep({OPEN_INTAKE_CAP:'report'},{eventName:'workflow_dispatch'}),true);
+  assert.equal(runsSweep({OPEN_INTAKE_CAP:'enforce'},{eventName:'workflow_dispatch'}),true);
+  assert.equal(runsSweep({OPEN_INTAKE_CAP:'enforce'},{eventName:'pull_request_target'}),false);
+ }
+});

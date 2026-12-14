@@ -3,6 +3,20 @@
   "entries": [
     {
       "date": "2026-12-14",
+      "title": "Limit on open submissions per contributor",
+      "summary": "Each contributor can have a limited number of undecided submissions per track: 1 before a first credited result, then `min(50, 2 + credited² / decided)` over the last 14 days. A pull request opened over the limit without a signed claim is closed with a comment. Signed claims over the limit wait and are not closed. Registered claims are not affected. A submission can no longer skip the triviality rule by calling itself a counterexample.",
+      "tracks": [
+        "verified-ethereum",
+        "keccak-proving",
+        "pq-evm-blueprints",
+        "post-quantum-signatures",
+        "pq-theory",
+        "pq-ratchets"
+      ],
+      "url": "https://ethpq.org/changelog/#2026-12-14-limit-on-open-submissions-per-contributor"
+    },
+    {
+      "date": "2026-12-14",
       "title": "Intake checks before the jury on Verified Ethereum and Blueprints",
       "summary": "Three automatic checks now run before a formal submission reaches the jury. The source must compile as the checker assembles it: list imports in the bundle's imports array, not inside the source; pnp check catches this locally. The theorem must use at least one declaration from the track's pinned code: results stated only over the standard libraries and your own definitions no longer qualify. A theorem where half or more of the parts are closed by a fixed list of basic tactics, without your proof, no longer qualifies; counterexamples and listed milestone statements are exempt. A failing submission shows the reason on the pull request. Credited results do not change. Waiting claims are re-checked under the same rules.",
       "tracks": [

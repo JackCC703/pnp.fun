@@ -1,6 +1,6 @@
 import {stripLeanCommentsAndStrings} from './ethlib-lint.mjs';
 
-export const intakeChecks=['static','target','trivial','duplicate','cooldown'];
+export const intakeChecks=['static','target','trivial','duplicate'];
 export const intakeSettings=['OPEN_INTAKE_TRIVIAL_THRESHOLD','OPEN_INTAKE_PROBE_SECONDS','OPEN_INTAKE_SINCE'];
 const libraryRoots=new Set(['Init','Lean','Std','Mathlib','Batteries','Aesop','Qq','Plausible',
  'ProofWidgets','ImportGraph','LeanSearchClient','Cli']);
@@ -20,7 +20,7 @@ export function staticIntake(bundle,env){
  const index=lines.findIndex(line=>/^\s*(?:import\s|(?:module|prelude)(?:\s|$))/.test(line));
  if(index<0)return {status:'pass'};
  const message=`Line ${index+1} contains a module header inside the bundle namespace. Put imports in the bundle imports array and remove the source header.`;
- if(intakeMode('static',env)==='enforce')throw Error('Isolated verifier rejected: '+message);
+ if(intakeMode('static',env)==='enforce')throw Object.assign(Error('Isolated verifier rejected: '+message),{code:'INTAKE_STATIC'});
  return {status:'finding',line:index+1,message};
 }
 
@@ -48,6 +48,7 @@ export function assessIntake({env,config={},milestones=[],kind,statementHash,pro
  result.probe=probe?'available':'unavailable';
  if(probe){
   const failures=[];
+  let failureCode;
   const targetMode=intakeMode('target',env);
   if(targetMode!=='off'){
    const reachesTarget=Object.keys(probe.target.roots).some(root=>!libraryRoots.has(root)&&
@@ -55,25 +56,28 @@ export function assessIntake({env,config={},milestones=[],kind,statementHash,pro
    result.target={...probe.target,status:reachesTarget?'pass':'finding'};
    if(!reachesTarget&&targetMode==='enforce'){
     const target=config.targetRoots?'one of the track’s configured upstream modules':'an upstream module outside the standard libraries';
+    failureCode??='INTAKE_TARGET';
     failures.push(`Target rule failed — state a property whose root statement uses a declaration from ${target}.`);
    }
   }
   const trivialMode=intakeMode('trivial',env);
   if(trivialMode!=='off'&&probe.parts){
    const milestone=milestones.find(m=>!m.retired&&m.statement_hash===statementHash);
-   const exempt=kind==='counterexample'?'counterexample':milestone?.id;
+   const exempt=milestone?.id;
    const setting=(env??process.env).OPEN_INTAKE_TRIVIAL_THRESHOLD?.trim();
    const override=setting?Number(setting):NaN;
    const threshold=Number.isFinite(override)&&override>=0&&override<=1?override:(config.trivialThreshold??0.5);
    const {fallen,total}=probe.parts;
    const finding=fallen/total>=threshold;
    result.parts={...probe.parts,threshold,...(exempt?{exempt}:{}),status:exempt?'exempt':finding?'finding':'pass'};
-   if(!exempt&&finding&&trivialMode==='enforce')
+   if(!exempt&&finding&&trivialMode==='enforce'){
+    failureCode??='INTAKE_TRIVIAL';
     failures.push(`Triviality rule failed (${fallen}/${total} parts closed, threshold ${threshold}) — revise the root statement to prove a substantive result beyond the fixed tactics.`);
+   }
   }else if(trivialMode!=='off'){
    result.parts={status:'unavailable'};
   }
-  if(failures.length)throw Error('Isolated verifier rejected: '+failures.join(' '));
+  if(failures.length)throw Object.assign(Error('Isolated verifier rejected: '+failures.join(' ')),{code:failureCode});
   if(!result.target){
    result.declarations=probe.target.declarations;
    result.truncated=probe.target.truncated;
@@ -87,7 +91,7 @@ export function assessIntake({env,config={},milestones=[],kind,statementHash,pro
   const earlier=index?.find(row=>row.statement_hash===statementHash);
   result.duplicate=earlier?{status:'match',id:earlier.id}:{status:index?'no-indexed-match':'unavailable'};
   if(earlier&&intakeMode('duplicate',env)==='enforce')
-   throw Error('Isolated verifier rejected: Identical statement already credited as '+earlier.id);
+   throw Object.assign(Error('Isolated verifier rejected: Identical statement already credited as '+earlier.id),{code:'INTAKE_DUPLICATE'});
  }
  return result;
 }
