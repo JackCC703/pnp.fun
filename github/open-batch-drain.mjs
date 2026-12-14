@@ -556,7 +556,7 @@ export async function drainOpenClaimPipeline({
  // neither the flight nor any held claim, so claims that compete keep their queue order.
  // Queue scans start by PR age, which can surface a newer signature needing Docker
  // ahead of an older ready signature. A bounded look behind it preserves signed order.
- async function nextStartable(flight,state,reads,speculative=false){
+ async function nextStartable(flight,state,reads,speculative=false,checkBudget){
   const {held,started,skipCommentIds,skipResumableIds,rejectedStarts,sweepWaitLogged,log}=state;
   const {github,readEvidence,intake,selectClaim,planBuild,claimKeys,preverifyPending,awaitingPreverify,sweepCanTake,listComments}=reads;
   // One bounded scan can visit eight candidates. Fetch the queue listing once
@@ -589,8 +589,10 @@ export async function drainOpenClaimPipeline({
   const skippedDocker=new Set();
   // Docker barriers are local to this scan, so fresh evidence can clear them on the next one.
   for(let conflictHolds=0;conflictHolds<MAX_HOLDS_PER_SCAN&&preverifyHolds().length+skippedDocker.size<MAX_PREVERIFY_WAITING;){
+   checkBudget?.();
    const selected=await selectClaim({github,problem,eventName:'schedule',event:{},readEvidence,intake,listPulls,listComments,
-    excludeCommentIds:new Set([...started,...flight.map(item=>item.commentId),...held.keys(),...skippedDocker]),skipCommentIds,skipResumableIds});
+    excludeCommentIds:new Set([...started,...flight.map(item=>item.commentId),...held.keys(),...skippedDocker]),skipCommentIds,skipResumableIds,checkBudget});
+   checkBudget?.();
    if(!selected||skippedDocker.has(selected.commentId))break;
    if(!positiveId(selected.commentId)||started.has(selected.commentId)){
     state.stop('already-processed');
@@ -601,7 +603,9 @@ export async function drainOpenClaimPipeline({
    // Only the foreground needs the run list. Read it before the plan so a
    // run ending in between has already uploaded its result.
    const running=!speculative&&await preverifyPending(selected);
+   checkBudget?.();
    const plan=await planBuild({github,problem,selected,readEvidence,isolatedRejections:true});
+   checkBudget?.();
    if(needsDockerPlan(plan)){
     // A real pre-verification hold drops the memo. Leave the live sweep
     // probe and the look behind this barrier to the foreground scan.
@@ -678,10 +682,11 @@ export async function drainOpenClaimPipeline({
  // The listing contains untrusted hints (including inline comments). Re-read
  // selection and eligibility without sharing any skips, holds or funding with
  // the next ordinary scan. Stop at the first possible pass or recovery.
- async function nextRejection(flight,prefix){
+ async function nextRejection(flight,prefix,checkBudget){
   const selected=await selectClaim({github,problem,eventName:'schedule',event:{},readEvidence,intake,
    listPulls:()=>prefix.listing,excludeCommentIds:new Set([...started,...flight.map(i=>i.commentId),...held.keys()]),
-   skipCommentIds:new Set(skipCommentIds),skipResumableIds:new Set(skipResumableIds)});
+   skipCommentIds:new Set(skipCommentIds),skipResumableIds:new Set(skipResumableIds),checkBudget});
+  checkBudget?.();
   if(!positiveId(selected?.commentId)||started.has(selected.commentId)||selected.retryHash||selected.recoveryOnly)return;
   const plan=await planBuild({github,problem,selected,readEvidence,isolatedRejections:true});
   if(plan?.isolatedRejection===true&&!needsDockerPlan(plan))
@@ -908,9 +913,24 @@ export async function drainOpenClaimPipeline({
    const cache=memo;
    const prefix=rejectionPrefix&&now()<rejectionPrefix.until?rejectionPrefix:null;
    rejectionPrefix=undefined;
-   const choice=prefix?await nextRejection(flight,prefix):
-    await nextStartable(flight,scanState,cache?.active?memoReads(cache,false,cache.stepped):scanReads);
-   dropMemo();
+   // A busy scan can span several minutes. Yield at a read boundary as soon
+   // as settlement is due, before the next PR, proof lookup or live start.
+   // Never interrupt a journalled write or carry a selection over a merge.
+   const deadline=Math.min(...pending.map(item=>item.dueAt));
+   const dueNow=Error('Settlement due during queue selection');
+   const checkBudget=Number.isFinite(deadline)?()=>{if(now()>=deadline)throw dueNow;}:undefined;
+   let choice;
+   try{
+    choice=prefix?await nextRejection(flight,prefix,checkBudget):
+     await nextStartable(flight,scanState,cache?.active?memoReads(cache,false,cache.stepped):scanReads,false,checkBudget);
+    checkBudget?.();
+   }catch(error){
+    if(error!==dueNow)throw error;
+    if(choice?.selected)rejectedStarts.delete(choice.selected.commentId);
+    lastScanAt=-Infinity;
+    log.log(`Pipeline: yielding selection for settlement, ${now()-deadline} ms past deadline.`);
+    continue;
+   }finally{dropMemo();}
    if((prefix&&(!choice||now()>=prefix.until))||(choice?.discovery&&
       (remaining()<=startReserveMs||pending.some(item=>item.dueAt<=now())))){
     lastScanAt=-Infinity;

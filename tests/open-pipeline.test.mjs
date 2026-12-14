@@ -370,6 +370,44 @@ function world(specs,{clock=0,inFlight=[]}={}){
   order:()=>events.map(([kind,id])=>`${kind} ${id}`),statuses:()=>Object.fromEntries(index.map(e=>[e.id,e.status]))};
 }
 
+for(const boundary of ['page','candidate','plan','conflict'])test('settlement interrupts a slow '+boundary+' read and reselects against the new head',async()=>{
+ const w=world([{}, {}, {}],{inFlight:[[0,10_000]]});
+ const log=[],plans=[];
+ let expired=false;
+ async function cross(where){
+  if(expired||boundary!==where)return;
+  expired=true;
+  await w.options.wait(12_000);
+ }
+ const result=await drainOpenClaimPipeline({...w.options,maxClaims:1,
+  selectClaim:async args=>{
+   const candidate=await w.options.selectClaim(args);
+   if(!expired&&boundary==='page'){
+    await cross('page');
+    args.checkBudget();
+    assert.fail('must yield before the next page');
+   }
+   await cross('candidate');
+   return candidate;
+  },
+  planBuild:async args=>{
+   plans.push(args.selected.commentId);
+   await cross('plan');
+   return w.options.planBuild(args);
+  },
+  claimKeys:async args=>{await cross('conflict');return w.options.claimKeys(args);},
+  executeClaim:async args=>{
+   if(args.commentId===100)w.claims[1].done=true;
+   return w.options.executeClaim(args);
+  },
+  log:{log:l=>log.push(l),warn:l=>assert.fail(l)}});
+ assert.equal(w.events[0][2],12_000);
+ assert.deepEqual(w.order(),['merge c1','start c3','merge c3']);
+ assert.deepEqual(result.processedIds,[102]);
+ assert.deepEqual(plans,['page','candidate'].includes(boundary)?[102]:[101,102]);
+ assert.equal(log.filter(l=>l.includes('yielding selection')).length,1);
+});
+
 test('a low GitHub balance settles the open window first and reselects new work after reset',async()=>{
  const w=world([{},{}],{inFlight:[[0,2*MIN]]});
  const coreQuota=()=>({resource:'core',limit:5000,remaining:100,reset:9*60});
