@@ -5,7 +5,8 @@ import {GitHub} from '../src/github.mjs';
 import {message,digest} from '../src/security.mjs';
 import {createDrainPreverifyCache,drainOpenClaimPipeline,drainClaimExecutor} from '../github/open-batch-drain.mjs';
 import {selectedBuildPlan,readOpenClaimComment} from '../github/open-select.mjs';
-import {recordIsolatedRejection,writeOpenReport} from '../github/open-worker.mjs';
+import {recordIsolatedRejection,recordPrimaryRejection,runOpenWorkerStep,writeOpenReport} from '../github/open-worker.mjs';
+import {EvidenceChangedElsewhere} from '../github/evidence-file.mjs';
 import {signPreverifyRejection,verifyPreverifyEnvelope} from '../github/preverify-cache.mjs';
 
 const repository='MuncleUscles/verified-ethereum',policy='b'.repeat(64),base='a'.repeat(40);
@@ -159,8 +160,89 @@ async function worker(){
   verifyLedger:async()=>{},intake:q.options.intake,readIndex:async()=>q.index,
   fetchPreverify:args=>verifyPreverifyEnvelope({id,version:1,ok:false,...signed},args),
   save:async()=>writes.push('report'),check:async(name,conclusion)=>writes.push([name,conclusion])};
- return {q,options,writes,run:()=>recordIsolatedRejection(options)};
+ return {q,options,writes,signed,run:()=>recordIsolatedRejection(options)};
 }
+
+async function primary(){
+ const {q,options,writes,signed}=await worker(),{candidate}=options;
+ // The primary gets only the selector's digest. The worker re-read the signed comment.
+ delete options.selected;
+ options.problem={...problem,policy:{version:7},descriptor:{...problem.descriptor,configBranch:'main'},
+  deployment:{...deployment,appId:41,verifierAppId:42}};
+ options.env={OPEN_WORKER_PIPELINE:'1',GITHUB_JOB:'process',GITHUB_REF:'refs/heads/main',
+  GITHUB_REPOSITORY:repository,CLAIM_COMMENT_ID:String(candidate.commentId)};
+ options.selectionDigest=digest(candidate);
+ const published={id:123,app:{id:42},head_sha:candidate.claim.head,name:'open-mathematics/evidence',
+  external_id:candidate.id,status:'completed',conclusion:'failure'};
+ options.save=async()=>writes.push(structuredClone(options.report));
+ options.check=async(name,conclusion,title,summary,externalId)=>{
+  writes.push({name,conclusion,externalId});
+  return published;
+ };
+ return {q,options,writes,signed,published,run:()=>recordPrimaryRejection(options)};
+}
+
+test('a signed primary rejection allows the drain only after saving invalid and publishing the failure check',async()=>{
+ const {options,writes,run}=await primary();
+ assert.equal(await runOpenWorkerStep(run),0);
+ assert.equal(writes.length,2);
+ const [saved,check]=writes;
+ assert.equal(saved.id,options.candidate.id);
+ assert.equal(saved.status,'invalid');
+ assert.equal(saved.invalidBeforeRegistration,true);
+ assert.ok(Number.isFinite(Date.parse(saved.completedAt)));
+ assert.equal(saved.walletIntake.submitted,true);
+ assert.equal(saved.error,error);
+ assert.deepEqual(saved.transactions,{});
+ assert.deepEqual(check,{name:'open-mathematics/evidence',conclusion:'failure',externalId:saved.id});
+ assert.deepEqual(options.report.transactions,{});
+});
+
+test('primary rejection requires the exact fresh signature, selector digest, worker and funded claim',async()=>{
+ for(const change of [
+  f=>{f.options.selectionDigest=digest({...f.options.candidate,commentId:2});},
+  f=>{f.options.selectionDigest='';},
+  f=>{f.signed.signature=f.options.candidate.envelope.signature;},
+  f=>{f.q.comments[0].updated_at='edited';},
+  f=>{f.options.env.OPEN_WORKER_PIPELINE='0';},
+  f=>{f.options.env.GITHUB_JOB='gate';},
+  f=>{f.options.env.GITHUB_REF='refs/heads/research';},
+  f=>{f.options.problem.policy.version=8;},
+  f=>{f.options.problem.deployment.repository='other/verified-ethereum';},
+  f=>{f.options.requestedRetry='0x'+'b'.repeat(64);},
+  f=>{f.options.intake.has=async()=>false;},
+  f=>{f.options.savedReport={transactions:{register:{}}};},
+  f=>{f.options.fetchPreverify=async()=>({ok:true});},
+ ]){
+  const f=await primary();
+  change(f);
+  await assert.rejects(f.run(),String(change));
+  assert.deepEqual(f.writes,[]);
+  assert.deepEqual(f.options.report.transactions,{});
+ }
+});
+
+test('an unconfirmed or mismatched primary failure check keeps the worker step failed',async()=>{
+ for(const fields of [{id:0},{app:{id:41}},{head_sha:'9'.repeat(40)},{name:'open-mathematics/finalized'},
+  {external_id:'another-claim'},{status:'in_progress'},{conclusion:'success'}]){
+  const f=await primary();
+  Object.assign(f.published,fields);
+  await assert.rejects(f.run(),JSON.stringify(fields));
+  assert.equal(f.writes.length,2);
+  assert.deepEqual(f.options.report.transactions,{});
+ }
+});
+
+test('a conflicting primary report save never counts as a published rejection or opens the drain',async t=>{
+ const f=await primary();
+ t.mock.method(console,'error',()=>{});
+ let attempts=0;
+ f.options.save=async()=>{attempts++;throw new EvidenceChangedElsewhere();};
+ assert.equal(await runOpenWorkerStep(f.run),1);
+ assert.equal(attempts,1);
+ assert.deepEqual(f.writes,[]);
+ assert.deepEqual(f.options.report.transactions,{});
+});
 
 test('the executor forwards the isolated request and publishes only the freshly bound signed failure',async()=>{
  const {options,writes,run}=await worker();

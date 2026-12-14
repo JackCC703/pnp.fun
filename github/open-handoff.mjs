@@ -97,7 +97,7 @@ async function pendingDeployment(github,run,head){
 // A report can precede its index update. Always look up the candidate itself.
 // A verifying entry on a different PR can be an old wallet checkpoint. Confirm
 // it has no registration or attestation before leaving it in the queue.
-export async function clearEvidence({readEvidence,selected,problem}){
+export async function clearEvidence({readEvidence,selected,problem,allowAuditHold=false}){
  const index=await readEvidence('index.json'),d=problem.deployment;
  if(!Array.isArray(index?.entries)||await readEvidence('reports/'+selected.id+'.json')!=null)return false;
  let checked=0;
@@ -107,9 +107,14 @@ export async function clearEvidence({readEvidence,selected,problem}){
   if(entry.contract.toLowerCase()!==d.contract.toLowerCase())continue;
   if(entry.registrationPendingSince||entry.creditDueAt!==undefined)return false;
   if(entry.needsResume===false&&['rejected','credited','invalid','expired'].includes(entry.status))continue;
-  if(entry.status!=='verifying'||!positive(entry.pr)||!positive(entry.commentId)||entry.pr===selected.claim.pr||++checked>4)return false;
+  // The selector already excludes a dependency audit until explicit review.
+  // Leave it untouched. Only a different, unregistered PR with an empty
+  // journal can coexist with a cold selection. Deployment handoff stays strict.
+  const audit=allowAuditHold&&entry.status==='dependency-audit-pending'&&entry.needsResume===false;
+  if((!audit&&entry.status!=='verifying')||!positive(entry.pr)||!positive(entry.commentId)||entry.pr===selected.claim.pr||++checked>4)return false;
   const report=await readEvidence('reports/'+entry.id+'.json');
-  if(report?.id!==entry.id||report.status!=='verifying'||report.commentId!==entry.commentId||
+  if(report?.id!==entry.id||report.status!==entry.status||report.commentId!==entry.commentId||
+     audit&&(report.operatorStop||report.blockedConsensus||report.temporaryFailure||report.completedAt)||
      report.contract!==d.contract||report.chainId!==d.chainId||report.repository!==d.repository||
      report.pr!==entry.pr||report.registrationPendingSince||report.record||report.attestation||
      report.evidenceJSON!==undefined||stableJSON(report.transactions)!=='{}')return false;

@@ -4,7 +4,7 @@ import {privateKeyToAccount} from 'viem/accounts';
 import {digest,message} from '../src/security.mjs';
 import {clearEvidence} from '../github/open-handoff.mjs';
 import {signPreverifyRejection,verifyPreverifyEnvelope} from '../github/preverify-cache.mjs';
-import {automaticPrimary,primaryQueueWindow,verifiedPrimaryPlan,openGateDecision,readOpenClaimComment,selectOpenClaim,selectOpenClaimOrQueue,selectReadyClaim} from '../github/open-select.mjs';
+import {primaryRejectionDigest,automaticPrimary,primaryQueueWindow,verifiedPrimaryPlan,openGateDecision,readOpenClaimComment,selectOpenClaim,selectOpenClaimOrQueue,selectReadyClaim} from '../github/open-select.mjs';
 
 const ordinary='Open-Mathematics-Claim: stale';
 async function gate({body=ordinary,waiting=4,limit=4,triggered=null}={}){
@@ -170,4 +170,15 @@ test('a probe cannot extend to REST or start a third additional page',async()=>{
  await assert.rejects(options.listComments(q.github,{}),/complete comment listing/);
  const expired=primaryQueueWindow(()=>100).probe(100);
  await assert.rejects(expired.listComments(q.github,{_inlineComments:[]}),/time limit/);
+});
+
+test('only an exact automatic isolated primary can supply a rejection hint to the executor',async()=>{
+ const q=await queue(),selected=(await selectOpenClaimOrQueue({...q,eventName:'schedule',event:{}})).selected;
+ const plan={needs_lean:false,needs_ratchet:false,isolatedRejection:true};
+ const hint=(item=selected,build=plan,preferVerified=true)=>primaryRejectionDigest({preferVerified,selected:item,plan:build});
+ assert.equal(hint(),digest(selected));
+ assert.notEqual(hint({...selected,createdAt:'2026-12-10T00:00:00Z'}),hint());
+ assert.equal(hint(selected,plan,false),'');
+ for(const patch of [{retryHash:'0xab'},{recoveryOnly:true},{abandonOnly:true}])assert.equal(hint({...selected,...patch}),'');
+ for(const patch of [{needs_lean:true},{needs_ratchet:true},{isolatedRejection:false}])assert.equal(hint(selected,{...plan,...patch}),'');
 });

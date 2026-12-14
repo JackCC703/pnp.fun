@@ -715,6 +715,37 @@ export async function recordIsolatedRejection({selected,candidate,problem,github
  return {id,commentId,status:report.status};
 }
 
+// The primary step may finish successfully after a verified rejection, so
+// the same lock holder can drain the queue. The contributor's evidence check
+// must still fail. Never turn a general worker error into a successful step.
+export async function recordPrimaryRejection({selectionDigest,requestedRetry,env,...options}){
+ const {candidate,problem,check}=options;
+ const d=problem.deployment;
+ if(!openPipelineEnabled(env)||env.GITHUB_JOB!=='process'||env.GITHUB_REF!=='refs/heads/main'||
+    env.GITHUB_REPOSITORY!==d.repository||env.CLAIM_COMMENT_ID!==String(candidate.commentId)||
+    problem.policy?.version!==7||!requiresSubmittedClaim(d.repository)||requestedRetry||
+    !positiveId(d.verifierAppId)||selectionDigest!==digest(candidate))
+  throw Error('Invalid primary rejection selection');
+ try{
+  const result=await recordIsolatedRejection({...options,selected:candidate,check:async(...args)=>{
+   const posted=await check(...args);
+   if(!positiveId(posted?.id)||posted.app?.id!==d.verifierAppId||posted.name!=='open-mathematics/evidence'||
+      posted.external_id!==candidate.id||posted.head_sha!==candidate.claim.head||
+      posted.status!=='completed'||posted.conclusion!=='failure')
+    throw Error('Could not confirm primary rejection check');
+  }});
+  if(result.status!=='invalid'||result.id!==candidate.id||result.commentId!==candidate.commentId)
+   throw Error('Unconfirmed primary rejection');
+  console.log(`Recorded signed proof failure for comment ${candidate.commentId}. Continuing the queue.`);
+  return result;
+ }catch(error){
+  // The ordinary entry point yields on a competing evidence writer. A
+  // rejection cannot authorize continuing on an unconfirmed save.
+  if(error instanceof EvidenceChangedElsewhere)throw Error('Primary rejection evidence changed during publication');
+  throw error;
+ }
+}
+
 export async function prepareWalletWork({intake,candidate,report,requestedRetry,newReport,save,verifyLedger}){
  const submitted=!candidate.recoveryOnly && await serviceStep('Studio wallet request verification',
   ()=>authorizeWalletWork({intake,candidate,report,requestedRetry}));
@@ -1205,6 +1236,7 @@ export function executeOpenClaim(options={}){
 }
 
 async function main(){
+ const primary=nextClaimOptions===undefined;
  const options=nextClaimOptions||{};
  nextClaimOptions=undefined;
  const env=options.env||process.env;
@@ -1378,6 +1410,11 @@ async function main(){
  }
  const requestedRetry=rawRetryHash||undefined;
  if(requestedRetry&&!/^0x[a-f0-9]{64}$/.test(requestedRetry))throw Error('Invalid retry transaction hash');
+ if(primary&&env.OPEN_PRIMARY_REJECTION){
+  return recordPrimaryRejection({selectionDigest:env.OPEN_PRIMARY_REJECTION,requestedRetry,env,
+   candidate,problem,github,pr,report,savedReport,intake:walletIntake(problem,reader),
+   readIndex:async()=>(await getFile('index.json'))?.data,verifyLedger:()=>requireOpenNative(problem,reader),save,check});
+ }
  if(Object.hasOwn(options,'isolatedRejection')){
   if(!options.isolatedRejection||requestedRetry||options.pipeline!==true||options.expectPreverifyRejection!==true)
    throw Error('Invalid rejection-only pipeline request');
@@ -1489,6 +1526,7 @@ async function main(){
   }});
   if(result.app?.id!==appId)throw Error('Wrong check publisher');
   if(evidence&&conclusion==='success'&&positiveId(result.id))report.evidenceCheck={id:result.id,head:claim.head,conclusion,externalId};
+  return result;
  }
  const pipeline=d.protocolVersion===6&&(options.pipeline??openPipelineEnabled(env))===true;
  let windowDeferred,creditPending=false;
