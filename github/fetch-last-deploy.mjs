@@ -19,6 +19,7 @@ const WORKFLOW='pages.yml';
 const PUBLISH_STEP='Publish pnp.fun';
 const FILE_LIMIT=8*1024*1024;
 const MAX_DEPLOY_SKEW_MS=5*60*1000;
+const RUNS_PER_PAGE=10, MAX_RUN_PAGES=3;
 
 export const publishedNames=(trackIds=Object.keys(otherTrackContracts))=>[
  'problem.json','ledger-snapshot.json','github-accounts-snapshot.json','federation-snapshot.json',
@@ -29,16 +30,25 @@ export const publishedNames=(trackIds=Object.keys(otherTrackContracts))=>[
 // When the newest deploy began publishing. Deploys run one at a time, so a file modified at or
 // after this moment was put there by that deploy.
 async function lastPublish({github,runId}){
- const page=await github.request(`/actions/workflows/${WORKFLOW}/runs?branch=main&status=completed&per_page=10`,{maxResponseBytes:4*1024*1024});
+ const route=`/actions/workflows/${WORKFLOW}/runs?branch=main&status=completed&per_page=${RUNS_PER_PAGE}`;
+ const seen=new Set();
  let latest=null;
- for(const run of Array.isArray(page?.workflow_runs)?page.workflow_runs:[]){
-  if(!Number.isSafeInteger(run?.id)||String(run.id)===String(runId)||run.head_branch!=='main')continue;
-  const jobs=await github.request(`/actions/runs/${run.id}/jobs?per_page=30`,{maxResponseBytes:4*1024*1024});
-  for(const job of Array.isArray(jobs?.jobs)?jobs.jobs:[])for(const step of Array.isArray(job.steps)?job.steps:[]){
-   const started=Date.parse(step.started_at);
-   if(step.name===PUBLISH_STEP&&step.conclusion==='success'&&Number.isFinite(started)&&(latest===null||started>latest.started))
-    latest={started,headSha:typeof run.head_sha==='string'&&/^[a-f0-9]{40}$/.test(run.head_sha)?run.head_sha:null};
+ // Failed or cancelled runs can fill the newest page. A workflow can also
+ // fail after publishing, so keep checking the step itself on each page.
+ for(let number=1;number<=MAX_RUN_PAGES;number++){
+  const page=await github.request(route+(number===1?'':'&page='+number),{maxResponseBytes:4*1024*1024});
+  const runs=Array.isArray(page?.workflow_runs)?page.workflow_runs:[];
+  for(const run of runs.slice(0,RUNS_PER_PAGE)){
+   if(!Number.isSafeInteger(run?.id)||String(run.id)===String(runId)||run.head_branch!=='main'||seen.has(run.id))continue;
+   seen.add(run.id);
+   const jobs=await github.request(`/actions/runs/${run.id}/jobs?per_page=30`,{maxResponseBytes:4*1024*1024});
+   for(const job of Array.isArray(jobs?.jobs)?jobs.jobs:[])for(const step of Array.isArray(job.steps)?job.steps:[]){
+    const started=Date.parse(step.started_at);
+    if(step.name===PUBLISH_STEP&&step.conclusion==='success'&&Number.isFinite(started)&&(latest===null||started>latest.started))
+     latest={started,headSha:typeof run.head_sha==='string'&&/^[a-f0-9]{40}$/.test(run.head_sha)?run.head_sha:null};
+   }
   }
+  if(latest||runs.length<RUNS_PER_PAGE)break;
  }
  return latest;
 }
