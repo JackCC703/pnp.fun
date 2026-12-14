@@ -47,10 +47,15 @@ async function signClaimComment({pr,commentId,head=HEAD,base=BASE,slug=`claim-${
  return {claim,body,createdAt:CREATED};
 }
 
-test('only the two large reviewed queues scan up to 2,000 pull requests',()=>{
+const expandedTracks=['post-quantum-signatures','keccak-proving','pq-theory'];
+test('only the five formal ETHPQ queues scan up to 2,000 pull requests',()=>{
  assert.equal(openQueuePageLimit(REPO),20);
  assert.equal(openQueuePageLimit('MuncleUscles/pq-evm-blueprints'),20);
- assert.equal(openQueuePageLimit('MuncleUscles/pq-theory'),5);
+ for(const track of expandedTracks){
+  assert.equal(openQueuePageLimit('MuncleUscles/'+track),20);
+  assert.equal(openQueuePageLimit('Other/'+track),5);
+ }
+ assert.equal(openQueuePageLimit('MuncleUscles/pq-ratchets'),5);
  assert.equal(openQueuePageLimit('Other/verified-ethereum'),5);
 });
 
@@ -138,6 +143,32 @@ const queueNode=(number,second=number)=>({databaseId:5000+number,number,state:'O
  createdAt:new Date(Date.parse(CREATED)+second*1000).toISOString(),comments:{pageInfo:{hasNextPage:false},nodes:[]}});
 const queuePage=(nodes,endCursor=null)=>({repository:{pullRequests:{nodes,pageInfo:{hasNextPage:Boolean(endCursor),endCursor}}}});
 const queueNumbers=listing=>Array.fromAsync(listing,item=>item.number);
+
+for(const track of expandedTracks)
+test(track+' reaches PR 501 lazily and keeps REST fallback at five pages',async()=>{
+ const repository='MuncleUscles/'+track,limit=openQueuePageLimit(repository);
+ let pages=0,rest=0;
+ const github={repository,token:'t',graphql:async(_query,{name,cursor,size})=>{
+  assert.equal(name,track);
+  pages++;
+  const start=Number(cursor),end=Math.min(start+size,501);
+  return queuePage(Array.from({length:end-start},(_,i)=>queueNode(start+i+1)),end<501?String(end):null);
+ }};
+ const listing=lazyOpenPullRequests(github,'research',limit);
+ for await(const pr of listing){assert.equal(pr.number,1);break;}
+ assert.equal(pages,1);
+ assert.deepEqual(await queueNumbers(listing),Array.from({length:501},(_,i)=>i+1));
+ assert.equal(pages,11);
+ const fallback={repository,request:async()=>{
+  const start=100*rest++;
+  return Array.from({length:100},(_,i)=>({number:start+i+1,created_at:CREATED}));
+ }};
+ const warnings=[];
+ const oldest=await queueNumbers(lazyOpenPullRequests(fallback,'research',limit,{log:{warn:s=>warnings.push(s)}}));
+ assert.equal(oldest.length,500);
+ assert.equal(rest,5);
+ assert.match(warnings[0],/REST fallback limited to the oldest 500/);
+});
 
 test('lazy scans replay an early exit, carry tied creation times over multiple pages and share a single continuation',async()=>{
  const cursors=[],messages=[];
