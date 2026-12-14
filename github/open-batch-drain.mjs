@@ -565,7 +565,10 @@ export async function drainOpenClaimPipeline({
    if(result?.id!==id||result?.commentId!==commentId||result?.windowDeferred!==true){
     starting=false;
     if(!halted)stopReason='concurrent-recovery';
-   }else job.window=true;
+   }else{
+    job.window=true;
+    if(Number.isSafeInteger(result.deadline)&&result.deadline>0)job.windowDueAt=result.deadline*1000+WINDOW_MARGIN_MS;
+   }
   }).catch(error=>{
    fatalStart??=error;
    writer.stop();
@@ -809,13 +812,7 @@ export async function drainOpenClaimPipeline({
  // The foreground view only consumes entries for the next scan. The speculative view
  // can publish reads, but cannot call the executor or alter the sets used for admission.
  function memoReads(cache,ahead,stepped,foreground=scanReads){
-  // The quota may cross its reserve inside a scan, particularly on REST
-  // fallback. Stop the speculative reader without interrupting settlement.
-  function checkReserve(){
-   if(reserveUntil(cache.reserveDepth))cache.drop();
-   cache.check();
-  }
-  const client=readOnlyQueueGitHub(github,ahead?checkReserve:undefined);
+  const client=readOnlyQueueGitHub(github,ahead?cache.checkReserve:undefined);
   // A page embeds mutable draft flags and inline comments. Following a
   // second step, restart discovery from page one, including REST fallbacks.
   // Never let an earlier cursor or skip hide a newly eligible predecessor.
@@ -871,7 +868,7 @@ export async function drainOpenClaimPipeline({
   };
  }
  const quiet={log(){},warn(){}};
- function beginReadAhead(item,flight,depth,{settling=false,moreDue=false,listing}={}){
+ function beginReadAhead(item,flight,depth,{settling=false,moreDue=false,listing,resume}={}){
   if(!readAhead||!starting||stopReason||startedCount>=maxClaims||remaining()<=startReserveMs||
      waitingOnPreverify()||reserveUntil(depth))return dropMemo();
   // A full pipeline blocks admission, but can prepare the next scan if a
@@ -894,9 +891,17 @@ export async function drainOpenClaimPipeline({
   dropMemo();
   memo=cache;
   cache.crossedStep=full;
-  cache.renewed=Boolean(previous);
+  // A concurrent publication must never supply a foreground PR, plan or conflict decision.
+  cache.renewed=Boolean(previous||resume);
   cache.since=since;
   cache.reserveDepth=Math.max(depth,flight.length);
+  // Check again before speculative GETs, including REST fallback, and
+  // at selection boundaries when another review can come due.
+  cache.checkReserve=()=>{
+   if(reserveUntil(cache.reserveDepth)||(resume&&(writer.stopped||now()>=resume.until||remaining()<=startReserveMs)))
+    cache.drop();
+   cache.check();
+  };
   cache.stepped=item;
   const state={held:new Map(held),started:new Set(started),skipCommentIds:new Set(skipCommentIds),skipResumableIds:new Set(skipResumableIds),
    rejectedStarts:new Set(),sweepWaitLogged:new Set(sweepWaitLogged),log:quiet,stop(){},holdsChanged(){}};
@@ -904,6 +909,17 @@ export async function drainOpenClaimPipeline({
   // Setup is inside the task as well: an unavailable reader must not fail the step.
   void Promise.resolve().then(async()=>{
    const reads=memoReads(cache,true,item);
+   if(resume){
+    // Confirm publication through the bounded read-only client. The normal
+    // foreground read still owns recovery and releasing every reservation.
+    const index=await reads.readEvidence('index.json');
+    cache.checkReserve();
+    if(!resume.active||
+       !resume.jobs.every(job=>index?.entries?.some(e=>openIndexScope(e,d)&&e.id===job.id&&
+        e.commentId===job.commentId&&e.needsResume===true&&e.status==='provisional')))return cache.drop();
+    const read=reads.readEvidence;
+    reads.readEvidence=async file=>file==='index.json'?index:read(file);
+   }
    if(full){
     // At depth, a full scan would have to be repeated after settlement.
     // Warm exact artifacts only from already loaded rows with inline comments.
@@ -913,7 +929,7 @@ export async function drainOpenClaimPipeline({
     reads.hints=rows.filter(row=>Array.isArray(row._inlineComments));
     if(!reads.hints.length)return cache.drop();
    }
-   return nextStartable(flight,state,reads,true);
+   return nextStartable(flight,state,reads,true,resume?cache.checkReserve:undefined);
   }).catch(error=>{
    if(cache.active){cache.drop();log.warn(`Pipeline: read-ahead failed: ${safeError(error).replace(/[\r\n]+/g,' ')}`);}
   });
@@ -991,10 +1007,26 @@ export async function drainOpenClaimPipeline({
    mergePasses.set(passKey(due),{count:(mergePasses.get(passKey(due))?.count||0)+1,at:now()});
    log.log(due.creditPending?`Pipeline: settling merge confirmation for claim ${due.commentId} (${due.id}).`:
     `Pipeline: window closed for claim ${due.commentId} (${due.id}); merging or finalizing.`);
+   let resume;
    if(readAhead&&!running.size&&!reserveUntil(pending.length))
     beginReadAhead(due,flight,Math.max(0,depth-1),{settling:true,moreDue:pending.some(other=>other!==due&&other.dueAt<=now())});
-   else dropMemo();
-   await step('merge',due,{commentId:due.commentId,...(batchIntake?{intake:batchIntake}:{})});
+   else{
+    dropMemo();
+    if(readAhead&&running.size&&!ending){
+     // The merge never waits for a review. Only its still-open tail can
+     // start one ordinary scan, once every concurrent window was saved.
+     const jobs=[...running.values()];
+     resume={active:true,jobs};
+     void Promise.all(jobs.map(job=>job.done)).then(()=>{
+      if(!resume.active||!busy||halted||writer.stopped||!jobs.every(job=>job.window&&Number.isSafeInteger(job.windowDueAt)))return;
+      resume.until=Math.min(...pending.filter(other=>other!==due).map(other=>other.dueAt),...jobs.map(job=>job.windowDueAt));
+      if(now()<resume.until&&!reserveUntil(flight.length))
+       beginReadAhead(due,flight,due.creditFinalityDeferred?depth:Math.max(0,depth-1),{settling:true,resume});
+     }).catch(()=>log.warn('Pipeline: could not resume read-ahead during settlement.'));
+    }
+   }
+   try{await step('merge',due,{commentId:due.commentId,...(batchIntake?{intake:batchIntake}:{})});}
+   finally{if(resume)resume.active=false;}
    // Defensive: no idle time is counted while a window is open, so this is already zero.
    idledMs=0;
    continue;
