@@ -9,7 +9,7 @@ export function busyRead(message = STUDIO_READ_MESSAGE) {
 
 function isBusyDiagnostic(message) {
   return typeof message === 'string' && (
-    /^(?:(?:server busy[:., -]+)?all \d+ execution slots occupied|service temporarily unavailable)[.!]?$/i.test(message) ||
+    /^(?:(?:server busy[:., -]+)?all \d+ execution slots occupied(?:, retry later)?|service temporarily unavailable)[.!]?$/i.test(message) ||
     /^Unexpected token ['"]<['"],\s*['"]\s*<(?:html\b|!doctype\b)/i.test(message)
   );
 }
