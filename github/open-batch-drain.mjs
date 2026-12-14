@@ -331,11 +331,11 @@ export function pipelineConflict(candidate,ahead){
  * pre-verification. `rejected` marks a claim whose only result is the verifier's signed
  * rejection: the worker refuses it before anything is registered, so it opens no window.
  */
-export async function pipelineCandidateKeys({github,problem,selected,readEvidence,fetchPreverify=fetchVerifiedPreverifyArtifact}){
+export async function pipelineCandidateKeys({github,problem,selected,readEvidence,selectedAuthors,fetchPreverify=fetchVerifiedPreverifyArtifact}){
  const saved=await readEvidence(`reports/${selected.id}.json`);
  let evidence=saved?.attestation?.evidence,authorId=evidence?.github_author_id,rejected=false;
  if(!evidence){
-  authorId=(await github.pr(selected.claim.pr))?.user?.id;
+  authorId=selectedAuthors?.get(selected)??(await github.pr(selected.claim.pr))?.user?.id;
   const cached=await fetchPreverify({github,problem,candidate:selected,authorId});
   if(cached?.ok===true)evidence=cached.attestation?.evidence;
   // Only for a claim with nothing saved: a saved report has its own journal to resume.
@@ -592,11 +592,11 @@ export async function drainOpenClaimPipeline({
    for(const [commentId,keys] of held)if(keys.preverifyPending||keys.behindPreverify)held.delete(commentId);
   }
   let needsDocker;
-  const skippedDocker=new Set();
+  const skippedDocker=new Set(),selectedAuthors=new WeakMap();
   // Docker barriers are local to this scan, so fresh evidence can clear them on the next one.
   for(let conflictHolds=0;conflictHolds<MAX_HOLDS_PER_SCAN&&preverifyHolds().length+skippedDocker.size<MAX_PREVERIFY_WAITING;){
    checkBudget?.();
-   const selected=await selectClaim({github,problem,eventName:'schedule',event:{},readEvidence,intake,listPulls,listComments,
+   const selected=await selectClaim({github,problem,eventName:'schedule',event:{},readEvidence,intake,listPulls,listComments,selectedAuthors,
     excludeCommentIds:new Set([...started,...flight.map(item=>item.commentId),...held.keys(),...skippedDocker]),skipCommentIds,skipResumableIds,checkBudget});
    checkBudget?.();
    if(!selected||skippedDocker.has(selected.commentId))break;
@@ -610,7 +610,7 @@ export async function drainOpenClaimPipeline({
    // run ending in between has already uploaded its result.
    const running=!speculative&&await preverifyPending(selected);
    checkBudget?.();
-   const plan=await planBuild({github,problem,selected,readEvidence,isolatedRejections:true});
+   const plan=await planBuild({github,problem,selected,readEvidence,isolatedRejections:true,selectedAuthors});
    checkBudget?.();
    if(needsDockerPlan(plan)){
     // A real pre-verification hold drops the memo. Leave the live sweep
@@ -659,7 +659,7 @@ export async function drainOpenClaimPipeline({
    // A claim never passes an earlier-signed claim whose pre-verification is still running.
    const ahead=[...held.values()].find(item=>item.preverifyPending&&!signedBefore(selected,item));
    if(!flight.length&&!ahead&&!behindDocker)return {selected};
-   const keys=await claimKeys({github,problem,selected,readEvidence});
+   const keys=await claimKeys({github,problem,selected,readEvidence,selectedAuthors});
    checkBudget?.();
    // The verifier already signed a rejection for this claim. Refusing it is one short
    // step that registers nothing, so it waits for no window and holds back no later claim.
@@ -690,12 +690,13 @@ export async function drainOpenClaimPipeline({
  // selection and eligibility without sharing any skips, holds or funding with
  // the next ordinary scan. Stop at the first possible pass or recovery.
  async function nextRejection(flight,prefix,checkBudget,readEvidence){
-  const selected=await selectClaim({github,problem,eventName:'schedule',event:{},readEvidence,intake,
+  const selectedAuthors=new WeakMap();
+  const selected=await selectClaim({github,problem,eventName:'schedule',event:{},readEvidence,intake,selectedAuthors,
    listPulls:()=>prefix.listing,excludeCommentIds:new Set([...started,...flight.map(i=>i.commentId),...held.keys()]),
    skipCommentIds:new Set(skipCommentIds),skipResumableIds:new Set(skipResumableIds),checkBudget});
   checkBudget?.();
   if(!positiveId(selected?.commentId)||started.has(selected.commentId)||selected.retryHash||selected.recoveryOnly)return;
-  const plan=await planBuild({github,problem,selected,readEvidence,isolatedRejections:true});
+  const plan=await planBuild({github,problem,selected,readEvidence,isolatedRejections:true,selectedAuthors});
   if(plan?.isolatedRejection===true&&!needsDockerPlan(plan))
    return {selected,discovery:{...prefix,count:prefix.count+1}};
  }

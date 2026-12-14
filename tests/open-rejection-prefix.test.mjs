@@ -4,7 +4,7 @@ import {privateKeyToAccount} from 'viem/accounts';
 import {GitHub} from '../src/github.mjs';
 import {message,digest} from '../src/security.mjs';
 import {createDrainPreverifyCache,drainOpenClaimPipeline,drainClaimExecutor} from '../github/open-batch-drain.mjs';
-import {selectedBuildPlan,readOpenClaimComment} from '../github/open-select.mjs';
+import {selectOpenClaim,selectedBuildPlan,readOpenClaimComment} from '../github/open-select.mjs';
 import {recordIsolatedRejection,recordPrimaryRejection,runOpenWorkerStep,writeOpenReport} from '../github/open-worker.mjs';
 import {EvidenceChangedElsewhere} from '../github/evidence-file.mjs';
 import {signPreverifyRejection,verifyPreverifyEnvelope} from '../github/preverify-cache.mjs';
@@ -434,6 +434,22 @@ test('a transient index failure retries publication without re-entering the now-
  assert.equal(entries[0].id,id);
  assert.equal(entries[0].status,'invalid');
  assert.deepEqual(writes,[['open-mathematics/evidence','failure']]);
+});
+
+test('only the exact selection shares the checked PR author with its plan',async()=>{
+ const q=await queue(),selectedAuthors=new WeakMap(),authors=[];
+ const args={...q.options,selectedAuthors,eventName:'schedule'};
+ const selected=await selectOpenClaim(args);
+ assert.equal(selectedAuthors.get(selected),1);
+ const plan=item=>selectedBuildPlan({...args,selected:item,fetchPreverify:async({authorId})=>{
+  authors.push(authorId);return rejection;
+ }});
+ q.prs[0].user.id=42;
+ await plan(selected);
+ await plan({...selected,authorId:1});
+ assert.deepEqual(authors,[1,42]);
+ const next=await selectOpenClaim({...args,selectedAuthors:new WeakMap()});
+ assert.equal(next.commentId,2,'a fresh selection rejects the changed author');
 });
 
 test('a signed rejection is cached only for its exact comment and timestamp',async()=>{

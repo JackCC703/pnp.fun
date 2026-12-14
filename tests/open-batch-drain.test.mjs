@@ -982,9 +982,9 @@ async function readAheadQueue(readAhead,{arrives=false,change,failFirst=false,el
 test('two signed claims use one index per turn and move the listing and candidate reads out of the gap',async()=>{
  const off=await readAheadQueue(false),on=await readAheadQueue(true);
  assert.deepEqual(on.result,off.result);
- assert.deepEqual(off.initial,['index','ref','list','pr1','report1','ref','report1','pr1','artifact1']);
+ assert.deepEqual(off.initial,['index','ref','list','pr1','report1','ref','report1','artifact1']);
  assert.deepEqual(off.step,[]);
- assert.deepEqual(off.gap,['index','report1','ref','list','pr2','report2','ref','report2','pr2','artifact2','report2','pr2']);
+ assert.deepEqual(off.gap,['index','report1','ref','list','pr2','report2','ref','report2','artifact2','report2']);
  assert.deepEqual(off.tail,Array(8).fill('index'));
  assert.deepEqual(on.tail,off.tail);
  assert.deepEqual(on.initial,off.initial);

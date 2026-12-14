@@ -416,7 +416,7 @@ function awaitingFirstVerification(report){
 // outside the executor lock). skipResumableIds remembers saved claims this pass
 // found unselectable, so a repeated scan does not re-read them.
 export async function selectOpenClaim({github,problem,event={},eventName,readEvidence,intake,wait=delay,excludeCommentIds,skipCommentIds,pollIntake=true,skipResumableIds,
- listPulls=listOpenPullRequests,listComments=pullRequestComments,checkBudget}){
+ listPulls=listOpenPullRequests,listComments=pullRequestComments,checkBudget,selectedAuthors}){
  const excluded=excludeCommentIds?new Set(Array.from(excludeCommentIds,Number).filter(positiveId)):null;
  const {deployment:d}=problem;
  if(![5,6].includes(d.protocolVersion)||github.repository!==d.repository)throw Error('Reviewed open research deployment required');
@@ -504,6 +504,9 @@ export async function selectOpenClaim({github,problem,event={},eventName,readEvi
     (event.comment?.id===item.commentId || (wakePR===item.claim.pr && requested===item.commentId));
    if(!await finalizedRequest(item,undefined,poll))return null;
   }
+  // Only the checked PR supplies this identity. The map belongs to the
+  // current selection and is never part of a candidate or executor call.
+  if(positiveId(pr.user?.id))selectedAuthors?.set(item,pr.user.id);
   return item;
  }
 
@@ -815,15 +818,14 @@ const NO_BUILD={needs_lean:false,needs_ratchet:false};
  * no Docker image is needed. The worker re-verifies everything it relies on and
  * retries (rather than rejecting) if the cache disappears before it runs.
  */
-export async function selectedBuildPlan({github,problem,selected,readEvidence,isolatedRejections=false,
+export async function selectedBuildPlan({github,problem,selected,readEvidence,isolatedRejections=false,selectedAuthors,
  buildPlan=openBuildPlan,fetchPreverify=fetchVerifiedPreverifyArtifact}){
  if(!selected)return {needs_lean:true};
  let authorId;
  try{
   const saved=await readEvidence(`reports/${selected.id}.json`);
   if(saved?.attestation||selected.recoveryOnly===true)return NO_BUILD;
-  const pr=await github.pr(selected.claim.pr);
-  authorId=pr?.user?.id;
+  authorId=selectedAuthors?.get(selected)??(await github.pr(selected.claim.pr))?.user?.id;
   const cached=await fetchPreverify({github,problem,candidate:selected,authorId});
   // A claim using the preceding policy still needs the ordinary grace checks.
   if(isolatedRejections&&!saved&&!selected.retryHash&&selected.claim.policy===problem.policyHash&&
