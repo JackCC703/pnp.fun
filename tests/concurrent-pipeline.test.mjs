@@ -429,3 +429,40 @@ test('merge exit fences speculative requests when a page resolves during the for
  assert.deepEqual(a.lateGets,[]);
  assert.equal(a.q.seen.size,4);
 });
+
+for(const deferredCredit of [false,true])test('an unsettled '+(deferredCredit?'deferred credit':'provisional retry')+' still reserves one of sixteen places',async()=>{
+ const q=setup(17);
+ for(const item of q.claims.slice(0,16))q.publish(item,item.commentId===1?1:300);
+ if(deferredCredit){
+  const first=q.index.entries.find(e=>e.commentId===1);
+  Object.assign(first,{creditDueAt:1000,creditFinalityDeferred:true});
+  q.reports.get('reports/c1.json').transactions={merge:{hash:'0x'+'5'.repeat(64),finalityDeferredAt:new Date(1000).toISOString()}};
+ }
+ q.advance(3000);
+ let debt;
+ await q.run({maxClaims:1,executeClaim:async args=>{
+  if(args.commentId===1)return {id:'c1',commentId:1,status:'provisional',deferred:true};
+  if(args.candidate)debt=q.index.entries.length;
+  return q.options.executeClaim(args);
+ }});
+ assert.ok(debt<16,'a seventeenth reservation must wait for an actual exit, saw '+debt);
+ assert.deepEqual(q.index.entries.map(e=>e.id),['c1']);
+});
+
+test('a due window can re-enter review without creating a ninth active jury',async()=>{
+ const q=setup(9);
+ q.publish(q.claims[0],1);
+ let active=0,atMerge;
+ await q.run({maxClaims:8,executeClaim:async args=>{
+  if(!args.candidate){
+   if(args.commentId===1)atMerge=active;
+   return q.options.executeClaim(args);
+  }
+  active++;
+  if(args.commentId===9)q.advance(3000);
+  try{return await q.options.executeClaim(args);}finally{active--;}
+ }});
+ assert.equal(q.peak(),8);
+ assert.ok(atMerge<8,'due retry while '+atMerge+' reviews were active');
+ assert.equal(q.seen.size,9);
+});

@@ -1002,7 +1002,10 @@ export async function drainOpenClaimPipeline({
   // conflict keys and settlement reservations, including recovered ones.
   const parked=flight.filter(item=>!item.active&&!item.creditFinalityDeferred&&(item.creditPending||!passed(item))).length;
   const depth=parked+running.size;
-  if(writer)startReserveMs=reserveFor(Math.min(maxDepth,depth+1));
+  // The execution depth can exclude a settlement already tried this
+  // turn or a credit waiting on finality. Neither has left the journal.
+  const settlementFull=writer&&flight.length>=PIPELINE_SETTLEMENT_LIMIT;
+  if(writer)startReserveMs=reserveFor(Math.min(PIPELINE_SETTLEMENT_LIMIT,flight.length+1));
 
   // 1. A closed window goes first: merge or finalize the oldest one.
   const ending=!starting||remaining()<=startReserveMs||startedCount>=maxClaims;
@@ -1011,6 +1014,13 @@ export async function drainOpenClaimPipeline({
   const due=toSettle.filter(item=>item.dueAt<=now()).sort((a,b)=>
    Number(a.creditFinalityDeferred)-Number(b.creditFinalityDeferred)||a.dueAt-b.dueAt||a.commentId-b.commentId)[0];
   if(due){
+   // A provisional window can have been challenged. Leave room for
+   // another jury round before entering that path. The expired deadline
+   // itself cannot wake us, so wait only on actual review completion.
+   if(writer&&!due.creditPending&&running.size>=capacity){
+    await Promise.race([...running.values()].map(job=>job.done));
+    continue;
+   }
    fullHints=undefined;
    rejectionPrefix=undefined;
    // The steps after the drain need the margin under the job timeout, so a merge pass
@@ -1083,7 +1093,7 @@ export async function drainOpenClaimPipeline({
    held.clear();
   }
   if(!starting)dropMemo();
-  const canStart=starting&&running.size<capacity&&depth<maxDepth;
+  const canStart=starting&&!settlementFull&&running.size<capacity&&depth<maxDepth;
   // A full flight cannot admit another review. The previous scan can
   // still point us at isolated signed failures that need no transaction.
   // Spend no extra queue pages here. Never use these hints for admission.
@@ -1208,6 +1218,9 @@ export async function drainOpenClaimPipeline({
   const sweepAt=nextSweepCheck();
   if(canStart&&now()>=sweepAt)continue;
   if(!pending.length){
+   // All reserved windows have had their pass. Avoid a tight idle loop
+   // when only the next worker can retry them.
+   if(settlementFull){stopReason??='settlement-limit';break;}
    // A long job waits for the next claim, for a running pre-verification and for the sweep
    // instead of handing the lock over: the next job could wait many minutes for a runner.
    // A pre-verification run that is going is waited for without a limit of its own: its
