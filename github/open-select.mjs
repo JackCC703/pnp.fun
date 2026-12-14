@@ -259,7 +259,8 @@ export async function readOpenClaimComment({comment,problem,commentId,allowPrior
  if(!envelope||Object.keys(envelope).length!==2||!Object.hasOwn(envelope,'claim')||
   !Object.hasOwn(envelope,'signature'))throw Error('Exact signed claim envelope required');
  const {claim,signature}=envelope,d=problem.deployment;
- validateOpenClaim(claim,problem,{now:Date.parse(comment.created_at),allowPriorPolicies});
+ validateOpenClaim(claim,problem,{now:Date.parse(comment.created_at),allowPriorPolicies,
+  commentId,createdAt:comment.created_at,authorId:comment.user?.id});
  const claimDigest=digest(claim);
  if(claimDigest!==match[1]||!/^0x[0-9a-fA-F]{130}$/.test(signature)||
     comment.issue_url!==`https://api.github.com/repos/${d.repository}/issues/${claim.pr}`||!positiveId(comment.user?.id))
@@ -298,7 +299,8 @@ export async function readOpenRecoveryClaim({report,problem,commentId}){
   !Object.hasOwn(envelope,'claim')||!Object.hasOwn(envelope,'signature'))throw Error('Saved exact signed envelope required');
  const {claim,signature}=envelope;
  const registered=Boolean(report?.transactions?.register);
- validateOpenClaim(claim,problem,{now:Date.parse(report.commentCreatedAt),allowPriorPolicies:registered,allowRetiredPins:registered});
+ validateOpenClaim(claim,problem,{now:Date.parse(report.commentCreatedAt),allowPriorPolicies:registered,allowRetiredPins:registered,
+  commentId,createdAt:report.commentCreatedAt,authorId:report.attestation.evidence?.github_author_id});
  if(typeof signature!=='string'||!/^0x[0-9a-fA-F]{130}$/.test(signature)||
   (await recoverMessageAddress({message:message(claim),signature})).toLowerCase()!==claim.wallet.toLowerCase())
   throw Error('Invalid saved wallet claim');
@@ -716,7 +718,8 @@ export async function diagnoseSkippedClaimComment({github,problem,eventName,even
   try{
    const envelope=JSON.parse(match[2]);
    if(envelope&&Object.keys(envelope).length===2&&Object.hasOwn(envelope,'claim')&&Object.hasOwn(envelope,'signature')){
-    validateOpenClaim(envelope.claim,problem,{now:Date.parse(comment.created_at)});
+    validateOpenClaim(envelope.claim,problem,{now:Date.parse(comment.created_at),
+     commentId,createdAt:comment.created_at,authorId:comment.user.id});
     if(digest(envelope.claim)===match[1]&&/^0x[0-9a-fA-F]{130}$/.test(envelope.signature)){
      const signer=await recoverMessageAddress({message:message(envelope.claim),signature:envelope.signature});
      if(signer.toLowerCase()===envelope.claim.wallet.toLowerCase()){
@@ -813,18 +816,20 @@ const NO_BUILD={needs_lean:false,needs_ratchet:false};
 export async function selectedBuildPlan({github,problem,selected,readEvidence,isolatedRejections=false,
  buildPlan=openBuildPlan,fetchPreverify=fetchVerifiedPreverifyArtifact}){
  if(!selected)return {needs_lean:true};
+ let authorId;
  try{
   const saved=await readEvidence(`reports/${selected.id}.json`);
   if(saved?.attestation||selected.recoveryOnly===true)return NO_BUILD;
   const pr=await github.pr(selected.claim.pr);
-  const cached=await fetchPreverify({github,problem,candidate:selected,authorId:pr?.user?.id});
+  authorId=pr?.user?.id;
+  const cached=await fetchPreverify({github,problem,candidate:selected,authorId});
   // A claim using the preceding policy still needs the ordinary grace checks.
   if(isolatedRejections&&!saved&&!selected.retryHash&&selected.claim.policy===problem.policyHash&&
      isolatedProofRejection(cached))
    return {...NO_BUILD,isolatedRejection:true};
   if(cached)return NO_BUILD;
  }catch{}
- return buildPlan({github,problem,candidate:selected});
+ return buildPlan({github,problem,candidate:selected,authorId});
 }
 
 // Primary selection, like the batch drain, can stop once it reaches a claim.

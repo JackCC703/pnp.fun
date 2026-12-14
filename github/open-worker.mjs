@@ -1426,7 +1426,7 @@ async function main(){
  // Know before the first save whether the tracker should describe a Lean stage.
  // openBuildPlan never throws and falls back to needs_lean:true on any doubt.
  if(!report.evidenceKind&&!report.attestation&&!candidate.recoveryOnly){
-  const plan=await openBuildPlan({github,problem,candidate});
+  const plan=await openBuildPlan({github,problem,candidate,authorId:pr.user?.id});
   if(plan.needs_lean===false)report.evidenceKind=plan.needs_ratchet===true?'ratchet':'research-note';
  }
  const walletSubmitted=await prepareWalletWork({intake:options.intake||walletIntake(problem,reader),candidate,report,requestedRetry,

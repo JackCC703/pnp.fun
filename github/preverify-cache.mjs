@@ -8,7 +8,7 @@ import zlib from 'node:zlib';
 import {recoverMessageAddress} from 'viem';
 import {privateKeyToAccount} from 'viem/accounts';
 import {canonical,digest} from '../src/security.mjs';
-import {acceptedOpenProtocolCommits} from '../src/open-research.mjs';
+import {acceptedOpenClaimPin} from '../src/open-research.mjs';
 import {verifyOpenAttestation} from './open-verify.mjs';
 
 export const PREVERIFY_REJECTION_DOMAIN='Open Mathematics open research preverify rejection v1\n';
@@ -104,7 +104,8 @@ export async function verifyPreverifyEnvelope(envelope,{problem,candidate,author
  if(!sameAddress(signer,problem.deployment.verifier))return null;
  const expected=rejectionPayload({problem,candidate,authorId,code:r.code,error:r.error});
  if(canonical(r)!==canonical(expected))return null;
- if(!acceptedOpenProtocolCommits(problem).includes(r.worker_commit)||r.worker_commit!==candidate.claim.protocol_commit)return null;
+ if(r.worker_commit!==candidate.claim.protocol_commit||!acceptedOpenClaimPin(problem,candidate.claim,
+  {commentId:candidate.commentId,createdAt:candidate.createdAt,authorId}))return null;
  if(!(r.code===null||typeof r.code==='string')||typeof r.error!=='string'||!r.error)return null;
  return {ok:false,code:r.code||undefined,error:r.error};
 }

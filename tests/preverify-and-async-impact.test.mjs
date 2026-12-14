@@ -6,7 +6,9 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import {privateKeyToAccount} from 'viem/accounts';
 import {canonical,digest,message} from '../src/security.mjs';
-import {readOpenClaimComment,selectedBuildPlan} from '../github/open-select.mjs';
+import {readOpenClaimComment,readOpenRecoveryClaim,selectOpenClaim,selectedBuildPlan} from '../github/open-select.mjs';
+import {acceptedOpenProtocolCommits,loadOpenProblem,openNativeConfiguration,validateOpenClaim} from '../src/open-research.mjs';
+import {FULL_LEAN,V7_LIBRARIES} from '../src/full-lean.mjs';
 import {noteResult} from '../github/open-verify.mjs';
 import {
  extractSingleJsonFromZip,fetchVerifiedPreverifyArtifact,signPreverifyRejection,verifyPreverifyEnvelope,
@@ -31,13 +33,16 @@ const KECCAK={id:'keccak24',metric:'and_gates',direction:'minimize',baseline_val
  checker:'keccak24-circuit-v1',reference_hash:'7dab346df570d4f95eaab6abca9c1b420c47a9f3a8c39c07bb4cd0a01b0afa8e'};
 
 // A signed research-note claim with a valid verifier attestation (mirrors tests/open-worker.test.mjs).
-async function fixture(){
+async function fixture(ve=false){
  const policy={
   version:5,problem:'p-vs-np',repository:'Owner/problem',branch:'research',
   objective:'Explore useful work on either side of the P versus NP research problem.',
   toolchain:'lean4:4.19.0',allowed_axioms:['propext','Quot.sound'],admission:'open',
   notes:'Research notes are reviewed arguments and have no kernel proof status.',
  };
+ if(ve)Object.assign(policy,{version:7,problem:'verified-ethereum',repository:'MuncleUscles/verified-ethereum',
+  toolchain:FULL_LEAN.toolchain,allowed_axioms:FULL_LEAN.axioms,checker:FULL_LEAN.checker,libraries:V7_LIBRARIES,
+  mathlib:{repository:'leanprover-community/mathlib4',commit:FULL_LEAN.mathlibCommit}});
  const policyHash=digest(json(policy));
  const deployment={
   protocolVersion:5,problem:policy.problem,repository:policy.repository,branch:policy.branch,chainId:61999,
@@ -79,8 +84,91 @@ async function fixture(){
   evidence_kind:'research-note',artifact_path:artifactPath,proof:artifactText,submission};
  const attestation={claimDigest:digest(claim),evidence,verifier:verifier.address,
   signature:await verifier.signMessage({message:'Open Mathematics open research attestation v5\n'+canonical(evidence)})};
- return {problem,claim,candidate,attestation};
+ return {problem,claim,candidate,attestation,comment};
 }
+
+async function retiredFixture(t){
+ const f=await fixture(true),{deployment,policy,policyHash,descriptor}=f.problem;
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'retired-claims-'));
+ t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+ const root=path.join(dir,'.open-math');
+ fs.mkdirSync(root);
+ const write=(file,value)=>fs.writeFileSync(path.join(root,file),json(value));
+ write('open-policy.json',policy);
+ write('open-deployment.json',{...deployment,protocolVersion:6,upgrader:address('4'),
+  codeHash:'a'.repeat(64),appId:10,verifierAppId:11});
+ write('open.json',{...descriptor,schemaVersion:5,requireLicense:true,
+  protocol:{repository:'MuncleUscles/pnp.fun',commit:commit('f'),previousCommits:[...'23456789'].map(commit)},
+  policy:{path:'.open-math/open-policy.json',sha256:policyHash}});
+ const data={version:1,repository:deployment.repository,chainId:deployment.chainId,contract:deployment.contract,
+  protocolCommit:f.claim.protocol_commit,claims:[{claimDigest:digest(f.claim),authorId:AUTHOR,commentId:COMMENT,createdAt:CREATED}]};
+ const load=()=>loadOpenProblem(dir),before=load();
+ const save=value=>write('retired-claims.json',value);
+ save(data);
+ return {...f,before,load,save,data,problem:load(),root};
+}
+
+test('one retired VE pin accepts only the original signed comment and exact verifier results',async t=>{
+ const {claim,candidate,attestation,comment,before,problem}=await retiredFixture(t);
+ assert.deepEqual(openNativeConfiguration(problem),openNativeConfiguration(before));
+ assert.deepEqual(acceptedOpenProtocolCommits(problem),acceptedOpenProtocolCommits(before));
+ assert.equal(acceptedOpenProtocolCommits(problem).length,9);
+ assert.throws(()=>validateOpenClaim(claim,problem,{now:Date.parse(CREATED)}),/worker pin/);
+ const read=(c,p=problem)=>readOpenClaimComment({comment:c,problem:p,commentId:c.id});
+ await assert.rejects(read(comment,before),/worker pin/);
+ assert.deepEqual(await read(comment),candidate);
+ const later='2025-11-23T00:00:01Z';
+ for(const patch of [{id:COMMENT+1},{user:{id:AUTHOR+1}},{created_at:later,updated_at:later},{updated_at:later}])
+  await assert.rejects(read({...comment,...patch}),/worker pin|unedited/);
+ const changed={...claim,nonce:'9'.repeat(32)};
+ const envelope={claim:changed,signature:await contributor.signMessage({message:message(changed)})};
+ await assert.rejects(read({...comment,body:comment.body.replace(digest(claim),digest(changed))
+  .replace(json(candidate.envelope).trim(),json(envelope).trim())}),/worker pin/);
+ const signed=await signPreverifyRejection({verifierKey:VERIFIER_KEY,problem,candidate,authorId:AUTHOR,error:'Invalid proof'});
+ const accept={version:1,id:candidate.id,ok:true,attestation},reject={version:1,id:candidate.id,ok:false,...signed};
+ const input={problem,candidate,authorId:AUTHOR};
+ assert.equal((await verifyPreverifyEnvelope(accept,input)).ok,true);
+ assert.equal((await verifyPreverifyEnvelope(reject,input)).ok,false);
+ await assert.rejects(verifyPreverifyEnvelope(accept,{...input,problem:before}),/worker pin/);
+ assert.equal(await verifyPreverifyEnvelope(reject,{...input,problem:before}),null);
+ const report={id:candidate.id,claim:candidate.envelope,commentId:COMMENT,commentCreatedAt:CREATED,
+  contract:claim.contract,chainId:claim.chainId,repository:claim.repository,pr:PR,head:claim.head,base:claim.base,
+  transactions:{},attestation,evidenceJSON:'{}'};
+ assert.equal((await readOpenRecoveryClaim({report,problem,commentId:COMMENT})).abandonOnly,true);
+ await assert.rejects(readOpenRecoveryClaim({report,problem:before,commentId:COMMENT}),/worker pin/);
+ const pr={number:PR,user:{id:AUTHOR},state:'open',merged:false,head:{sha:claim.head},base:{
+  repo:{full_name:claim.repository},ref:claim.branch,sha:claim.base}};
+ const github={repository:claim.repository,branchHead:async()=>claim.base,pr:async()=>pr,request:async()=>comment};
+ const select=funded=>selectOpenClaim({github,problem,eventName:'workflow_dispatch',event:{inputs:{comment_id:String(COMMENT)}},
+  readEvidence:async()=>null,intake:{has:async()=>funded}});
+ assert.deepEqual(await select(true),candidate);
+ assert.equal(await select(false),null);
+ pr.user.id++;
+ assert.equal(await select(true),null);
+});
+
+test('retired VE claims are bounded, normalized, unique and scoped to one retired worker and ledger',async t=>{
+ const {data,load,save,root}=await retiredFixture(t),[row]=data.claims;
+ const rows=Array.from({length:9},(_,i)=>({...row,commentId:COMMENT+i,claimDigest:digest(String(i))}));
+ save({...data,claims:rows.slice(0,8)});
+ assert.equal(load().retiredClaims.claims.length,8);
+ for(const patch of [{extra:1},{version:2},{repository:'Other/verified-ethereum'},{contract:address('5')},{chainId:1},
+  {protocolCommit:commit('f')},{protocolCommit:commit('2')},{protocolCommit:'invalid'},
+  {claims:[]},{claims:rows},{claims:[row,{...row,commentId:11}]},{claims:[row,{...row,claimDigest:digest('other')}]},
+  ...[{extra:1},{claimDigest:'a'.repeat(12)},{authorId:0},{commentId:'81'},{createdAt:'2026-02-31T00:00:00Z'}]
+   .map(change=>({claims:[{...row,...change}]}))]){
+  save({...data,...patch});
+  assert.throws(load,/retired claim/);
+ }
+ const file=path.join(root,'retired-claims.json');
+ fs.writeFileSync(file,JSON.stringify(data));
+ assert.throws(load,/normalized/);
+ fs.writeFileSync(file,json(data)+' '.repeat(4096));
+ assert.throws(load,/bounded/);
+ fs.unlinkSync(file);
+ fs.symlinkSync('missing',file);
+ assert.throws(load,/symlink/);
+});
 
 // ---------- ZIP writer test double (actions/upload-artifact v4 shape) ----------
 function u16(n){const b=Buffer.alloc(2);b.writeUInt16LE(n);return b;}

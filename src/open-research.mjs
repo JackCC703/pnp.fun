@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {execFileSync} from 'node:child_process';
 import {isAddress} from 'viem';
-import {validateClaim} from './security.mjs';
+import {digest,validateClaim} from './security.mjs';
 import {validateProvenance} from './submission.mjs';
 import {readProblemFile,parseProblemJSON,sha256,stableJSON,isHash,isCommit} from './problem.mjs';
 import {validateOpenPredecessor,openLedgerPolicies} from './open-snapshot.mjs';
@@ -101,7 +101,15 @@ export function loadOpenProblem(directory,{requireDeployment=true}={}){
   if(d.predecessor!==undefined)validateOpenPredecessor(d.predecessor,d);
  }
  const problem={root,descriptor,deployment,policy,policyHash};
- if(deployment)validateOpenConstructor(openNativeConfiguration(problem),policyRetiredMilestoneIds(policy));
+ if(deployment){
+  validateOpenConstructor(openNativeConfiguration(problem),policyRetiredMilestoneIds(policy));
+  const file='.open-math/retired-claims.json';
+  if(fs.lstatSync(path.join(root,file),{throwIfNoEntry:false})){
+   const data=parseProblemJSON(readProblemFile(root,file,4096),'Retired claims');
+   validateRetiredClaims(problem,data);
+   problem.retiredClaims=data;
+  }
+ }
  return problem;
 }
 
@@ -144,6 +152,38 @@ export function acceptedOpenProtocolCommits(problem){
  return [problem.descriptor.protocol.commit,...(problem.descriptor.protocol.previousCommits||[])];
 }
 
+// Optional data in the trusted main checkout. Never extend the general pin
+// list, including for CLI signing, or read an exception from the PR branch.
+function validateRetiredClaims(problem,data){
+ const d=problem.deployment;
+ need(d.protocolVersion===6&&problem.policy.version===7&&d.problem==='verified-ethereum'&&
+  d.repository==='MuncleUscles/verified-ethereum'&&d.chainId===61999&&
+  exact(data,['version','repository','chainId','contract','protocolCommit','claims'])&&data.version===1&&
+  data.repository===d.repository&&data.chainId===d.chainId&&data.contract===d.contract&&
+  isCommit(data.protocolCommit)&&!acceptedOpenProtocolCommits(problem).includes(data.protocolCommit)&&
+  Array.isArray(data.claims)&&data.claims.length>=1&&data.claims.length<=8,'invalid retired claim scope');
+ const ids=new Set(),digests=new Set();
+ for(const row of data.claims){
+  need(exact(row,['claimDigest','commentId','createdAt','authorId'])&&isHash(row.claimDigest)&&
+   [row.commentId,row.authorId].every(n=>Number.isSafeInteger(n)&&n>0)&&
+   typeof row.createdAt==='string'&&/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(row.createdAt)&&
+   Number.isFinite(Date.parse(row.createdAt))&&new Date(row.createdAt).toISOString()===row.createdAt.slice(0,-1)+'.000Z'&&
+   !ids.has(row.commentId)&&!digests.has(row.claimDigest),'invalid or duplicate retired claim');
+  ids.add(row.commentId);
+  digests.add(row.claimDigest);
+ }
+}
+
+export function acceptedOpenClaimPin(problem,claim,{commentId,createdAt,authorId}={}){
+ if(acceptedOpenProtocolCommits(problem).includes(claim.protocol_commit))return true;
+ const data=problem.retiredClaims,d=problem.deployment;
+ return Boolean(data&&claim.protocol_commit===data.protocolCommit&&claim.policy===problem.policyHash&&
+  claim.repository===data.repository&&d.repository===data.repository&&claim.chainId===data.chainId&&
+  d.chainId===data.chainId&&claim.contract===data.contract&&d.contract===data.contract&&
+  data.claims.some(row=>row.commentId===commentId&&row.createdAt===createdAt&&row.authorId===authorId&&
+   row.claimDigest===digest(claim)));
+}
+
 const GRACE_UNTIL=/^(0|[1-9][0-9]*)$/;
 /**
  * The previous policy hash a claim may still be signed under, or null. Mirrors the chain's
@@ -168,13 +208,13 @@ export async function withPolicyGrace(problem,read,{now=Date.now()}={}){
 
 // allowRetiredPins waives only the accepted-pin list. It is for release-only cleanup of a claim
 // that is already registered: a track keeps at most eight prior pins, and a slot must stay releasable after that.
-export function validateOpenClaim(claim,problem,{now=Date.now(),allowPriorPolicies=false,allowRetiredPins=false}={}){
+export function validateOpenClaim(claim,problem,{now=Date.now(),allowPriorPolicies=false,allowRetiredPins=false,commentId,createdAt,authorId}={}){
  const fields=['version','domain','chainId','problem','repository','pr','head','base','branch','contract','policy','submission_path','submission_hash','wallet','nonce','expires'];
  need(exact(claim,[...fields,'protocol_commit'])&&claim.version===4,'exact v4 open signed claim required');
  // The previous policy is accepted only while the chain's grace window is open (problem.gracePolicy, set by withPolicyGrace).
  const d=problem.deployment,policies=allowPriorPolicies?openLedgerPolicies(problem):[problem.policyHash];
  if(typeof problem.gracePolicy==='string'&&isHash(problem.gracePolicy)&&problem.gracePolicy!==problem.policyHash)policies.push(problem.gracePolicy);
- const pinned=allowRetiredPins?isCommit(claim.protocol_commit):acceptedOpenProtocolCommits(problem).includes(claim.protocol_commit);
+ const pinned=allowRetiredPins?isCommit(claim.protocol_commit):acceptedOpenClaimPin(problem,claim,{commentId,createdAt,authorId});
  need(claim.repository===d.repository&&policies.includes(claim.policy)&&pinned,'wrong repository, rules or worker pin');
  const legacy=Object.fromEntries(fields.map(k=>[k,claim[k]]));legacy.version=2;
  validateClaim(legacy,{domain:d.origin,chainId:d.chainId,contract:d.contract,policy:claim.policy,branch:d.branch,problem:d.problem,now});
