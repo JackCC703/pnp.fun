@@ -278,9 +278,37 @@ function output(env,text){
  fs.appendFileSync(env.GITHUB_OUTPUT,text);
 }
 
-function warmTimeLeft(env,now){
+function warmTimeLeft(env,now,reserveMs=0){
  const age=now()-Number(env.PREVERIFY_SWEEP_STARTED_AT)*1000;
- return age>=0&&age<WARM_START_LIMIT_MS;
+ return age>=0&&age+reserveMs<WARM_START_LIMIT_MS;
+}
+
+// One extra REST read per automatic selection, shared by all pages and
+// candidates. Retry the failed GET itself, never the sweep or an upload.
+export function preverifyGitHub({mode,env=process.env,wait=delay,now=Date.now,warn=console.warn,...options}){
+ if(mode!=='--prepare'||!PREVERIFY_SWEEP_EVENTS.includes(env.GITHUB_EVENT_NAME)||env.COMMENT_ID||env.PREVERIFY_OFFSET)
+  return new GitHub(options);
+ const backoffMs=2000;
+ // Leave room for GitHub.request's full 15-second timeout on warm rounds.
+ const timeLeft=extra=>env.PREVERIFY_WARM_NEXT===undefined||warmTimeLeft(env,now,extra+15_000);
+ class SweepGitHub extends GitHub {
+  #retried=false;
+  async request(path,options={}){
+   const {method='GET',body,maxResponseBytes}=options;
+   if(method!=='GET'||body!==undefined)return super.request(path,options);
+   const get=()=>super.request(path,{method:'GET',maxResponseBytes});
+   try{return await get();}
+   catch(error){
+    if(this.#retried||error?.message!=='GitHub 503'||error.code||!timeLeft(backoffMs))throw error;
+    this.#retried=true;
+    warn('Sweep: GitHub 503. Retrying one read in 2 seconds.');
+    await wait(backoffMs);
+    if(!timeLeft(0))throw error;
+    return get();
+   }
+  }
+ }
+ return new SweepGitHub(options);
 }
 
 // Hints from the first scan are never authority. Re-fetch the exact signed
@@ -403,7 +431,7 @@ async function main(){
   console.log('Sweep: preserving verifier and upload time; no more claims.');
   return;
  }
- const github=new GitHub({repository:loaded.deployment.repository,token:process.env.GITHUB_TOKEN});
+ const github=preverifyGitHub({mode,repository:loaded.deployment.repository,token:process.env.GITHUB_TOKEN});
  const reader=withStudioBatchPacing(clientFor());
  const problem=await withChainPolicyGrace(loaded,reader);
  if(mode==='--verify')return verify({github,problem});
