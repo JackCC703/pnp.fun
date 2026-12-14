@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {privateKeyToAccount} from 'viem/accounts';
 import {digest,message} from '../src/security.mjs';
+import {selectOpenClaim} from '../github/open-select.mjs';
 import {MAX_SWEEP_COMMENT_READS,MAX_SWEEP_FUNDING_CHECKS,MAX_SWEEP_RETRY_CHECKS,SWEEP_TICK_MS,prepare,verify,resolvePreverifyCandidate,sweepPreverifyCandidate,sweepSlot} from '../github/open-preverify.mjs';
 import {failedPreverifySweep,listPreverifiedIds,listPreverifyArtifactState,listPreverifyInFlight,preverifyArtifactName,preverifyPendingReader,preverifyStartedName,sweepMarkers,verifyPreverifyEnvelope,PREVERIFY_RUN_MAX_AGE_MS} from '../github/preverify-cache.mjs';
 
@@ -53,6 +54,7 @@ async function queue(n,{head={},listedHead={},conflicting=[],draft=[]}={}){
   pr:async number=>{calls.rest.push('/pulls/'+number);return {number,state:'open',merged:false,draft:false,mergeable:true,user:{id:AUTHOR},
    head:{sha:listedHead[number]||HEAD},base:{ref:'research',sha:BASE,repo:{full_name:REPO}}};},
   branchHead:async branch=>{calls.rest.push('/branches/'+branch);return BASE;},
+  commit:async sha=>({sha,parents:[{sha:BASE}]}),
   request:async url=>{calls.rest.push(url);
    if(url.startsWith('/actions/artifacts?name='))return {total_count:0,artifacts:[]};
    throw Error('Unexpected request '+url);},
@@ -520,10 +522,10 @@ test('every sweep tick says in one line what it took, or why it took nothing',as
  assert.deepEqual(lines,['Sweep: no claim is without a result, an earlier sweep or an index entry; nothing to do.']);
 });
 
-async function warmFixture(t,n=6){
+async function warmFixture(t,n=6,options={}){
  const root=fs.mkdtempSync(path.join(os.tmpdir(),'warm-sweep-'));
  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
- const q=await queue(n),problem=problemFixture(),clock={ms:Date.parse(CREATED)};
+ const q=await queue(n,options),problem=problemFixture(),clock={ms:Date.parse(CREATED)};
  const key='0x'+'aa'.repeat(32);
  problem.deployment.verifier=privateKeyToAccount(key).address;
  const github={...q.github,request:async url=>{
@@ -550,6 +552,93 @@ async function warmFixture(t,n=6){
  const hints=JSON.stringify(q.claims.slice(1).map(({id,commentId})=>({id,commentId})));
  return {q,args,env,next,hints,clock,funded,key};
 }
+
+test('a funded sweep retry with the wrong parent yields to the next claim before setup',async t=>{
+ const other='c'.repeat(40);
+ const {q,args,env,next}=await warmFixture(t,3,{head:{1:other},listedHead:{1:other}});
+ const [bad,good,last]=q.claims;
+ args.sweep.state=known([],[bad.id],[bad.id]);
+ args.sweep.retry=async()=>true;
+ const reads=[],plans=[];
+ args.github.commit=async sha=>{
+  reads.push(sha);
+  return {sha,parents:[{sha:sha===other?'d'.repeat(40):BASE}]};
+ };
+ args.buildPlan=async({candidate})=>{plans.push(candidate.id);return {needs_lean:true};};
+ const e=env(1);
+ assert.equal((await prepare({...args,env:e})).candidate.id,good.id);
+ assert.deepEqual(reads,[other,HEAD]);
+ assert.deepEqual(plans,[good.id]);
+ assert.equal(JSON.parse(fs.readFileSync(e.PREVERIFY_STARTED_FILE)).id,good.id);
+ assert.deepEqual(JSON.parse(next(e)),[{id:last.id,commentId:last.commentId}]);
+});
+
+test('warm probes skip a merge and a root commit without publishing a result for either',async t=>{
+ const heads={2:'c'.repeat(40),3:'d'.repeat(40)};
+ const {q,args,env,hints,funded}=await warmFixture(t,5,{head:heads,listedHead:heads});
+ args.github.commit=async sha=>({sha,parents:sha===heads[2]?[{sha:BASE},{sha:HEAD}]:sha===heads[3]?[]:[{sha:BASE}]});
+ const e=env(2,hints);
+ assert.equal((await prepare({...args,env:e})).candidate.id,q.claims[3].id);
+ assert.deepEqual(funded,[9002,9003,9004]);
+ assert.equal(JSON.parse(fs.readFileSync(e.PREVERIFY_STARTED_FILE)).id,q.claims[3].id);
+ assert.equal(fs.existsSync(path.join(e.PREVERIFY_OUT_DIR,'preverify.json')),false);
+});
+
+test('a wrong parent leaves no plan or marker and the ordinary worker still selects that exact claim',async t=>{
+ const {q,args,env}=await warmFixture(t,1),[claim]=q.claims;
+ const e=env(1);
+ args.github.commit=async sha=>({sha,parents:[{sha:'f'.repeat(40)}]});
+ args.buildPlan=async()=>assert.fail('no Docker plan');
+ assert.equal(await prepare({...args,env:e}),null);
+ assert.equal(fs.readFileSync(e.GITHUB_OUTPUT,'utf8'),'ready=false\n');
+ for(const name of ['PREVERIFY_PLAN_FILE','PREVERIFY_STARTED_FILE','PREVERIFY_OUT_DIR'])assert.equal(fs.existsSync(e[name]),false);
+ const event={action:'created',issue:{pull_request:{},number:claim.pr},comment:{id:claim.commentId,body:claim.body}};
+ assert.equal((await selectOpenClaim({...args,event,eventName:'issue_comment'})).id,claim.id);
+});
+
+test('only an exact parent mismatch skips a funded claim or its Process wake',async()=>{
+ const q=await queue(1),[claim]=q.claims;
+ const wake=body=>commentTrigger(q,claim,{submitted:async()=>true,body});
+ let reads=0;
+ q.github.commit=async sha=>{reads++;return {sha,parents:[{sha:'c'.repeat(40)}]};};
+ assert.equal(await wake(claim.body),null);
+ assert.equal(await wake('Open-Mathematics-Process: '+claim.commentId),null);
+ assert.equal(reads,2);
+ for(const commit of [async()=>{throw Error('GitHub 503');},async()=>({sha:BASE,parents:[]}),
+  async sha=>({sha}),async sha=>({sha,parents:[{}]}),async sha=>({sha,parents:[{sha:BASE}]})]){
+  q.github.commit=commit;
+  assert.equal((await wake(claim.body)).candidate.id,claim.id);
+ }
+ const limit=Object.assign(Error('GitHub 429'),{code:'GITHUB_RATE_LIMIT'});
+ q.github.commit=async()=>{throw limit;};
+ await assert.rejects(wake(claim.body),error=>error===limit);
+});
+
+test('a later research tip does not change the required signed parent',async()=>{
+ const q=await queue(1),[claim]=q.claims;
+ const tip='d'.repeat(40);
+ const pr=await q.github.pr(1);
+ q.github.pr=async()=>({...pr,base:{...pr.base,sha:tip}});
+ q.github.branchHead=async()=>tip;
+ q.github.commit=async sha=>({sha,parents:[{sha:BASE}]});
+ assert.equal((await sweep(q)).candidate.id,claim.id);
+ q.github.commit=async sha=>({sha,parents:[{sha:tip}]});
+ assert.equal(await sweep(q),null);
+});
+
+test('unfunded and already cached claims do not read commits or create signed structural rejections',async t=>{
+ const {q,args,env,key}=await warmFixture(t,3);
+ const [cached,unfunded,valid]=q.claims,reads=[];
+ args.sweep.state=known([cached.id]);
+ args.intake={has:async c=>c.id!==unfunded.id};
+ args.github.commit=async sha=>{reads.push(sha);return {sha,parents:[{sha:BASE}]};};
+ const e=env(1);
+ assert.equal((await prepare({...args,env:e})).candidate.id,valid.id);
+ assert.deepEqual(reads,[HEAD]);
+ const run=async()=>{throw Error('Proof verifier rejected: Open research: one contribution commit directly on signed canonical base required');};
+ await assert.rejects(verify({...args,run,env:{...e,VERIFIER_SIGNING_KEY:key}}),/one contribution commit/);
+ assert.equal(fs.existsSync(path.join(e.PREVERIFY_OUT_DIR,'preverify.json')),false);
+});
 
 test('four warm claims keep their own markers, plans and signed results, then stop with work still waiting',async t=>{
  const {q,args,env,next,funded,key}=await warmFixture(t);

@@ -1,4 +1,5 @@
 // Generate literal, reviewed cross-repository pins. Never select a PR ref.
+import {DEPLOYMENT_GATE} from '../github/open-handoff.mjs';
 import {requiresSubmittedClaim} from '../src/hosted-lean.mjs';
 import fs from 'node:fs';import path from 'node:path';import {isCommit} from '../src/problem.mjs';
 const [directory,protocolCommit]=process.argv.slice(2);if(!directory||!isCommit(protocolCommit))throw Error('Usage: render-open-workflows.mjs PROBLEM_DIR PROTOCOL_SHA');
@@ -111,6 +112,9 @@ ${checkouts}      - name: Check for work before queueing for the executor
           OPEN_GATE_MAX_WAITING: \${{ vars.OPEN_GATE_MAX_WAITING || '' }}
           OPEN_GATE_SCHEDULE_MAX_WAITING: \${{ vars.OPEN_GATE_SCHEDULE_MAX_WAITING || '' }}
           GITHUB_TOKEN: \${{ github.token }}${studioKey}
+      - name: ${DEPLOYMENT_GATE}
+        if: steps.gate.outputs.deployment_catchup == 'true'
+        run: echo 'Verified the deployment catch-up checkout.'
   process:
     needs: gate
     # The gate is only a filter: selection is repeated under the lock, and a failed gate lets the run through.
@@ -162,6 +166,7 @@ ${ratchetBuild}      - name: Verify and implement GenLayer's final decision
       # A run that holds the lock drains the queue with or without its own claim.
       # A failed claim step still ends the run here, as before.
       - name: Batch-drain pre-verified claims
+        if: steps.claim.outputs.handoff != 'true'
         run: node github/open-batch-drain.mjs
         env:
           PRIMARY_COMMENT_ID: \${{ steps.claim.outputs.comment_id }}
@@ -170,7 +175,7 @@ ${ratchetBuild}      - name: Verify and implement GenLayer's final decision
           EXECUTOR_SIGNING_KEY: \${{ secrets.EXECUTOR_SIGNING_KEY }}${studioKey}
       # Same executor key as the worker, so it runs inside this job instead of re-entering the queue.
       - name: Reconcile native GitHub identity and points
-        if: \${{ !cancelled() }}
+        if: \${{ !cancelled() && steps.claim.outputs.handoff != 'true' }}
         run: node github/sync-accounts.mjs ../problem
         env:
           GITHUB_TOKEN: \${{ github.token }}

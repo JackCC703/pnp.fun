@@ -90,8 +90,9 @@ test('the gate job filters runs outside the executor queue and the process job d
   const names=steps.map(step=>step.name);
   assert.deepEqual(names.slice(-3),["Verify and implement GenLayer's final decision",'Batch-drain pre-verified claims','Reconcile native GitHub identity and points']);
   // A failed claim step still ends the claim work; only the account sync runs regardless.
-  assert.match(steps.at(-2).body,/^        run: node github\/open-batch-drain\.mjs\n/);
-  assert.match(steps.at(-1).body,/^        if: \$\{\{ !cancelled\(\) \}\}\n/);
+  assert.match(gate,/- name: Confirm deployment catch-up\n        if: steps\.gate\.outputs\.deployment_catchup == 'true'\n/);
+  assert.match(steps.at(-2).body,/^        if: steps\.claim\.outputs\.handoff != 'true'\n        run: node github\/open-batch-drain\.mjs\n/);
+  assert.match(steps.at(-1).body,/^        if: \$\{\{ !cancelled\(\) && steps\.claim\.outputs\.handoff != 'true' \}\}\n/);
   assert.match(steps.at(-1).body,/run: node github\/sync-accounts\.mjs \.\.\/problem\n        env:\n          GITHUB_TOKEN: \$\{\{ github\.token \}\}\n          EXECUTOR_SIGNING_KEY: \$\{\{ secrets\.EXECUTOR_SIGNING_KEY \}\}\n$/);
  }
 });
