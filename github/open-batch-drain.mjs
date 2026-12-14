@@ -528,7 +528,7 @@ export async function drainOpenClaimPipeline({
    dropMemo();
    // Let the lock holder recover from a reset instead of reporting a
    // successful batch when the journal could not be saved.
-   if(long&&error?.code==='GITHUB_RATE_LIMIT')throw error;
+   if((background&&temporaryResearchFailure(error))||(long&&error?.code==='GITHUB_RATE_LIMIT'))throw error;
    if(isFatalBatchError(error))throw error;
    if(error instanceof EvidenceChangedElsewhere){
     outcomes.push({commentId:item.commentId,id:item.id,kind,status:'deferred'});
@@ -897,7 +897,7 @@ export async function drainOpenClaimPipeline({
    }
   }
   // Accounts and points are reconciled at the end of every job; a long job also does it on the way.
-  if(long&&starting&&reconcile&&!running.size&&!reserveUntil(maxDepth)&&now()-lastReconcileAt>=reconcileEveryMs){
+  if(long&&starting&&reconcile&&!writer?.stopped&&!running.size&&!reserveUntil(maxDepth)&&now()-lastReconcileAt>=reconcileEveryMs){
    lastReconcileAt=now();
    if(busy)throw Object.assign(Error('Pipeline claim steps must not overlap'),{fatal:true});
    busy=true;
@@ -1261,9 +1261,13 @@ export function drainClaimExecutor(options,execute=executeOpenClaim){
  const deployment=options.problem?.deployment;
  const claimOptions=options.pipeline===true&&deployment?.protocolVersion===6?
   {...options,priorCache:createOpenPriorCache(deployment)}:options;
- return ({commentId,retryHash,intake,expectPreverifyRejection,isolatedRejection,writer,parallelStart})=>execute({
+ const run=({commentId,retryHash,intake,expectPreverifyRejection,isolatedRejection,writer,parallelStart})=>execute({
   ...claimOptions,commentId,retryHash,intake,expectPreverifyRejection,...(isolatedRejection!==undefined?{isolatedRejection}:{}),
   ...(writer?{writer}:{}),...(parallelStart?{parallelStart}:{})});
+ // A reservation requires a fresh claim. Even the wallet checkpoint makes
+ // re-entry with that reservation invalid. Join the other starts first,
+ // then let recoverExecutorOperation reselect against the saved journals.
+ return call=>call.parallelStart?run(call):recoverResearchOperation(()=>run(call));
 }
 
 // The build plan and conflict keys can share a signed result for this pass.
@@ -1357,7 +1361,7 @@ async function main(){
   endEarly:limited(async()=>await trackConfigChanged({github,branch:loaded.descriptor?.configBranch,tree:configTree})?'config-changed':
    await federationWaiting({github,since:jobStart})?'federation-waiting':null),
   reconcile:longJob?limited(()=>reconcileAccounts()):undefined,
-  executeClaim:limited(call=>recoverResearchOperation(()=>clients.rpc?clients.rpc.duringStep(()=>execute(call)):execute(call))),
+  executeClaim:limited(call=>clients.rpc?clients.rpc.duringStep(()=>execute(call)):execute(call)),
  });
  if(result.outcomes.length){
   console.log(`${pipeline?'Pipeline':'Batch drain'} ran ${result.outcomes.length} claim step(s) (stopReason=${result.stopReason}).`);

@@ -232,8 +232,18 @@ export async function journaledTransaction({
             // Hold the writer across nonce lookup, durable intent, broadcast and durable hash.
             hash = await client.writeContractWithIntent(call, async meta => {
               reserve?.(meta?.nonce);
+              const fresh = !entry;
               await saveBeforeSigning(meta);
-              if (writer?.stopped) throw Object.assign(Error('Worker stopped before signing the saved intent'), {fatal:true});
+              if (writer?.stopped) {
+                // The SDK has not signed. Undo only this new intent. An older
+                // replacement journal must survive until it is reconciled.
+                if (fresh) {
+                  delete transactions[stage];
+                  entry = undefined;
+                  await save();
+                }
+                throw Object.assign(Error('Worker stopped before signing the saved intent'), {fatal:true});
+              }
             });
           } else {
             if (reserve) throw Error('Concurrent signer must journal its nonce before signing');

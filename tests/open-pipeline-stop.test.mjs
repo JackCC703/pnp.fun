@@ -66,5 +66,26 @@ test('a stop during the durable intent save prevents the SDK signing that envelo
  }));
  assert.equal(sawIntent,true);
  assert.equal(signed,false,'the stop occurred before the signer callback returned');
- assert.equal(transactions.register?.hash,undefined);
+ assert.equal(transactions.register,undefined,'known unsigned work must not block recovery');
+});
+
+test('a stopped settlement writer fences periodic reconciliation before the next turn',async()=>{
+ const deployment={protocolVersion:6,contract:address,chainId:61999,repository:'test/offline'};
+ const report={...deployment,id:'A',commentId:1,status:'provisional',needsResume:true,record:{deadline:1}};
+ let time=1000000;
+ const trace=[];
+ const result=await drainOpenClaimPipeline({
+  problem:{deployment},env:{OPEN_WORKER_CONCURRENCY:'2'},github:{},strictBranch:async()=>false,
+  readEvidence:async file=>file==='index.json'?{entries:[report]}:report,
+  longRun:true,budgetMs:3600_000,now:()=>time,reconcileEveryMs:1000,log:{log(){},warn(){}},
+  executeClaim:async({writer})=>{
+   time+=2000;
+   await writer.broadcast(sender,async reserve=>{
+    reserve(7);trace.push('settlement-response-lost');throw Error('broadcast response lost');
+   });
+  },
+  reconcile:async()=>{trace.push('reconcile');},
+ });
+ assert.deepEqual(trace,['settlement-response-lost']);
+ assert.equal(result.stopReason,'concurrent-recovery');
 });

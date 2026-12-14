@@ -3,7 +3,10 @@ import assert from 'node:assert/strict';
 import {setImmediate as tick} from 'node:timers/promises';
 import {createPipelineWriter,pipelineConcurrency} from '../github/open-pipeline-writer.mjs';
 import {drainOpenClaimPipeline,drainClaimExecutor,pipelineCandidateKeys,pipelineConflict} from '../github/open-batch-drain.mjs';
-import {runOpenV6Decision,preverifiedOrRun} from '../github/open-worker.mjs';
+import {runOpenV6Decision,preverifiedOrRun,prepareWalletWork} from '../github/open-worker.mjs';
+import {recoverExecutorOperation} from '../github/research-recovery.mjs';
+import {journaledTransaction} from '../github/journaled-transaction.mjs';
+import {abi} from 'genlayer-js';
 import {digest} from '../src/security.mjs';
 
 const scope={repository:'org/track',chainId:61999,contract:'0x'+'b'.repeat(40)};
@@ -144,3 +147,47 @@ test('conflicts compare normalized wallet addresses',()=>{
  const keys={id:'c1',known:true,author:1,wallet:'abc',paths:[],dependencies:[],ratchet:null};
  assert.match(pipelineConflict({...keys,id:'c2',author:2},[keys]),/wallet/);
 });
+
+for(const failure of ['wallet checkpoint','lost broadcast reply','saved hash'])
+ test('a transient failure after '+failure+' resumes the exact journal without replaying the reservation',async t=>{
+  t.mock.method(console,'warn',()=>{});
+  const q=setup(1,{slots:2}),item=q.claims[0],file='reports/'+item.id+'.json';
+  const mode=[],writes=[],history=[],pauses=[],writers=new Set();
+  const address=scope.contract,sender=wallet(99),hash='0x'+'8'.repeat(64),method='register',args=['{"id":"c1"}'];
+  const calldata=Buffer.from(abi.calldata.encode({method,args}));
+  const receipt={hash,from_address:sender,to_address:address,statusName:'FINALIZED',result:6,result_name:'MAJORITY_AGREE',
+   leader_only:false,data:{calldata:{raw:[...calldata]}},consensus_data:{leader_receipt:[{execution_result:'SUCCESS'}]}};
+  const client={account:{address:sender},readOperatorHistory:async()=>history,getTransaction:async()=>receipt,
+   async writeContractWithIntent(call,before){
+    await before({nonce:7});
+    writes.push(call.functionName);
+    history.push({...receipt,type:2,data:{calldata:calldata.toString('base64')}});
+    if(failure==='lost broadcast reply')throw new TypeError('fetch failed');
+    return hash;
+   }};
+  let fault=true;
+  const execute=drainClaimExecutor({pipeline:true,problem},async({writer,parallelStart})=>{
+   writers.add(writer);mode.push(parallelStart?'parallel':'serial');
+   const saved=await q.options.readEvidence(file);
+   if(saved&&parallelStart)throw Error('Concurrent claim reservation changed');
+   const report=saved??{...scope,id:item.id,commentId:item.commentId,status:'verifying',transactions:{}};
+   const save=()=>writer.evidence(async()=>{
+    q.reports.set(file,structuredClone(report));
+    q.index.entries=[{...scope,id:item.id,commentId:item.commentId,status:report.status,needsResume:true}];
+    if(fault&&failure==='saved hash'&&report.transactions.register?.hash){
+     fault=false;throw new TypeError('fetch failed');
+    }
+   });
+   await prepareWalletWork({intake:{contract:wallet(98),has:async()=>true},candidate:item,report,newReport:!saved,save,
+    verifyLedger:async()=>{if(fault&&failure==='wallet checkpoint'){fault=false;throw new TypeError('fetch failed');}}});
+   await journaledTransaction({writer,client,address,sender,method,args,stage:'register',transactions:report.transactions,save});
+   q.seen.add(item.id);
+   return {id:item.id,commentId:item.commentId,status:'submitted'};
+  });
+  await recoverExecutorOperation(()=>q.run({executeClaim:execute}),{batch:true,env:{},wait:async ms=>pauses.push(ms)});
+  assert.deepEqual(mode,['parallel','serial']);
+  assert.equal(writers.size,2);
+  assert.deepEqual(pauses,[15000]);
+  assert.deepEqual(writes,['register']);
+  assert.equal(q.reports.get(file).transactions.register.receipt?.hash,hash);
+ });
