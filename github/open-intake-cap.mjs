@@ -110,9 +110,9 @@ export function loadIntakeCapProblem(env=process.env,{sweep=false,loadProblem=lo
  const dir=env.OPEN_PROBLEM_DIR||env.OPEN_MATH_PROBLEM_DIR;
  if(!dir)throw Error('Reviewed problem directory required (OPEN_PROBLEM_DIR)');
  const problem=loadProblem(dir);
- const expectedRef=sweep?'refs/heads/main':`refs/heads/${problem.descriptor.branch}`;
- if(env.GITHUB_REF!==expectedRef)
-  throw Error(`Intake cap${sweep?' sweep':''} requires GITHUB_REF=${expectedRef}, got ${env.GITHUB_REF||'(unset)'}`);
+ const expectedRefs=sweep?['refs/heads/main']:['refs/heads/main',`refs/heads/${problem.descriptor.branch}`];
+ if(!expectedRefs.includes(env.GITHUB_REF))
+  throw Error(`Intake cap${sweep?' sweep':''} requires GITHUB_REF in ${expectedRefs.join(' | ')}, got ${env.GITHUB_REF||'(unset)'}`);
  if(env.GITHUB_REPOSITORY&&env.GITHUB_REPOSITORY!==problem.descriptor.repository)
   throw Error(`Intake cap repository mismatch: expected ${problem.descriptor.repository}, got ${env.GITHUB_REPOSITORY}`);
  return problem;
