@@ -108,6 +108,15 @@ export async function buildOpenSite({directory,destination,preview=false,snapsho
    snapshot=true;
   }
  }
+ // Only fresh CI snapshots report phase durations. Use fixed stage names
+ // and aggregate counts so no remote data or identifiers enter these logs.
+ let stageStart=performance.now();
+ function snapshotTiming(stage,counts={}){
+  if(!snapshot||process.env.GITHUB_ACTIONS!=='true')return;
+  const now=performance.now();
+  console.log(JSON.stringify({snapshotStage:stage,elapsedMs:Math.round(now-stageStart),...counts}));
+  stageStart=now;
+ }
  fs.mkdirSync(destination,{recursive:true});
  const publish=name=>{
   const file=path.join(destination,name);
@@ -118,6 +127,7 @@ export async function buildOpenSite({directory,destination,preview=false,snapsho
  fs.rmSync(path.join(destination,'ledger-snapshot.json'),{force:true});
  if(reuse)publish('ledger-snapshot.json');
  else if(snapshot)execFileSync(process.execPath,[path.join(protocolRoot,'scripts/capture-open-ledger.mjs'),path.resolve(directory),path.resolve(destination,'ledger-snapshot.json')],{cwd:protocolRoot,stdio:'inherit'});
+ snapshotTiming('primary-ledger');
  const profileIds = new Set();
  let nativeProfiles = [];
  const includeAccounts = accounts => accounts.forEach(row => profileIds.add(row.github_author_id));
@@ -155,6 +165,7 @@ export async function buildOpenSite({directory,destination,preview=false,snapsho
   includeAccounts(captured.accounts.rows);
   fs.writeFileSync(path.join(destination,'federation-snapshot.json'),JSON.stringify(captured)+'\n');
  }
+ snapshotTiming('accounts-and-federation');
  let initiativeActivity, initiativeFeeds, previousSite = null;
  // The standings the last deploy published: kept for a selection this build cannot work out.
  let previousStandings = null;
@@ -177,17 +188,21 @@ export async function buildOpenSite({directory,destination,preview=false,snapsho
    const response = await fetch('https://pnp.fun/standings.json',{signal:AbortSignal.timeout(8000)});
    if (response.ok) previousStandings = await response.json();
   } catch { /* A selection this build cannot work out is then left out. */ }
+  snapshotTiming('previous-site',{tracks:Object.keys(previousSite?.trackActivity??{}).length});
   const {trackReads,read:primaryRead} = createDashboardReaders({client:clientFor(), contract:p.deployment.contract, trackContracts:otherTrackContracts});
   await Promise.all(Object.entries(trackReads).map(async ([id, readLedger]) => {
    const previousRows = publishedFeedRows(previousSite, id);
    try { trackActivity[id] = await readTrackFeed(id, readLedger, {unchangedPage: previousRows, previous: new Map(previousRows.map(row => [row.id, row]))}); }
    catch (error) { console.warn('Could not publish activity for', id, error.message); }
   }));
+  snapshotTiming('track-feeds',{tracks:Object.keys(trackActivity).length});
   const primary = JSON.parse(fs.readFileSync(path.join(destination,'ledger-snapshot.json'),'utf8'));
+  const previousArchive=await publishedArchive('https://pnp.fun/contribution-archive.json',30_000);
+  snapshotTiming('previous-archive',{tracks:Object.keys(previousArchive?.tracks??{}).length});
   const archive = await collectContributionArchive({...trackActivity,'p-vs-np':primary},
-    {...trackProblems,'p-vs-np':p},{...trackReads,'p-vs-np':primaryRead},
-    await publishedArchive('https://pnp.fun/contribution-archive.json'));
+    {...trackProblems,'p-vs-np':p},{...trackReads,'p-vs-np':primaryRead},previousArchive);
   fs.writeFileSync(path.join(destination,'contribution-archive.json'),JSON.stringify(archive));
+  snapshotTiming('archive',{tracks:Object.keys(archive.tracks).length});
   initiativeFeeds = Object.fromEntries(withContributionHistory(new Map(Object.entries(trackActivity)),archive));
   const previous = await publishedActivity('https://pnp.fun/ethereum-pq/activity.json');
   try { initiativeActivity = await collectInitiativeActivity(trackReads,previous,initiativeFeeds); }
@@ -209,9 +224,11 @@ export async function buildOpenSite({directory,destination,preview=false,snapsho
     }
   }
  }
+ snapshotTiming('initiative-and-attribution');
  for (const feed of Object.values(initiativeFeeds ?? trackActivity)) for (const row of feed.rows) profileIds.add(row.githubAuthorId);
  const previousProfiles = reuse ? reuse.profileLabels : previousSite?.profileLabels ?? [];
  const profileLabels = await releaseProfileLabels(profileIds,nativeProfiles,profileRequest,Array.isArray(previousProfiles) ? previousProfiles : []);
+ snapshotTiming('profiles');
  const resources = Object.entries(trackNames).map(([id,name]) => {
   const links = trackResources(id, id === p.descriptor.id ? p.deployment.contract : undefined);
   return `<li${initiativeIds.includes(id)?'':' class="pnp-only"'}><a href="#/problems/${id}">${name}</a><span><a href="${links.contract}" aria-label="${name} contract">Contract</a> · <a href="${links.evidence}" aria-label="${name} public evidence">Evidence</a></span></li>`;
@@ -415,6 +432,7 @@ export async function buildOpenSite({directory,destination,preview=false,snapsho
  writePublishedStandings(destination,{previous:previousStandings});
  await build({entryPoints:[path.join(rendererRoot,'public/open/app.mjs')],outfile:path.join(destination,'app.js'),bundle:true,format:'esm',platform:'browser',minify:true});
  assertNoStudioKey(destination);
+ snapshotTiming('render');
  return {directory:destination,mode:preview?'local-layout-preview':'live-native-read',data:reuse?'last-deploy':snapshot?'ledger-read':'none',admission:'open',contract:p.deployment.contract,presentation};
 }
 

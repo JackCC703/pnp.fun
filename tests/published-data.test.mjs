@@ -152,6 +152,48 @@ test('the publish time comes from the newest successful publish step of another 
  assert.equal(await lastPublishStarted({github:github({'/actions/workflows/pages.yml/runs':runs([[900]])}),runId:'900'}),null);
 });
 
+const completedRuns='/actions/workflows/pages.yml/runs?branch=main&status=completed&per_page=10';
+const tenRuns=first=>Array.from({length:10},(_,i)=>[first-i]);
+function pagedRuns(pages,successes={}){
+ const calls=[];
+ return {calls,async request(route){
+  calls.push(route);
+  const index=pages.findIndex((_,i)=>route===completedRuns+(i?'&page='+(i+1):''));
+  if(index!==-1)return runs(pages[index]);
+  const match=route.match(/^\/actions\/runs\/(\d+)\/jobs\?per_page=30$/);
+  assert.ok(match,'Unexpected request '+route);
+  return successes[match[1]]??job('2026-12-04T17:20:00Z','failure');
+ }};
+}
+
+test('a full failed page falls back to the newest successful publish on page two and checks each run once',async t=>{
+ const api=pagedRuns([tenRuns(899),tenRuns(890)],{
+  889:job('2026-12-04T17:18:00Z'),888:job('2026-12-04T17:20:24Z'),
+ });
+ const f=lastDeploy(t,{api});
+ assert.equal((await fetchLastDeploy(f.options)).kept,true);
+ assert.deepEqual(api.calls.filter(route=>route.startsWith(completedRuns)),[completedRuns,completedRuns+'&page=2']);
+ assert.equal(api.calls.filter(route=>route==='/actions/runs/890/jobs?per_page=30').length,1);
+ // A stale file relative to the newer of those two steps still forces a fresh snapshot.
+ const stale=lastDeploy(t,{api,pages:{'problem.json':response('{}',{modified:'Fri, 04 Dec 2026 17:19:00 GMT'})}});
+ assert.equal((await fetchLastDeploy(stale.options)).kept,false);
+ assert.equal(fs.existsSync(stale.destination),false);
+});
+
+test('a successful full page or a short page stops promptly, and three misses exhaust the lookup',async()=>{
+ const started='2026-12-04T17:20:24Z';
+ const first=pagedRuns([tenRuns(899)],{899:job(started)});
+ assert.equal(await lastPublishStarted({github:first,runId:'900'}),Date.parse(started));
+ const short=pagedRuns([tenRuns(899),[[889],[888,'other'],[900]]]);
+ assert.equal(await lastPublishStarted({github:short,runId:'900'}),null);
+ assert.equal(short.calls.length,13);
+ const limited=pagedRuns([tenRuns(899),tenRuns(889),tenRuns(879),tenRuns(869)],{869:job(started)});
+ assert.equal(await lastPublishStarted({github:limited,runId:'900'}),null);
+ assert.deepEqual(limited.calls.filter(route=>route.startsWith(completedRuns)),
+  [completedRuns,completedRuns+'&page=2',completedRuns+'&page=3']);
+ assert.equal(limited.calls.length,33);
+});
+
 test('nothing is kept when the files cannot be shown to come from the latest deploy',async t=>{
  const refused=async(setup,pattern)=>{
   const f=lastDeploy(t,setup),result=await fetchLastDeploy(f.options);
