@@ -1075,28 +1075,76 @@ test('long job, needs-Docker head with the sweep able to take it: held, nothing 
  // The sweep can take c1 until its result is there, which is also when c1 needs no Docker.
  w.options.sweepCanTake=async selected=>{swept.push(selected.id);return w.state.docker.has(selected.id);};
  const wait=w.options.wait;
- w.options.wait=async ms=>{await wait(ms);if(w.now()>=8*MIN)w.state.docker.delete('c1');};
+ w.options.wait=async ms=>{await wait(ms);if(w.now()>=MIN)w.state.docker.delete('c1');};
  const result=await drainOpenClaimPipeline({...w.options,log:logsOf(lines)});
  // c2 did not start while c1 waited; once c1 needs no Docker both start in queue order.
  assert.deepEqual(w.order(),['start c1','start c2','merge c1','merge c2']);
- assert.ok(w.events[0][2]>=8*MIN,'c1 started after the wait, not at once');
+ assert.ok(w.events[0][2]>=MIN,'c1 started after the wait, not at once');
  assert.equal(result.stopReason,'queue-empty');
- assert.ok(swept.length>=2&&swept.every(id=>id==='c1'),'the head is asked about again on every look');
+ assert.deepEqual(swept,['c1'],'the fresh plan sees the delivered result without another probe');
  assert.equal(lines.filter(line=>/Pipeline waits at claim 100 \(c1\)/.test(line)).length,1);
 });
 
-test('long job, needs-Docker head the sweep never delivers: ends after idleMs with needs-docker and logs the wait once',async()=>{
+test('long job, needs-Docker head the sweep never delivers: ends after one rescan with needs-docker and logs the wait once',async()=>{
  const w=longWorld([{},{}],{docker:['c1'],signed:{c1:0,c2:5}});
  const lines=[];
  w.options.sweepCanTake=async()=>true;
  const result=await drainOpenClaimPipeline({...w.options,log:logsOf(lines)});
  assert.equal(result.stopReason,'needs-docker');
  assert.deepEqual(w.order(),[]);
- assert.equal(sum(w.waited),PIPELINE_LONG_IDLE_MS);
- assert.equal(w.now(),PIPELINE_LONG_IDLE_MS);
+ assert.equal(sum(w.waited),MIN);
+ assert.equal(w.now(),MIN);
  const waitsLogged=lines.filter(line=>/Pipeline waits at claim/.test(line));
  assert.equal(waitsLogged.length,1,'one line, not one per scan');
  assert.match(waitsLogged[0],/claim 100 \(c1\)/);
+});
+
+test('long job: a later active verification cannot extend the sweep wait at an earlier Docker claim',async()=>{
+ // VE #1169, two ready claims, #1300 running, four more waiting for Docker.
+ const w=longWorld(Array.from({length:8},()=>({})),{docker:['c1','c4','c5','c6','c7','c8'],pending:['c4']});
+ const lines=[],probes=[];
+ const result=await drainOpenClaimPipeline({...w.options,log:logsOf(lines),
+  awaitingPreverify:async item=>item.id==='c4'&&w.now()<13*MIN,
+  sweepCanTake:async item=>{probes.push(item.id);return true;}});
+ assert.equal(result.stopReason,'needs-docker');
+ assert.deepEqual(w.order(),[]);
+ assert.deepEqual(probes,['c1','c1']);
+ assert.deepEqual(w.waited,[MIN]);
+ assert.equal(lines.filter(line=>/behind claim 100: awaiting sweep pickup/.test(line)).length,2);
+ assert.ok(lines.some(line=>/skips claim 103/.test(line)));
+ assert.ok(lines.some(line=>/sleeping 60000ms for sweep pickup of claim\(s\) 100/.test(line)));
+ assert.ok(lines.some(line=>/FIFO claim 100/.test(line)));
+});
+
+test('long job: time spent scanning behind the unclaimed sweep counts toward its deadline',async()=>{
+ for(const scanMs of [23_000,75_000]){
+  const w=longWorld([{},{}],{docker:['c1']});
+  const keys=w.options.claimKeys;
+  let scanned=false;
+  const result=await drainOpenClaimPipeline({...w.options,sweepCanTake:async()=>true,claimKeys:async args=>{
+   if(!scanned){scanned=true;await w.options.wait(scanMs);}
+   return keys(args);
+  }});
+  assert.equal(result.stopReason,'needs-docker');
+  assert.equal(w.now(),Math.max(scanMs,MIN));
+  assert.deepEqual(w.order(),[]);
+  assert.equal(countLog(w.log,'plan:c1'),2);
+ }
+});
+
+test('long job: sweep expiry preserves an earlier active claim, signed rejections and settlement',async()=>{
+ const rejected={signedRejection:true,failStart:Error('Proof verifier rejected: invalid import')};
+ const w=longWorld([{},rejected,{},{}],{signed:{c1:10,c2:12,c3:5,c4:13},docker:['c1','c3'],pending:['c3']});
+ const wait=w.options.wait;
+ w.options.wait=async ms=>{
+  await wait(ms);
+  if(w.now()>=4*MIN){w.state.pending.delete('c3');w.state.docker.delete('c3');}
+ };
+ const result=await drainOpenClaimPipeline({...w.options,sweepCanTake:async()=>true,awaitingPreverify:async item=>w.state.pending.has(item.id)});
+ assert.equal(result.stopReason,'needs-docker');
+ assert.deepEqual(w.order(),['start c2','start c3','merge c3']);
+ assert.deepEqual(w.expected,[[101,true]]);
+ assert.equal(w.statuses().c3,'credited');
 });
 
 test('long job, needs-Docker head with sweepCanTake false or throwing: old behaviour, needs-docker at once, no idle',async()=>{
@@ -1201,22 +1249,22 @@ test('long job, needs-Docker head after a started claim: the open window is stil
 
 test('long job: the sweep no longer able to take the waited-for head (it tried and left no result) ends the wait at the next look',async()=>{
  const w=longWorld([{}],{docker:['c1']});
- const result=await drainOpenClaimPipeline({...w.options,sweepCanTake:async()=>w.now()<5*MIN});
+ const result=await drainOpenClaimPipeline({...w.options,sweepCanTake:async()=>w.now()<MIN});
  assert.equal(result.stopReason,'needs-docker');
  assert.deepEqual(w.order(),[]);
- assert.ok(w.now()>=5*MIN&&w.now()<=5*MIN+PIPELINE_IDLE_POLL_MS,`ended at ${w.now()/MIN} minutes`);
+ assert.ok(w.now()>=MIN&&w.now()<=MIN+PIPELINE_IDLE_POLL_MS,`ended at ${w.now()/MIN} minutes`);
 });
 
 test('long job: when the sweep takes the waited-for head its run is waited for past idleMs, and the claim is then started',async()=>{
  const w=longWorld([{}],{docker:['c1']});
  const wait=w.options.wait;
- // The sweep takes c1 at 10 minutes; its run ends at 32 with a result.
+ // The sweep takes c1 at one minute; its run ends at 32 with a result.
  w.options.wait=async ms=>{
   await wait(ms);
-  if(w.now()>=10*MIN&&w.now()<32*MIN)w.state.pending.add('c1');
+  if(w.now()>=MIN&&w.now()<32*MIN)w.state.pending.add('c1');
   if(w.now()>=32*MIN){w.state.pending.delete('c1');w.state.docker.delete('c1');}
  };
- const result=await drainOpenClaimPipeline({...w.options,sweepCanTake:async()=>!w.state.pending.has('c1')&&w.now()<10*MIN});
+ const result=await drainOpenClaimPipeline({...w.options,sweepCanTake:async()=>!w.state.pending.has('c1')&&w.now()<MIN});
  assert.deepEqual(w.order(),['start c1','merge c1']);
  assert.ok(w.events[0][2]>=32*MIN&&w.events[0][2]<=32*MIN+PIPELINE_IDLE_POLL_MS,`started at ${w.events[0][2]/MIN}`);
  assert.equal(result.stopReason,'queue-empty');
@@ -1245,7 +1293,7 @@ test('long job: a pre-verification run that is going is waited for past idleMs, 
  assert.ok(w.now()>=31*MIN+PIPELINE_LONG_IDLE_MS,'a full idle period follows the claim');
 });
 
-test('long job: the time a run was going does not count as idle time',async()=>{
+test('long job: a run that ends without a result has one sweep rescan available',async()=>{
  const w=longWorld([{}],{docker:['c1'],pending:['c1']});
  const wait=w.options.wait;
  // The run ends at 20 minutes and leaves nothing; the sweep can still take the claim but never does.
@@ -1253,7 +1301,7 @@ test('long job: the time a run was going does not count as idle time',async()=>{
  const result=await drainOpenClaimPipeline({...w.options,sweepCanTake:async()=>true});
  assert.equal(result.stopReason,'needs-docker');
  assert.deepEqual(w.order(),[]);
- assert.ok(w.now()>=20*MIN+PIPELINE_LONG_IDLE_MS&&w.now()<=22*MIN+PIPELINE_LONG_IDLE_MS,`ended at ${w.now()/MIN} minutes`);
+ assert.equal(w.now(),21*MIN);
 });
 
 test('long job: a run that is gone without a result, at a claim the sweep cannot take, ends the job needs-docker at the next look',async()=>{
@@ -1280,7 +1328,7 @@ test('long job: the sweep is asked about the head claim only; a Docker claim beh
  const w=longWorld([{},{},{}],{signed:{c1:0,c2:5,c3:9},docker:['c1','c2']});
  const asked=[];
  const wait=w.options.wait;
- w.options.wait=async ms=>{await wait(ms);if(w.now()>=4*MIN)w.state.docker.delete('c1');};
+ w.options.wait=async ms=>{await wait(ms);if(w.now()>=MIN)w.state.docker.delete('c1');};
  const result=await drainOpenClaimPipeline({...w.options,idleMs:6*MIN,sweepCanTake:async selected=>{asked.push(selected.id);return selected.id==='c1'&&w.state.docker.has('c1');}});
  // c1 is started once its result is there; c2 is then the head, the sweep cannot take it, starts stop.
  assert.deepEqual(w.order().filter(line=>line.startsWith('start')),['start c1']);
@@ -1499,41 +1547,41 @@ test('long job: a sweep run that ends without a result, at a claim that still ne
  assert.ok(w.now()>=30*MIN&&w.now()<=30*MIN+PIPELINE_IDLE_POLL_MS,`ended at ${w.now()/MIN}`);
 });
 
-test('long job: the sweep taking the waited-for head moves the hold from waiting to running; idle time counts only while the sweep can take it',async()=>{
- // The sweep can take c1 for 10 minutes, runs it until 40, and the run leaves a result.
+test('long job: the sweep taking the waited-for head moves the hold from waiting to running; a second speculative wait cannot restart',async()=>{
+ // The sweep can take c1 for one minute, runs it until 40, and the run leaves a result.
  const w=longWorld([{}],{docker:['c1']});
  const lines=[];
  const wait=w.options.wait;
  w.options.wait=async ms=>{await wait(ms);if(w.now()>=40*MIN)w.state.docker.delete('c1');};
- const result=await drainOpenClaimPipeline({...w.options,log:logsOf(lines),sweepCanTake:async()=>w.now()<10*MIN?true:w.now()<40*MIN?'running':false});
+ const result=await drainOpenClaimPipeline({...w.options,log:logsOf(lines),sweepCanTake:async()=>w.now()<MIN?true:w.now()<40*MIN?'running':false});
  assert.deepEqual(w.order(),['start c1','merge c1']);
  assert.equal(result.stopReason,'queue-empty');
  assert.ok(w.events[0][2]>=40*MIN&&w.events[0][2]<=40*MIN+PIPELINE_IDLE_POLL_MS,`started at ${w.events[0][2]/MIN}`);
  const waits=lines.filter(line=>/Pipeline waits at claim 100/.test(line));
  assert.equal(waits.length,2);
- assert.match(waits[0],/sweep can still pre-verify it/);
+ assert.match(waits[0],/eligible for a sweep, no active verification seen/);
  assert.match(waits[1],/sweep is pre-verifying it now/);
- // 10 idle minutes while the sweep could take it, 10 uncounted while it ran, then 5 more counted.
+ // A live run that ends without a result cannot renew an expired sweep deadline.
  const back=longWorld([{}],{docker:['c1']});
- const ended=await drainOpenClaimPipeline({...back.options,sweepCanTake:async()=>back.now()<10*MIN||back.now()>=20*MIN?true:'running'});
+ const ended=await drainOpenClaimPipeline({...back.options,sweepCanTake:async()=>back.now()<MIN||back.now()>=20*MIN?true:'running'});
  assert.equal(ended.stopReason,'needs-docker');
- assert.ok(back.now()>=25*MIN&&back.now()<=25*MIN+PIPELINE_IDLE_POLL_MS,`ended at ${back.now()/MIN}`);
+ assert.ok(back.now()>=20*MIN&&back.now()<=20*MIN+PIPELINE_IDLE_POLL_MS,`ended at ${back.now()/MIN}`);
 });
 
-test('long job: a claim held for the sweep is probed with sweepCanTake on each scan, never selected or planned again; a Docker claim behind it is not asked about',async()=>{
+test('long job: a claim held for the sweep gets one fresh scan; a Docker claim behind it is not asked about',async()=>{
  const w=longWorld([{},{}],{docker:['c1','c2'],signed:{c1:0,c2:5}});
  const asked=[],selected=[],scans=new Set();
  const select=w.options.selectClaim;
  w.options.selectClaim=async args=>{scans.add(w.now());const next=await select(args);if(next)selected.push(next.id);return next;};
  const result=await drainOpenClaimPipeline({...w.options,sweepCanTake:async candidate=>{asked.push([w.now(),candidate.id]);return true;}});
  assert.equal(result.stopReason,'needs-docker');
- assert.equal(w.now(),PIPELINE_LONG_IDLE_MS);
- assert.deepEqual(selected,['c1','c2']);
- assert.equal(countLog(w.log,'plan:c1'),1);
- assert.equal(countLog(w.log,'plan:c2'),1);
+ assert.equal(w.now(),MIN);
+ assert.deepEqual(selected,['c1','c2','c1','c2']);
+ assert.equal(countLog(w.log,'plan:c1'),2);
+ assert.equal(countLog(w.log,'plan:c2'),2);
  assert.ok(asked.every(([,id])=>id==='c1'),'c2 is never asked about');
  // One probe per scan.
- assert.ok(scans.size>=7,`scans at ${[...scans].map(at=>at/MIN)}`);
+ assert.deepEqual([...scans],[0,MIN]);
  assert.deepEqual(asked.map(([at])=>at),[...scans]);
 });
 
@@ -1543,7 +1591,7 @@ test('long job: a comment-triggered run started at a claim held for the sweep tu
  const wait=w.options.wait;
  w.options.wait=async ms=>{
   await wait(ms);
-  if(w.now()>=6*MIN&&w.now()<30*MIN)w.state.pending.add('c1');
+  if(w.now()>=MIN&&w.now()<30*MIN)w.state.pending.add('c1');
   if(w.now()>=30*MIN){w.state.pending.delete('c1');w.state.docker.delete('c1');}
  };
  const result=await drainOpenClaimPipeline({...w.options,log:logsOf(lines),sweepCanTake:async()=>true});

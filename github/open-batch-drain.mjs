@@ -463,9 +463,14 @@ export async function drainOpenClaimPipeline({
   // A claim that is asked about again must not get the cached answer that skipped it.
   batchIntake?.forgetMissing?.();
  }
- const awaitingSweep=()=>[...held.values()].some(keys=>keys.awaitingSweep&&beforeDocker(keys));
- // A claim whose pre-verification run is going right now and could pass the Docker barrier.
- const runGoing=()=>[...held.values()].some(keys=>keys.preverifyPending&&!keys.awaitingSweep&&!keys.behindHead&&beforeDocker(keys));
+ // Eligibility alone buys one rescan. Keep its deadline across changes to the
+ // flight, a later run ending, or a signed rejection starting another scan.
+ const sweepDeadlines=new Map();
+ const awaitingSweep=()=>[...held.values()].filter(keys=>keys.awaitingSweep&&beforeDocker(keys));
+ const nextSweepCheck=()=>Math.min(...awaitingSweep().map(keys=>sweepDeadlines.get(keys.commentId)));
+ // A later verification cannot unblock an earlier unclaimed Docker head.
+ const runGoing=()=>[...held.values()].find(keys=>keys.preverifyPending&&!keys.awaitingSweep&&!keys.behindHead&&beforeDocker(keys)&&
+  awaitingSweep().every(head=>signedBefore(keys,head)));
  const sweepWaitLogged=new Set();
  // The long job's probes are advisory: one that fails, in any way, answers no.
  // 'open': the sweep can still take the claim. 'running': it has, and that run is going.
@@ -559,7 +564,7 @@ export async function drainOpenClaimPipeline({
   const sweepState=async selected=>{
    try{const answer=await sweepCanTake(selected);return answer===true?'open':answer==='running'?'running':null;}catch{return null;}
   };
-  const stillHeld=async keys=>keys.awaitingSweep?await sweepState(keys.candidate)==='open'&&await preverifyPending(keys.candidate)!==true:
+  const stillHeld=async keys=>keys.awaitingSweep?now()<sweepDeadlines.get(keys.commentId)&&await sweepState(keys.candidate)==='open'&&await preverifyPending(keys.candidate)!==true:
    keys.sweepRun?await sweepState(keys.candidate)==='running':awaitingPreverify(keys.candidate);
   const preverifyHolds=()=>[...held.values()].filter(keys=>keys.preverifyPending||keys.behindPreverify);
   const flightKeys=flight.map(item=>item.keys);
@@ -606,12 +611,16 @@ export async function drainOpenClaimPipeline({
     // waits too and is judged when that claim is done; the sweep is asked about the head only.
     // A sweep that has just taken it is a run that is going, whatever the run list said.
     const behind=long&&[...held.values()].some(item=>item.preverifyPending&&!signedBefore(selected,item));
-    const sweep=behind?null:long?await sweepState(selected):null;
+    let sweep=behind?null:long?await sweepState(selected):null;
+    if(sweep==='open'){
+     if(!sweepDeadlines.has(selected.commentId))sweepDeadlines.set(selected.commentId,now()+PIPELINE_RESCAN_MS);
+     if(now()>=sweepDeadlines.get(selected.commentId))sweep=null;
+    }
     if(behind||sweep){
      if(sweep&&!sweepWaitLogged.has(`${sweep}:${selected.commentId}`)){
       sweepWaitLogged.add(`${sweep}:${selected.commentId}`);
       log.log(sweep==='open'
-       ?`Pipeline waits at claim ${selected.commentId} (${selected.id}): it needs Docker verification and the sweep can still pre-verify it outside the lock.`
+       ?`Pipeline waits at claim ${selected.commentId} (${selected.id}): eligible for a sweep, no active verification seen. Rechecking within ${PIPELINE_RESCAN_MS}ms.`
        :`Pipeline waits at claim ${selected.commentId} (${selected.id}): the sweep is pre-verifying it now.`);
      }
      state.holdsChanged();
@@ -641,7 +650,7 @@ export async function drainOpenClaimPipeline({
    if(ahead){
     state.holdsChanged();
     held.set(selected.commentId,{...keys,behindPreverify:true});
-    log.log(`Pipeline holds claim ${selected.commentId} (${selected.id}) behind claim ${ahead.commentId}, whose pre-verification is still running.`);
+    log.log(`Pipeline holds claim ${selected.commentId} (${selected.id}) behind claim ${ahead.commentId}: ${ahead.awaitingSweep?'awaiting sweep pickup':'pre-verification pending'}.`);
     continue;
    }
    // A merged claim whose impact window is still open would be slept on; leave it for an idle pass.
@@ -823,7 +832,7 @@ export async function drainOpenClaimPipeline({
   const canStart=starting&&depth<maxDepth;
   // An idle long job looks again less often than a job that waits beside open windows.
   const scanEveryMs=long&&!pending.length?Math.max(rescanMs,idlePollMs):rescanMs;
-  if(canStart&&(signature!==scannedFlight||now()-lastScanAt>=scanEveryMs)){
+  if(canStart&&(signature!==scannedFlight||now()-lastScanAt>=scanEveryMs||now()>=nextSweepCheck())){
    if(long&&now()-skipsSince>=skipRefreshMs)refreshSkips();
    const cache=memo;
    const choice=await nextStartable(flight,scanState,cache?.active?memoReads(cache,false,cache.stepped):scanReads);
@@ -839,7 +848,7 @@ export async function drainOpenClaimPipeline({
    dockerBlocker=choice?.needsDocker;
    if(dockerBlocker){
     // Revisit the barrier if a real verification or a due pass can unblock older work.
-    const canProgress=long&&(runGoing()||awaitingSweep()||(pending.length>0&&[...held.values()].some(keys=>
+    const canProgress=long&&(runGoing()||awaitingSweep().length||(pending.length>0&&[...held.values()].some(keys=>
      !keys.preverifyPending&&!keys.behindPreverify&&beforeDocker(keys))));
     if(!canProgress){
      scanState.stop('needs-docker');
@@ -867,19 +876,23 @@ export async function drainOpenClaimPipeline({
   }
 
   // 3. Nothing to do now: wait for the earliest window, or finish.
+  const sweepAt=nextSweepCheck();
+  if(canStart&&now()>=sweepAt)continue;
   if(!pending.length){
    // A long job waits for the next claim, for a running pre-verification and for the sweep
    // instead of handing the lock over: the next job could wait many minutes for a runner.
    // A pre-verification run that is going is waited for without a limit of its own: its
    // result is on its way, and the run list stops counting a run after 40 minutes.
-   if(long&&starting&&(runGoing()||idledMs<idleMs)){
-    const going=runGoing();
-    const pause=Math.max(250,Math.min(lastScanAt+scanEveryMs-now(),60_000,going?Infinity:idleMs-idledMs));
+   const going=long&&runGoing();
+   if(long&&starting&&(going||idledMs<idleMs)){
+    const pause=Math.max(250,Math.min(Math.min(lastScanAt+scanEveryMs,sweepAt)-now(),60_000,going?Infinity:idleMs-idledMs));
+    if(Number.isFinite(sweepAt))log.log(`Pipeline: sleeping ${pause}ms for sweep pickup of claim(s) ${awaitingSweep().map(item=>item.commentId).join(', ')} before Docker handoff.`);
+    else if(going)log.log(`Pipeline: sleeping ${pause}ms for active verification of claim ${going.commentId}.`);
     if(!going)idledMs+=pause;
     await wait(pause);
     continue;
    }
-   if(long&&starting&&(dockerBlocker||awaitingSweep()))stopReason??='needs-docker';
+   if(long&&starting&&(dockerBlocker||awaitingSweep().length))stopReason??='needs-docker';
    const waitingClaims=waitingOnPreverify();
    // A claim whose Lean check is still running outside the lock is waited for while the
    // budget allows a new claim, so the run that would have verified it does not leave it behind.
@@ -891,7 +904,7 @@ export async function drainOpenClaimPipeline({
    }
    stopReason??=waitingClaims?'preverify-pending':'queue-empty';
    log.log(waitingClaims
-    ?`Pipeline complete: no open window; ${waitingClaims} claim(s) wait for a pre-verification${awaitingSweep()?' (a run that is still going, or the sweep)':' run that is still going'}.`
+    ?`Pipeline complete: no open window; ${waitingClaims} claim(s) held for pre-verification.`
     :'Pipeline complete: no open window and no startable claim.');
    break;
   }
@@ -901,7 +914,7 @@ export async function drainOpenClaimPipeline({
    log.log(`Stopping pipeline with ${pending.length} window(s) open: not enough job budget to wait and merge; the next worker job resumes them.`);
    break;
   }
-  const until=starting&&depth<maxDepth?Math.min(earliest,lastScanAt+rescanMs):earliest;
+  const until=canStart?Math.min(earliest,lastScanAt+rescanMs,sweepAt):earliest;
   await wait(Math.max(250,Math.min(until-now(),60_000)));
  }}finally{
   dropMemo();
