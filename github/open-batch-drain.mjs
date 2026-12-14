@@ -1408,7 +1408,7 @@ async function main(){
   const readEvidence=async file=>(await readEvidenceFile(github,file))?.data??null;
   const waiting=preverifyWaitEnabled(process.env);
   const pending=waiting?preverifyPendingReader({github}):async()=>false;
-  return {intake:aheadIntake,readEvidence,selectClaim:selectOpenClaim,
+  return {intake:aheadIntake,readEvidence,selectClaim:args=>selectOpenClaim({...args,trace:{phase:'ahead'}}),
    preverifyPending:pending,awaitingPreverify:preverifyHoldProbe({github,pending}),
    sweepCanTake:waiting?selected=>sweepCanTakeClaim({github,selected,readEvidence}):async()=>false,
    planBuild:plan,claimKeys:keys};
@@ -1423,7 +1423,7 @@ async function main(){
   readAhead,readAheadReads,
   primaryCommentId:hasPrimary?Number(primaryRaw):undefined,
   env:drainEnvironment({env:process.env,pipeline,problem:loaded}),
-  selectClaim:limited(args=>recoverResearchOperation(()=>selectOpenClaim(args))),
+  selectClaim:limited(args=>recoverResearchOperation(()=>selectOpenClaim({...args,trace:{phase:'foreground'}}))),
   planBuild:limited(args=>recoverResearchOperation(()=>plan(args))),
   claimKeys:limited(args=>recoverResearchOperation(()=>keys(args))),
   preverifyPending:limited(preverifyPending),
