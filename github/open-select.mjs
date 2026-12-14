@@ -77,30 +77,36 @@ const oneLine=err=>String(err?.message||err).replace(/[\r\n%]+/g,' ').slice(0,20
 // Failures a smaller page can cure: a gateway error or a timeout, not a refused query.
 const pageTooHeavy=err=>/^GitHub 50[234]$/.test(err?.message||'')||['TimeoutError','AbortError'].includes(err?.name)||
  (err?.code==='GITHUB_GRAPHQL_ERROR'&&/time(d)? ?out/i.test(err.message||''));
+const directPage=(_key,load)=>load();
+const validPullPage=data=>Array.isArray(data?.repository?.pullRequests?.nodes);
 
 // Fetch up to maxPages x 100 open PRs targeting `branch`, bundling the first 100
 // comments per non-draft PR in a few GraphQL queries instead of one REST request
 // per pull request, with a logged REST fallback when GraphQL is unavailable.
 // Every selection under the executor lock pays for this listing, so the query must
 // stay valid against GitHub's schema: `EnterpriseUserAccount` has no `databaseId`.
-export async function listOpenPullRequests(github,branch,maxPages=MAX_OPEN_PR_PAGES,{log=console}={}){
+async function* openPullPages(github,branch,maxPages,log,readPage){
  if(typeof github?.graphql==='function'&&github.token&&typeof github.repository==='string'){
   const [owner,name]=github.repository.split('/');
   if(owner&&name){
    try{
-    const items=[],limit=maxPages*PAGE_SIZE;let cursor=null,size=GRAPHQL_PR_PAGE,fetched=0;
+    const limit=maxPages*PAGE_SIZE;let cursor=null,size=GRAPHQL_PR_PAGE,fetched=0;
     while(fetched<limit){
      let data;
      for(;;){
-      try{data=await github.graphql(OPEN_PR_QUEUE_QUERY,{owner,name,branch,cursor,size:Math.min(size,limit-fetched)});break;}
+      const variables={owner,name,branch,cursor,size:Math.min(size,limit-fetched)};
+      try{
+       data=await readPage(`pull-page:${JSON.stringify(variables)}`,()=>github.graphql(OPEN_PR_QUEUE_QUERY,variables),validPullPage);
+       break;
+      }
       catch(err){
        if(!pageTooHeavy(err)||size<=GRAPHQL_PR_PAGE_MIN)throw err;
        size=Math.max(GRAPHQL_PR_PAGE_MIN,Math.ceil(size/2));
        log.warn(`Open PR queue: a GraphQL page failed (${oneLine(err)}); asking again for ${size} pull requests.`);
       }
      }
-     const conn=data?.repository?.pullRequests;
-     if(!conn||!Array.isArray(conn.nodes))return null;
+     if(!validPullPage(data)){yield {items:null};return;}
+     const conn=data.repository.pullRequests,items=[];
      fetched+=Math.max(1,conn.nodes.length);
      for(const node of conn.nodes){
       if(!node||!positiveId(node.number))continue;
@@ -124,13 +130,13 @@ export async function listOpenPullRequests(github,branch,maxPages=MAX_OPEN_PR_PA
        _inlineComments:inline,
       });
      }
-     if(!conn.pageInfo?.hasNextPage)break;
-     if(fetched>=limit&&maxPages>MAX_OPEN_PR_PAGES)
+     if(conn.pageInfo?.hasNextPage&&fetched>=limit&&maxPages>MAX_OPEN_PR_PAGES)
       log.warn(`::warning::Open PR queue: GraphQL scan reached the ${limit} pull request limit; newer pull requests remain unscanned.`);
-     if(!conn.pageInfo.endCursor)break;
+     yield {items};
+     if(!conn.pageInfo?.hasNextPage||!conn.pageInfo.endCursor)break;
      cursor=conn.pageInfo.endCursor;
     }
-    return items;
+    return;
    }catch(err){
     // A rate limit is retried by the caller. Anything else (a rejected query, a timeout,
     // a 5xx on a large page) falls back to REST, and says so: the fallback costs one
@@ -143,7 +149,69 @@ export async function listOpenPullRequests(github,branch,maxPages=MAX_OPEN_PR_PA
  // REST needs a separate comment request per PR. Never double that cost during a GraphQL outage.
  const restPages=Math.min(maxPages,MAX_OPEN_PR_PAGES);
  if(restPages<maxPages)log.warn(`::warning::Open PR queue: REST fallback limited to the oldest ${restPages*PAGE_SIZE} pull requests.`);
- return requestPages(github,`/pulls?state=open&base=${encodeURIComponent(branch)}&sort=created&direction=asc`,restPages);
+ const url=`/pulls?state=open&base=${encodeURIComponent(branch)}&sort=created&direction=asc`;
+ const request=path=>readPage(`pull-rest:${github.repository}:${path}`,()=>github.request(path),Array.isArray);
+ const items=await requestPages({request},url,restPages);
+ yield {items,rest:true};
+}
+
+export async function listOpenPullRequests(github,branch,maxPages=MAX_OPEN_PR_PAGES,{log=console}={}){
+ const result=[];
+ for await(const {items,rest} of openPullPages(github,branch,maxPages,log,directPage)){
+  if(rest||!items)return items;
+  result.push(...items);
+ }
+ return result;
+}
+
+// GitHub orders by creation time only. Keep the entire trailing timestamp until
+// the next distinct time, even when a tie spans several pages, then order by id.
+async function* oldestPullBatches(pages){
+ const seen=new Set();
+ let pending=[];
+ for await(const {items,rest} of pages){
+  if(!items)throw Error('Malformed PR queue');
+  if(rest){
+   // A later GraphQL failure replaces the unvisited suffix, including any tie.
+   yield items.filter(item=>!seen.has(item.number)).sort(oldest);
+   return;
+  }
+  pending.push(...items);
+  if(!pending.length||pending.some(item=>!Number.isFinite(Date.parse(item.created_at))))continue;
+  pending.sort(oldest);
+  const last=Date.parse(pending.at(-1).created_at);
+  const cut=pending.findIndex(item=>Date.parse(item.created_at)===last);
+  if(cut>0){
+   const ready=pending.splice(0,cut);
+   for(const item of ready)seen.add(item.number);
+   yield ready;
+  }
+ }
+ if(pending.length)yield pending.sort(oldest);
+}
+
+// A scan may select repeatedly with different exclusions. Each reader starts
+// at the oldest PR and can extend the same listing after another reader stops.
+export function lazyOpenPullRequests(github,branch,maxPages=MAX_OPEN_PR_PAGES,{log=console,readPage=directPage}={}){
+ let reads=0,elapsed=0;
+ async function timedRead(...args){
+  const start=Date.now();
+  try{return await readPage(...args);}
+  finally{reads++;elapsed+=Date.now()-start;}
+ }
+ const source=oldestPullBatches(openPullPages(github,branch,maxPages,log,timedRead)),batches=[];
+ return {async *[Symbol.asyncIterator](){
+  const before=reads;
+  try{
+   for(let i=0;;i++){
+    const {value,done}=await (batches[i]??=source.next());
+    if(done)return;
+    yield* value;
+   }
+  }finally{
+   if(reads>before)log.log?.(`Open PR queue: waited ${elapsed} ms for ${reads} page read${reads===1?'':'s'} this scan.`);
+  }
+ }};
 }
 
 export async function pullRequestComments(github,item,maxPages=MAX_COMMENT_PAGES){
@@ -540,7 +608,7 @@ export async function selectOpenClaim({github,problem,event={},eventName,readEvi
  if(active)return active;
  const prs=await listPulls(github,d.branch,openQueuePageLimit(d.repository));
  if(!prs)throw Error('Malformed PR queue');
- for(const item of prs.sort(oldest)){
+ for await(const item of Array.isArray(prs)?prs.sort(oldest):prs){
   // The list summary carries state/draft/base; only mergeable needs the full PR read,
   // which is deferred until a comment could actually be selected.
   if(item.state!=='open'||item.draft===true||item.base?.ref!==d.branch)continue;

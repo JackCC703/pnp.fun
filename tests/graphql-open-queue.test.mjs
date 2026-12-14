@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {privateKeyToAccount} from 'viem/accounts';
 import {GitHub} from '../src/github.mjs';
 import {digest,message} from '../src/security.mjs';
-import {GRAPHQL_PR_PAGE,MAX_OPEN_PR_PAGES,listOpenPullRequests,openQueuePageLimit,selectOpenClaim} from '../github/open-select.mjs';
+import {GRAPHQL_PR_PAGE,MAX_OPEN_PR_PAGES,lazyOpenPullRequests,listOpenPullRequests,openQueuePageLimit,selectOpenClaim} from '../github/open-select.mjs';
 import {resolvePreverifyCandidate} from '../github/open-preverify.mjs';
 import {notifySupersededOpenClaims} from '../github/open-worker.mjs';
 import {recoverResearchOperation,temporaryResearchFailure} from '../github/research-recovery.mjs';
@@ -54,7 +54,7 @@ test('only the two large reviewed queues scan up to 1,000 pull requests',()=>{
  assert.equal(openQueuePageLimit('Other/verified-ethereum'),5);
 });
 
-for(const [total,pr,pages] of [[120,115,3],[623,623,13]])
+for(const [total,pr,pages] of [[120,115,3],[623,1,13],[623,623,13]])
 test(`selection, sweep and offset find a funded claim on PR #${pr} of ${total} in ${pages} GraphQL pages each`,async()=>{
  const problem=problemFixture();
  const target=await signClaimComment({pr,commentId:90115});
@@ -126,6 +126,80 @@ test(`selection, sweep and offset find a funded claim on PR #${pr} of ${total} i
  assert.equal(swept?.candidate?.commentId,90115);
  assert.deepEqual(gqlPerScan,[pages,pages,pages]);
  assert.equal(restCalls.filter(r=>r.includes('/comments')||r.startsWith('/pulls?')).length,0);
+
+ const lazy=await selectOpenClaim({
+  github,problem,eventName:'schedule',readEvidence:async()=>null,intake:{has:async()=>true},listPulls:lazyOpenPullRequests,
+ });
+ assert.equal(lazy?.commentId,selected.commentId);
+ assert.equal(gqlPerScan.at(-1),Math.ceil(pr/GRAPHQL_PR_PAGE));
+});
+
+const queueNode=(number,second=number)=>({databaseId:5000+number,number,state:'OPEN',baseRefName:'research',
+ createdAt:new Date(Date.parse(CREATED)+second*1000).toISOString(),comments:{pageInfo:{hasNextPage:false},nodes:[]}});
+const queuePage=(nodes,endCursor=null)=>({repository:{pullRequests:{nodes,pageInfo:{hasNextPage:Boolean(endCursor),endCursor}}}});
+const queueNumbers=listing=>Array.fromAsync(listing,item=>item.number);
+
+test('lazy scans replay an early exit, carry tied creation times over multiple pages and share a single continuation',async()=>{
+ const cursors=[],messages=[];
+ const github={token:'t',repository:REPO,graphql:async(_query,{cursor})=>{
+  cursors.push(cursor);
+  if(cursor===null)return queuePage([null,queueNode(1),queueNode(7,2)],'a');
+  if(cursor==='a')return queuePage([queueNode(6,2)],'b');
+  return queuePage([queueNode(2,2),queueNode(3,3)]);
+ }};
+ const listing=lazyOpenPullRequests(github,'research',10,{log:{log:line=>messages.push(line)}});
+ assert.deepEqual(cursors,[]);
+ for await(const item of listing){assert.equal(item.number,1);break;}
+ assert.deepEqual(cursors,[null]);
+ assert.match(messages[0],/waited \d+ ms for 1 page read this scan/);
+ const results=await Promise.all([queueNumbers(listing),queueNumbers(listing)]);
+ assert.deepEqual(results,[[1,2,6,7,3],[1,2,6,7,3]]);
+ assert.deepEqual(await queueNumbers(listing),results[0]);
+ assert.deepEqual(cursors,[null,'a','b']);
+});
+
+test('lazy pages use separate read-ahead keys for smaller retries and cursors, and validate data before reuse',async()=>{
+ const keys=[],asked=[],cache=new Map();
+ const github={token:'t',repository:REPO,graphql:async(_query,{cursor,size})=>{
+  asked.push([cursor,size]);
+  if(size>25)throw Error('GitHub 504');
+  return cursor?queuePage([queueNode(3)]):queuePage([queueNode(1),queueNode(2)],'next');
+ }};
+ const readPage=async(key,load,valid)=>{
+  keys.push(key);
+  if(cache.has(key))return cache.get(key);
+  const data=await load();
+  assert.equal(valid(data),true);
+  assert.equal(valid(queuePage(null)),false);
+  cache.set(key,data);
+  return data;
+ };
+ const scan=()=>queueNumbers(lazyOpenPullRequests(github,'research',10,{readPage,log:{warn(){}}}));
+ assert.deepEqual(await scan(),[1,2,3]);
+ assert.equal(new Set(keys).size,3);
+ assert.deepEqual(await scan(),[1,2,3]);
+ assert.deepEqual(asked,[[null,50],[null,25],['next',25],[null,50]]);
+});
+
+test('lazy scans discard the pending boundary and skip already visited PRs on a late REST fallback',async()=>{
+ const warnings=[];
+ const github={token:'t',repository:REPO,graphql:async(_query,{cursor})=>{
+  if(cursor)throw Error('GitHub 403');
+  return queuePage([queueNode(1),queueNode(2)],'next');
+ },request:async()=>[3,1,4].map(number=>({number,id:number,created_at:CREATED}))};
+ const listing=lazyOpenPullRequests(github,'research',10,{log:{warn:line=>warnings.push(line)}});
+ assert.deepEqual(await queueNumbers(listing),[1,3,4]);
+ assert.match(warnings[0],/GraphQL listing failed/);
+ assert.match(warnings[1],/REST fallback limited to the oldest 500/);
+});
+
+test('lazy scans fail closed on malformed pages and propagate rate limits without falling back',async()=>{
+ const github={token:'t',repository:REPO,graphql:async()=>queuePage(null),request:async()=>assert.fail('unexpected REST')};
+ const scan=client=>queueNumbers(lazyOpenPullRequests(client,'research',1,{log:{warn(){}}}));
+ await assert.rejects(scan(github),/Malformed PR queue/);
+ await assert.rejects(scan({request:async()=>null}),/Malformed PR queue/);
+ const limited=Object.assign(Error('GitHub 429'),{code:'GITHUB_RATE_LIMIT'});
+ await assert.rejects(scan({...github,graphql:async()=>{throw limited;}}),err=>err===limited);
 });
 
 test('listOpenPullRequests falls back to REST comments only for PRs with >100 comments, and notifySupersededOpenClaims lists over REST',async()=>{
@@ -350,12 +424,21 @@ test('the GraphQL listing stops at maxPages x 100 pull requests',async()=>{
  assert.equal((await listOpenPullRequests(github,'research',limit,options)).length,1000);
  assert.equal(calls,20);
  assert.match(warned.at(-1),/GraphQL scan reached the 1000 pull request limit/);
+ calls=0;
+ assert.equal((await queueNumbers(lazyOpenPullRequests(github,'research',limit,options))).length,1000);
+ assert.equal(calls,20);
  let restCalls=0;
  const outage={...github,graphql:async()=>{throw Error('GitHub 403');},
   request:async()=>{restCalls++;return Array.from({length:100},(_,i)=>({number:i+1}));}};
  assert.equal((await listOpenPullRequests(outage,'research',limit,options)).length,500);
  assert.equal(restCalls,5);
  assert.match(warned.at(-1),/REST fallback limited to the oldest 500 pull requests/);
+ restCalls=0;
+ const keys=[];
+ const readPage=(key,load)=>{keys.push(key);return load();};
+ assert.equal((await queueNumbers(lazyOpenPullRequests(outage,'research',limit,{...options,readPage}))).length,500);
+ assert.equal(restCalls,5);
+ assert.equal(new Set(keys).size,6,'one GraphQL attempt and five distinct REST pages');
  // An empty page that still claims a next page cannot loop for ever.
  calls=0;
  const empty={...github,graphql:async()=>{calls++;return {repository:{pullRequests:{pageInfo:{hasNextPage:true,endCursor:'x'},nodes:[]}}};}};
