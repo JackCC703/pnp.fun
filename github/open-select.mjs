@@ -11,7 +11,7 @@ import {withStudioBatchPacing} from './batch-studio-client.mjs';
 import {readEvidenceFile} from './evidence-file.mjs';
 import {walletIntake} from '../src/wallet-intake.mjs';
 import {openBuildPlan} from './open-build-plan.mjs';
-import {fetchVerifiedPreverifyArtifact,preverifyHoldProbe,preverifyPendingReader} from './preverify-cache.mjs';
+import {fetchVerifiedPreverifyArtifact,isolatedProofRejection,preverifyHoldProbe,preverifyPendingReader} from './preverify-cache.mjs';
 import {canonical,digest,message} from '../src/security.mjs';
 import {loadOpenProblem,validateOpenClaim,verifyOpenCheckout,withPolicyGrace} from '../src/open-research.mjs';
 import {isCanonicalAncestor,openClaimStillMergeable,pathsAbsentFromTree,readCommitTree,requiresUpToDateBranch,submissionSlugCandidatePaths} from '../src/canonical-ancestor.mjs';
@@ -802,14 +802,19 @@ const NO_BUILD={needs_lean:false,needs_ratchet:false};
  * no Docker image is needed. The worker re-verifies everything it relies on and
  * retries (rather than rejecting) if the cache disappears before it runs.
  */
-export async function selectedBuildPlan({github,problem,selected,readEvidence,
+export async function selectedBuildPlan({github,problem,selected,readEvidence,isolatedRejections=false,
  buildPlan=openBuildPlan,fetchPreverify=fetchVerifiedPreverifyArtifact}){
  if(!selected)return {needs_lean:true};
  try{
   const saved=await readEvidence(`reports/${selected.id}.json`);
   if(saved?.attestation||selected.recoveryOnly===true)return NO_BUILD;
   const pr=await github.pr(selected.claim.pr);
-  if(await fetchPreverify({github,problem,candidate:selected,authorId:pr?.user?.id}))return NO_BUILD;
+  const cached=await fetchPreverify({github,problem,candidate:selected,authorId:pr?.user?.id});
+  // A claim using the preceding policy still needs the ordinary grace checks.
+  if(isolatedRejections&&!saved&&!selected.retryHash&&selected.claim.policy===problem.policyHash&&
+     isolatedProofRejection(cached))
+   return {...NO_BUILD,isolatedRejection:true};
+  if(cached)return NO_BUILD;
  }catch{}
  return buildPlan({github,problem,candidate:selected});
 }

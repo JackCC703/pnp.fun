@@ -109,6 +109,11 @@ export async function verifyPreverifyEnvelope(envelope,{problem,candidate,author
  return {ok:false,code:r.code||undefined,error:r.error};
 }
 
+// Only an authenticated isolated proof rejection is independent of queued
+// claims. Dependency-audit holds and other diagnostics need normal processing.
+export const isolatedProofRejection=result=>result?.ok===false&&!result.code&&
+ /^Proof verifier rejected: Isolated verifier rejected:/.test(result.error);
+
 const REDIRECTS=new Set([301,302,303,307,308]);
 
 async function downloadArtifactZip({repository,artifactId,token,fetchImpl}){

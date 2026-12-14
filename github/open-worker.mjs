@@ -16,7 +16,7 @@ import {ratchetBeats} from '../src/ratchet.mjs';
 import {canonical,digest} from '../src/security.mjs';
 import {verifyOpenCheckout,withPolicyGrace} from '../src/open-research.mjs';
 import {legacyRegistrationFence,REGISTRATION_WAIT_MS,exactOpenReport,loadWorkflowOpenProblem,openIndexScope,openTrackScope,positiveId,botComment,readOpenClaimComment,requireClaimAuthor,selectOpenRecoveryClaim,releaseUnfinished,staleOpenRecoveryPR,openClaimLive,advancedBranchHint,slugCollisionHint,requestPages,MAX_OPEN_PR_PAGES} from './open-select.mjs';
-import {CanonicalMergeMismatch,isCanonicalAncestor,pathsCollide,requiresUpToDateBranch,submissionSlugCandidatePaths} from '../src/canonical-ancestor.mjs';
+import {CanonicalMergeMismatch,isCanonicalAncestor,openClaimStillMergeable,pathsCollide,requiresUpToDateBranch,submissionSlugCandidatePaths} from '../src/canonical-ancestor.mjs';
 import {requireOpenNative,verifyOpenAttestation} from './open-verify.mjs';
 import {claimFailureOutcome,expireStaleUnmergedClaim,retireUnexecutedRelease,releaseReason} from './claim-recovery.mjs';
 import {shortReceipt} from './receipt-form.mjs';
@@ -30,7 +30,7 @@ import {classifyOpenWorkerStatus} from '../scripts/open-agent.mjs';
 import {requiresSubmittedClaim} from '../src/hosted-lean.mjs';
 import {assertNoteAllowance,creditedIndexIds,loadCreditedRecords,selectRelatedContributions} from '../src/note-cap.mjs';
 import {openBuildPlan} from './open-build-plan.mjs';
-import {fetchVerifiedPreverifyArtifact} from './preverify-cache.mjs';
+import {fetchVerifiedPreverifyArtifact,isolatedProofRejection} from './preverify-cache.mjs';
 import {nativeRatchetConfig} from './open-verify.mjs';
 
 export {selectRelatedContributions};
@@ -683,6 +683,36 @@ async function serviceStep(stage,operation){
   }
   throw error;
  }
+}
+
+// A shared queue listing may identify a rejection but cannot authorize a
+// verification, registration, retry or recovery. No signing callback here.
+export async function recordIsolatedRejection({selected,candidate,problem,github,pr,report,savedReport,
+ intake,readIndex,verifyLedger,save,check,wait,fetchPreverify=fetchVerifiedPreverifyArtifact}){
+ const {id,commentId,claim}=candidate,d=problem.deployment;
+ if(d.protocolVersion!==6||github.repository!==d.repository||!selected||canonical(selected)!==canonical(candidate)||
+    candidate.recoveryOnly||candidate.retryHash||savedReport||!exactOpenReport(candidate,report,d)||
+    report.status!=='verifying'||canonical(report.transactions)!=='{}'||report.attestation||report.record||
+    claim.policy!==problem.policyHash)throw Error('Expected fresh isolated verifier rejection');
+ await verifyLedger();
+ const cached=await fetchPreverify({github,problem,candidate,authorId:pr.user.id});
+ if(!isolatedProofRejection(cached))throw Error('Isolated pre-verification result changed');
+ // Bypass both the discovery memo and the batch intake cache. The normal
+ // registration intent is durable in the claim report before any broadcast.
+ if(!await authorizeWalletWork({intake,candidate,report}))throw Error('Missing finalized wallet request');
+ const index=await readIndex(),inScope=openTrackScope(d);
+ if(!Array.isArray(index?.entries)||index.entries.some(e=>!e||typeof e.id!=='string'||
+    inScope(e)&&(e.id===id||e.commentId===commentId)))
+  throw Error('Cannot reject a claim with existing evidence');
+ const current=await github.bindAuthor(candidate.envelope,{commentId,createdAt:candidate.createdAt});
+ if(current.user?.id!==pr.user.id||current.state!=='open'||current.merged!==false||current.draft===true||
+    current.mergeable===false||current.head?.sha!==claim.head||current.base?.ref!==claim.branch||
+    !(await openClaimStillMergeable({github,claim,pr:current})).ok)throw Error('Isolated rejection target changed');
+ invalidateUnregisteredOpenReport(report);
+ // The terminal report can land before the index. Retry with this writer's
+ // saved blob SHA, since a new claim step would refuse the terminal report.
+ await recordOpenFailure({report,error:Error(cached.error),save:()=>recoverResearchOperation(save,{wait}),check});
+ return {id,commentId,status:report.status};
 }
 
 export async function prepareWalletWork({intake,candidate,report,requestedRetry,newReport,save,verifyLedger}){
@@ -1348,6 +1378,13 @@ async function main(){
  }
  const requestedRetry=rawRetryHash||undefined;
  if(requestedRetry&&!/^0x[a-f0-9]{64}$/.test(requestedRetry))throw Error('Invalid retry transaction hash');
+ if(Object.hasOwn(options,'isolatedRejection')){
+  if(!options.isolatedRejection||requestedRetry||options.pipeline!==true||options.expectPreverifyRejection!==true)
+   throw Error('Invalid rejection-only pipeline request');
+  return recordIsolatedRejection({selected:options.isolatedRejection,candidate,problem,github,pr,report,savedReport,
+   intake:walletIntake(problem,reader),readIndex:async()=>(await getFile('index.json'))?.data,
+   verifyLedger:()=>requireOpenNative(problem,reader),save,check});
+ }
  // Recheck at the signing boundary, including manually dispatched runs.
  // Know before the first save whether the tracker should describe a Lean stage.
  // openBuildPlan never throws and falls back to needs_lean:true on any doubt.

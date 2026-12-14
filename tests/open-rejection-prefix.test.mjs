@@ -1,0 +1,243 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {privateKeyToAccount} from 'viem/accounts';
+import {GitHub} from '../src/github.mjs';
+import {message,digest} from '../src/security.mjs';
+import {createDrainPreverifyCache,drainOpenClaimPipeline,drainClaimExecutor} from '../github/open-batch-drain.mjs';
+import {selectedBuildPlan,readOpenClaimComment} from '../github/open-select.mjs';
+import {recordIsolatedRejection,writeOpenReport} from '../github/open-worker.mjs';
+import {signPreverifyRejection,verifyPreverifyEnvelope} from '../github/preverify-cache.mjs';
+
+const repository='MuncleUscles/verified-ethereum',policy='b'.repeat(64),base='a'.repeat(40);
+const verifierKey='0x'+'1'.repeat(64),signer=privateKeyToAccount('0x'+'2'.repeat(64));
+const deployment={protocolVersion:6,problem:'verified-ethereum',chainId:61999,repository,branch:'research',
+ contract:'0x'+'3'.repeat(40),origin:'https://pnp.fun',verifier:privateKeyToAccount(verifierKey).address};
+const problem={deployment,policyHash:policy,descriptor:{protocol:{commit:'d'.repeat(40)}}};
+const error='Proof verifier rejected: Isolated verifier rejected: invalid proof';
+const rejection={ok:false,error};
+const scope={repository,chainId:61999,contract:deployment.contract};
+
+async function queue(){
+ const prs=[],nodes=[],comments=[],events=[],calls=[],index={entries:[]},reports=new Map();
+ const state={scans:0,clock:0,barrier:0};
+ for(let pr=1;pr<=6;pr++){
+  const createdAt=new Date(Date.UTC(2026,1,1,0,0,pr)).toISOString();
+  const claim={...scope,version:4,domain:deployment.origin,problem:deployment.problem,branch:'research',pr,base,policy,
+   head:digest('pr'+pr).slice(0,40),submission_path:'research/submissions/sample-'+pr+'.json',
+   submission_hash:digest('input'+pr),wallet:signer.address,nonce:'1'.repeat(32),
+   expires:Date.parse(createdAt)+300_000,protocol_commit:problem.descriptor.protocol.commit};
+  const envelope={claim,signature:await signer.signMessage({message:message(claim)})};
+  const body=['Open-Mathematics-Claim: '+digest(claim),'\x60\x60\x60json',JSON.stringify(envelope),'\x60\x60\x60'].join('\n');
+  const author={__typename:'User',databaseId:pr};
+  comments.push({id:pr,user:{id:pr},body,created_at:createdAt,updated_at:createdAt,
+   issue_url:'https://api.github.com/repos/'+repository+'/issues/'+pr});
+  nodes.push({databaseId:pr,number:pr,author,createdAt,state:'OPEN',isDraft:false,baseRefName:'research',
+   baseRefOid:base,headRefOid:claim.head,mergeable:'MERGEABLE',comments:{pageInfo:{hasNextPage:false},
+    nodes:[{author,databaseId:pr,createdAt,updatedAt:createdAt,body}]}});
+  prs.push({number:pr,state:'open',merged:false,draft:false,mergeable:true,user:{id:pr},
+   head:{sha:claim.head},base:{ref:'research',sha:base,repo:{full_name:repository}}});
+ }
+ const github={repository,token:true,branchHead:async()=>base,pr:async n=>prs[n-1],
+  bindAuthor:GitHub.prototype.bindAuthor,request:async path=>comments[Number(path.split('/').at(-1))-1],
+  graphql:async()=>{
+   state.scans++;
+   return {repository:{pullRequests:{nodes:structuredClone(nodes),pageInfo:{hasNextPage:false}}}};
+  }};
+ const intake={contract:'0x'+'5'.repeat(40),has:async()=>true};
+ const options={github,problem,intake,maxClaims:4,jobStartMs:0,budgetMs:3600_000,now:()=>state.clock,
+  wait:async ms=>{state.clock+=ms;},strictBranch:async()=>false,log:{log(){},warn(){}},
+  readEvidence:async file=>file==='index.json'?structuredClone(index):reports.get(file)??null,
+  planBuild:args=>selectedBuildPlan({...args,fetchPreverify:async({candidate})=>{
+   calls.push(candidate.commentId);
+   return candidate.commentId===state.barrier?{ok:true}:rejection;
+  }}),
+  async executeClaim({candidate,commentId,isolatedRejection,expectPreverifyRejection}){
+   if(!candidate){index.entries=[];events.push('due');return;}
+   if(isolatedRejection){
+    assert.deepEqual(candidate,isolatedRejection);
+    assert.equal(expectPreverifyRejection,true);
+    events.push('invalid:'+commentId);
+    state.clock+=1000;
+    return {id:candidate.id,commentId,status:'invalid'};
+   }
+   events.push('regular:'+commentId);
+  }};
+ return {state,options,comments,prs,events,calls,nodes,index,reports,
+  run:extra=>drainOpenClaimPipeline({...options,...extra})};
+}
+
+for(const readAhead of [false,true])test('one listing for four signed failures, no preload, read-ahead '+readAhead,async()=>{
+ const q=await queue();
+ const result=await q.run({readAhead,executeClaim:async request=>{
+  assert.equal(q.calls.length,q.events.length+1);
+  return q.options.executeClaim(request);
+ }});
+ assert.equal(result.stopReason,'batch-limit');
+ assert.deepEqual(q.events,['invalid:1','invalid:2','invalid:3','invalid:4']);
+ assert.equal(q.state.scans,1);
+});
+
+test('a prefix is capped at four and a potential pass requires a fresh FIFO listing',async()=>{
+ const a=await queue();
+ await a.run({maxClaims:5});
+ assert.equal(a.state.scans,2);
+ const q=await queue();
+ q.state.barrier=2;
+ await q.run({maxClaims:2,executeClaim:async request=>{
+  if(request.commentId===1){
+   // An older request appears before the next admission.
+   q.nodes[2].createdAt='2026-01-01T00:00:00.000Z';
+  }
+  return q.options.executeClaim(request);
+ }});
+ assert.deepEqual(q.calls,[1,2,3]);
+ assert.deepEqual(q.events,['invalid:1','invalid:3']);
+ assert.equal(q.state.scans,2);
+});
+
+test('a due settlement preempts the reused selection, including time spent scanning',async()=>{
+ const q=await queue(),entry={...scope,id:'prior',commentId:50,needsResume:true,status:'provisional'};
+ q.index.entries.push(entry);
+ q.reports.set('reports/prior.json',{...entry,record:{deadline:1}});
+ await q.run({maxClaims:2,planBuild:async args=>{
+  if(args.selected.commentId===2)q.state.clock=3000;
+  return q.options.planBuild(args);
+ }});
+ assert.deepEqual(q.events,['invalid:1','due','invalid:2']);
+ assert.equal(q.state.scans,2);
+});
+
+test('a later admission cannot reuse a rejection listing, even when the pass was not visible before',async()=>{
+ const q=await queue();
+ q.state.barrier=2;
+ await q.run({maxClaims:2});
+ assert.deepEqual(q.events,['invalid:1','regular:2']);
+ assert.equal(q.state.scans,2);
+ const slow=await queue();
+ await slow.run({maxClaims:2,executeClaim:async request=>{
+  slow.state.clock+=60_000;
+  return slow.options.executeClaim(request);
+ }});
+ assert.equal(slow.state.scans,2);
+});
+
+test('a low GitHub budget during a prefix discards the selection until the reset',async()=>{
+ const q=await queue();
+ let limited=false;
+ q.options.github.coreQuota=()=>limited&&q.state.clock<5000?
+  {resource:'core',remaining:1,limit:1000,reset:5}:null;
+ await q.run({maxClaims:2,longRun:true,planBuild:async args=>{
+  if(args.selected.commentId===2)limited=true;
+  return q.options.planBuild(args);
+ }});
+ assert.deepEqual(q.events,['invalid:1','invalid:2']);
+ assert.equal(q.state.scans,2);
+ assert.ok(q.state.clock>=7000);
+});
+
+test('changed rejections stop intake, and budget lost during selection prevents another start',async()=>{
+ const q=await queue();
+ const result=await q.run({executeClaim:args=>args.commentId===2?{status:'deferred'}:q.options.executeClaim(args)});
+ assert.equal(result.stopReason,'rejection-changed');
+ assert.deepEqual(q.events,['invalid:1']);
+ const b=await queue();
+ const spent=await b.run({planBuild:async args=>{
+  if(args.selected.commentId===2)b.state.clock=3500_000;
+  return b.options.planBuild(args);
+ }});
+ assert.equal(spent.stopReason,'time-budget');
+ assert.deepEqual(b.events,['invalid:1']);
+});
+
+async function worker(){
+ const q=await queue(),candidate=await readOpenClaimComment({comment:q.comments[0],problem,commentId:1});
+ const {id,commentId,createdAt,claim,envelope}=candidate,pr=q.prs[0],writes=[];
+ const report={...scope,id,commentId,commentCreatedAt:createdAt,pr:1,head:claim.head,base,claim:envelope,
+  transactions:{},status:'verifying'};
+ const signed=await signPreverifyRejection({verifierKey,problem,candidate,authorId:pr.user.id,error});
+ const options={problem,github:q.options.github,candidate,selected:structuredClone(candidate),report,pr,
+  verifyLedger:async()=>{},intake:q.options.intake,readIndex:async()=>q.index,
+  fetchPreverify:args=>verifyPreverifyEnvelope({id,version:1,ok:false,...signed},args),
+  save:async()=>writes.push('report'),check:async(name,conclusion)=>writes.push([name,conclusion])};
+ return {q,options,writes,run:()=>recordIsolatedRejection(options)};
+}
+
+test('the executor forwards the isolated request and publishes only the freshly bound signed failure',async()=>{
+ const {options,writes,run}=await worker();
+ await drainClaimExecutor({problem,pipeline:true},async args=>assert.deepEqual(args.isolatedRejection,options.candidate))
+  ({commentId:1,isolatedRejection:options.selected,expectPreverifyRejection:true});
+ assert.deepEqual(await run(),{id:options.candidate.id,commentId:1,status:'invalid'});
+ assert.deepEqual(writes,['report',['open-mathematics/evidence','failure']]);
+ assert.equal(options.report.walletIntake.submitted,true);
+ assert.deepEqual(options.report.transactions,{});
+});
+
+test('a transient index failure retries publication without re-entering the now-terminal claim',async()=>{
+ const {options,run,writes}=await worker(),{candidate,report}=options;
+ const {id,claim,commentId}=candidate,files=new Map(),delays=[];
+ let attempts=0,verified=0;
+ const verify=options.fetchPreverify;
+ options.fetchPreverify=args=>{verified++;return verify(args);};
+ options.wait=async ms=>delays.push(ms);
+ options.save=()=>writeOpenReport({report,problem,claim,id,commentId,
+  getFile:async path=>files.get(path),
+  putFile:async(path,data)=>{
+   if(path==='index.json'&&++attempts===1){
+    assert.equal(files.get('reports/'+id+'.json').data.status,'invalid');
+    throw Error('GitHub 503');
+   }
+   files.set(path,{data:structuredClone(data)});
+  }});
+ assert.equal((await run()).status,'invalid');
+ assert.equal(verified,1);
+ assert.equal(attempts,2);
+ assert.deepEqual(delays,[15000]);
+ const {entries}=files.get('index.json').data;
+ assert.equal(entries.length,1);
+ assert.equal(entries[0].id,id);
+ assert.equal(entries[0].status,'invalid');
+ assert.deepEqual(writes,[['open-mathematics/evidence','failure']]);
+});
+
+test('a signed rejection is cached only for its exact comment and timestamp',async()=>{
+ const {options}=await worker(),{candidate,github}=options;
+ let reads=0;
+ const fetchPreverify=createDrainPreverifyCache(args=>{reads++;return options.fetchPreverify(args);});
+ const plan=selected=>selectedBuildPlan({github,problem,selected,isolatedRejections:true,fetchPreverify,
+  readEvidence:async()=>null,buildPlan:async()=>({needs_lean:true})});
+ assert.equal((await plan(candidate)).isolatedRejection,true);
+ assert.equal((await plan(structuredClone(candidate))).isolatedRejection,true);
+ assert.equal(reads,1);
+ const repost={...candidate,commentId:candidate.commentId+10};
+ assert.deepEqual(await plan(repost),{needs_lean:true});
+ assert.deepEqual(await plan({...candidate,createdAt:'2026-02-01T00:00:02.000Z'}),{needs_lean:true});
+ assert.deepEqual(await plan(repost),{needs_lean:true});
+ assert.equal(reads,4);
+});
+
+test('changed signature, head, funding, registration, audit holds and passes never write a rejection',async()=>{
+ for(const change of [
+  f=>{f.q.comments[0].updated_at='edited';},
+  f=>{f.options.pr.head.sha='9'.repeat(40);},
+  f=>{f.options.intake.has=async()=>false;},
+  f=>{f.options.savedReport={transactions:{register:{}}};},
+  f=>{f.q.index.entries.push({...scope,id:f.options.candidate.id,commentId:1,status:'submitted'});},
+  f=>{f.options.report.transactions.register={intent:{}};},
+  f=>{f.options.selected.commentId=2;},
+  ...[null,{ok:true},{...rejection,code:'DEPENDENCY_AUDIT_LIMIT'},{ok:false,error:'Other rejection'}]
+   .map(value=>f=>{f.options.fetchPreverify=async()=>value;}),
+ ]){
+  const f=await worker();
+  change(f);
+  await assert.rejects(f.run());
+  assert.deepEqual(f.writes,[]);
+ }
+});
+
+test('a signed failure from a preceding policy stays on the ordinary path',async()=>{
+ const {options}=await worker();
+ const result=await selectedBuildPlan({github:options.github,selected:options.candidate,
+  problem:{...problem,gracePolicy:policy,policyHash:'7'.repeat(64)},isolatedRejections:true,
+  readEvidence:async()=>null,fetchPreverify:async()=>rejection});
+ assert.deepEqual(result,{needs_lean:false,needs_ratchet:false});
+});
