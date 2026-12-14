@@ -1234,7 +1234,7 @@ async function main(){
   selectFirst:selectQueued,preferVerified,
   // Require the same absence of unresolved registration or settlement
   // work that a deployment handoff requires, including partial saves.
-  fresh:(item,until)=>item.claim.policy===problem.policyHash&&clearEvidence({problem,selected:item,
+  fresh:(item,until)=>item.claim.policy===problem.policyHash&&clearEvidence({problem,selected:item,allowAuditHold:true,
    readEvidence:file=>{
     if(Date.now()>=until)throw Error('Primary look-behind time limit');
     return readEvidence(file);

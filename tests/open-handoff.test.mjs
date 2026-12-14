@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {deploymentCatchup,deploymentSuccessor} from '../github/open-handoff.mjs';
+import {clearEvidence,deploymentCatchup,deploymentSuccessor} from '../github/open-handoff.mjs';
 import {selectReadyClaim} from '../github/open-select.mjs';
 import {sha256} from '../src/problem.mjs';
 import {gitBlobSha} from '../github/evidence-file.mjs';
@@ -173,4 +173,25 @@ test('handoff precedes the first verifier wait and never takes a fallback or pin
  assert.equal(fallback.selected,f.selected);
  f.gate.steps=[];
  assert.deepEqual((await selectReadyClaim(normal)).plan,{needs_lean:true});
+});
+
+test('only the cold selector can pass a separate dependency audit with a confirmed empty journal',async t=>{
+ const f=fixture(t);
+ const entry={...scope,id:'pr-70-111111111111-222222222222',pr:70,commentId:10,status:'dependency-audit-pending',needsResume:false};
+ f.index.entries.push(entry);
+ const path='reports/'+entry.id+'.json';
+ const allow=()=>clearEvidence({...f.args,allowAuditHold:true});
+ assert.equal(await allow(),false);
+ const report={...entry,transactions:{}};
+ f.files.set(path,report);
+ assert.equal(await allow(),true);
+ assert.equal(await f.check(),undefined);
+ for(const patch of [{transactions:{register:{intent:'sent'}}},{record:{}},{attestation:{}},{operatorStop:true},
+  {temporaryFailure:true},{blockedConsensus:true},{status:'verifying'},{pr:88},{evidenceJSON:'{}'},{registrationPendingSince:createdAt}]){
+  f.files.set(path,{...report,...patch});
+  assert.equal(await allow(),false,JSON.stringify(patch));
+ }
+ f.files.set(path,report);
+ entry.needsResume=true;
+ assert.equal(await allow(),false);
 });
