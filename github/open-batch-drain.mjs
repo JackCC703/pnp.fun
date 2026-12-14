@@ -15,6 +15,8 @@ import {pathsCollide,requiresUpToDateBranch,submissionSlugCandidatePaths} from '
 import {PREVERIFY_RUN_MAX_AGE_MS,fetchVerifiedPreverifyArtifact,preverifyArtifactName,preverifyHoldProbe,preverifyPendingReader,preverifyStartedName} from './preverify-cache.mjs';
 import {clientFor,sleep} from './runtime.mjs';
 import {withStudioBatchPacing} from './batch-studio-client.mjs';
+import {trackConfigChanged} from './open-handoff.mjs';
+export {trackConfigChanged};
 import {studioRpcUsage} from './studio-rpc-usage.mjs';
 import {readAheadEnabled,readOnlyQueueGitHub,stepReadMemo} from './open-read-ahead.mjs';
 
@@ -1003,21 +1005,6 @@ export async function sweepCanTakeClaim({github,selected,readEvidence,env=proces
   if(!known||known.verified.has(selected.id))return false;
   if(known.attempted.has(selected.id))return known.running?.has(selected.id)?'running':false;
   return true;
- }catch{return false;}
-}
-
-/**
- * True once the track's configuration folder (`.open-math`: the pin, the policy, the
- * deployment, the wallet intake) on `branch` is no longer the tree `tree` this job read.
- * One request for the branch's root tree. Anything unreadable is false.
- */
-export async function trackConfigChanged({github,branch,tree}){
- if(typeof tree!=='string'||!/^[0-9a-f]{40}$/.test(tree)||typeof branch!=='string'||!branch)return false;
- try{
-  const listed=await github.request(`/git/trees/${encodeURIComponent(branch)}`);
-  if(!Array.isArray(listed?.tree))return false;
-  const current=listed.tree.find(entry=>entry?.path==='.open-math'&&entry.type==='tree')?.sha;
-  return typeof current==='string'&&/^[0-9a-f]{40}$/.test(current)&&current!==tree;
  }catch{return false;}
 }
 

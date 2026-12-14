@@ -60,6 +60,25 @@ const blocked=entry=>['invalid','expired','rejected','credited','dependency-audi
 const openOnClaim=(pr,claim,branch)=>pr?.state==='open'&&pr.merged===false&&pr.draft!==true&&pr.mergeable!==false&&
  pr.base?.ref===branch&&pr.head?.sha===claim.head;
 
+// Cost hint only, mirroring openSubmissionBlobs. A claim can pass the ancestor
+// window and still name a different base from its contribution's actual parent.
+// Only skip an exact, unambiguous mismatch. The executor still owns the claim.
+async function wrongParent(github,{claim,id},log=console){
+ if(!requiresSubmittedClaim(claim.repository))return false;
+ let head;
+ try{head=await github.commit(claim.head);}
+ catch(error){
+  if(error?.code==='GITHUB_RATE_LIMIT')throw error;
+  log.warn?.(`Pre-verification: could not read the signed head for ${id}; keeping the full verifier checks.`);
+  return false;
+ }
+ if(head?.sha!==claim.head||!Array.isArray(head.parents)||
+    !head.parents.every(p=>typeof p?.sha==='string'&&/^[a-f0-9]{40}$/.test(p.sha)))return false;
+ if(head.parents.length===1&&head.parents[0].sha===claim.base)return false;
+ log.log(`Pre-verification: skipping ${id}; the signed base is not the sole parent of the signed head. No result cached.`);
+ return true;
+}
+
 /** The exact PR comment, bound to its PR author and still on its signed head. */
 async function readCandidate({github,problem,comment,commentId}){
  const d=problem.deployment,prefix=`https://api.github.com/repos/${d.repository}/issues/`;
@@ -85,7 +104,8 @@ async function readCandidate({github,problem,comment,commentId}){
  * The cost is bounded: the queue listing, one artifact page per 100 artifacts, one run
  * list, at most MAX_SWEEP_COMMENT_READS comment reads and MAX_SWEEP_RETRY_CHECKS
  * retry probes, then at most
- * MAX_SWEEP_FUNDING_CHECKS Studio reads, three or four reads for each funded claim and
+ * MAX_SWEEP_FUNDING_CHECKS Studio reads, up to one extra commit read per otherwise
+ * eligible funded claim in addition to the usual three or four reads, and
  * the confirmation of the one taken. When more unverified claims wait than one tick may
  * ask about, the window over them starts one step further each tick, so claims that
  * were signed and never funded cannot hold the head of the line.
@@ -144,6 +164,7 @@ export async function sweepPreverifyCandidate({github,problem,entries,readEviden
   canonicalHead??=await github.branchHead(d.branch);
   if(!(await mergeable({github,claim:parsed.claim,pr,canonicalHead})).ok){leave('the worker would not select it');continue;}
   if(!await needsPreverify({github,problem,candidate:parsed,authorId:pr.user.id,entries,readEvidence})){leave('already attested or verified');continue;}
+  if(await wrongParent(github,parsed,log)){leave('signed base is not the sole parent');continue;}
   if(retrying)log.log(`Sweep: retrying failed verification for ${parsed.id} (claim comment ${parsed.commentId}).`);
   else log.log(`Sweep: taking ${parsed.id} (claim comment ${parsed.commentId}), one of ${waiting.length} unverified claims.`);
   // Carry only the remaining identifiers from this slot's bounded FIFO
@@ -217,6 +238,7 @@ export async function resolvePreverifyCandidate({github,problem,env=process.env,
     const pending=preverifyPendingReader({github,ignoreIssueComments:true});
     if(await pending(candidate))return null;
    }
+   if(await wrongParent(github,candidate))return null;
   }
   return {candidate,authorId:pr.user.id};
  }
@@ -297,6 +319,7 @@ async function warmSweep({env,github,problem,readEvidence,intake,now,
    if(page?.total_count!==0||!Array.isArray(page.artifacts)||page.artifacts.length){clear=false;break;}
   }
   if(!clear)continue;
+  if(await wrongParent(github,candidate))continue;
   return {candidate,authorId:pr.user.id,sweep:true,next:hints.slice(i+1).filter(row=>row.id!==id)};
  }
  return null;

@@ -8,6 +8,7 @@ import {recoverMessageAddress} from 'viem';
 import {GitHub} from '../src/github.mjs';
 import {clientFor,read} from './runtime.mjs';
 import {withStudioBatchPacing} from './batch-studio-client.mjs';
+import {deploymentCatchup,deploymentSuccessor} from './open-handoff.mjs';
 import {readEvidenceFile} from './evidence-file.mjs';
 import {walletIntake} from '../src/wallet-intake.mjs';
 import {openBuildPlan} from './open-build-plan.mjs';
@@ -925,7 +926,7 @@ export const preverifyWaitEnabled=(env=process.env)=>!/^(0|false|off)$/i.test(St
  * poll: true while the claim should stay held. `stale(claim)` is true once the claim
  * can no longer be processed (its pull request moved or closed).
  */
-export async function selectReadyClaim({selectFirst,scan,plan,pending,awaiting=async()=>false,stale=async()=>false,
+export async function selectReadyClaim({selectFirst,scan,plan,pending,handoff,awaiting=async()=>false,stale=async()=>false,
  wait=delay,now=Date.now,capMs=PREVERIFY_WAIT_CAP_MS,pollMs=PREVERIFY_POLL_MS,log=console}){
  const started=now();
  // The run list is read before the plan: a run that ends in between has already
@@ -937,6 +938,12 @@ export async function selectReadyClaim({selectFirst,scan,plan,pending,awaiting=a
  const done=(item,extra={})=>({...item,waitedMs:now()-started,...extra});
  const dropped=new Set();
  let round=await selectFirst();
+ // Check only the freshly selected trigger, before waiting for a verifier
+ // or building under the lock. A fallback may be a recovery and always runs.
+ if(handoff&&round.selected&&!round.fallback){
+  const successor=await handoff(round.selected);
+  if(successor)return done({successor,commentId:round.selected.commentId});
+ }
  for(let restart=0;;restart++){
   const {selected,fallback}=round;
   if(!selected)return done({selected,fallback,plan:await plan(selected)});
@@ -1082,6 +1089,14 @@ async function main(){
   return;
  }
  if(gate&&process.env.GITHUB_EVENT_NAME!=='issue_comment'){
+  if(process.env.GITHUB_EVENT_NAME==='workflow_dispatch'){
+   try{
+    if(deploymentCatchup(JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH,'utf8')))){
+     verifyOpenCheckout(loadWorkflowOpenProblem(process.env),PROTOCOL_ROOT);
+     fs.appendFileSync(process.env.GITHUB_OUTPUT,'deployment_catchup=true\n');
+    }
+   }catch{/* An unconfirmed dispatch still queues normally. */}
+  }
   fs.appendFileSync(process.env.GITHUB_OUTPUT,'work=true\n');
   console.log('Gate: this trigger always queues for the executor.');
   return;
@@ -1120,8 +1135,10 @@ async function main(){
  const pending=preverifyWaitEnabled(process.env)?preverifyPendingReader({github}):async()=>false;
  // Scans behind a held claim share what earlier scans ruled out.
  const skipCommentIds=new Set(),skipResumableIds=new Set();
- const {selected,fallback,plan,passed,preceded}=await selectReadyClaim({
+ const {selected,fallback,plan,passed,preceded,successor,commentId}=await selectReadyClaim({
   selectFirst:selectQueued,
+  handoff:selected=>deploymentSuccessor({github,problem,event,selected,env:process.env,readEvidence,
+   maxPulls:openQueuePageLimit(github.repository)*PAGE_SIZE}),
   scan:(excludeCommentIds,listPulls=primaryListing)=>selectOpenClaim({github,problem,eventName:'schedule',event:{},readEvidence,intake,pollIntake:false,listPulls,
    excludeCommentIds,skipCommentIds,skipResumableIds}),
   plan:candidate=>selectedBuildPlan({github,problem,selected:candidate,readEvidence}),
@@ -1132,6 +1149,11 @@ async function main(){
    catch{return false;}
   },
  });
+ if(successor){
+  fs.appendFileSync(process.env.GITHUB_OUTPUT,'handoff=true\ncomment_id=\nneeds_lean=false\nneeds_ratchet=false\n');
+  console.log(`Configuration changed. Leaving fresh claim comment ${commentId} in the queue for pending deployment catch-up ${successor}.`);
+  return;
+ }
  if(preceded)console.log(`Taking the earlier-signed queue head before claim comment ${preceded}.`);
  else if(fallback&&selected&&!passed)console.log('Continuing with the queue after checking the triggering claim.');
  fs.appendFileSync(process.env.GITHUB_OUTPUT,`comment_id=${selected?.commentId||''}\nretry_hash=${selected?.retryHash||''}\nneeds_lean=${plan.needs_lean===false?'false':'true'}\nneeds_ratchet=${plan.needs_ratchet===true?'true':'false'}\n`);

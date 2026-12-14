@@ -552,7 +552,7 @@ test('trigger classification distinguishes pinned comment/recovery runs from unp
   const research=fs.readFileSync(path.join(dir,'.github/workflows/research.yml'),'utf8');
   // The drain uses Actions' implicit success() condition. A deferred primary returns 0.
   assert.match(research,/if: steps.claim.outputs.comment_id != ''\n        timeout-minutes: (75|90)\n        run: node github\/open-worker\.mjs/);
-  assert.match(research,/- name: Batch-drain pre-verified claims\n        run: node github\/open-batch-drain\.mjs\n        env:\n          PRIMARY_COMMENT_ID: \$\{\{ steps\.claim\.outputs\.comment_id \}\}/);
+  assert.match(research,/- name: Batch-drain pre-verified claims\n        if: steps\.claim\.outputs\.handoff != 'true'\n        run: node github\/open-batch-drain\.mjs\n        env:\n          PRIMARY_COMMENT_ID: \$\{\{ steps\.claim\.outputs\.comment_id \}\}/);
   assert.match(research,/run: node github\/open-batch-drain\.mjs\n        env:\n(?:          [^\n]+\n)+          STUDIO_API_KEY: \$\{\{ secrets\.STUDIO_API_KEY \}\}/);
  }
 });
