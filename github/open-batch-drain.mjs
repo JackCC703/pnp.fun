@@ -1070,9 +1070,13 @@ export async function drainOpenClaimPipeline({
     const parallel=writer&&!resuming&&keys?.known&&keys.proof&&keys.wallet&&keys.author&&
      !selected.retryHash&&!selected.recoveryOnly&&!choice.discovery&&!keys.savedStatus&&
      !rejectedStarts.has(selected.commentId)&&!running.has(selected.id);
+    // The isolated failure path rechecks the exact signed result, has
+    // no transaction callback and uses the same evidence writer. Do not
+    // drain the outstanding reviews just to close a different PR.
+    const isolated=choice.discovery&&!flight.some(f=>f.id===selected.id||f.pr===selected.claim.pr);
     // Retries, stale claims, unauthenticated misses, notes and recovery
     // can take other ledger paths. Always run those in isolation.
-    if(running.size&&!parallel){
+    if(running.size&&!parallel&&!isolated){
      await waitForProgress(pending);
      lastScanAt=-Infinity;
      continue;
