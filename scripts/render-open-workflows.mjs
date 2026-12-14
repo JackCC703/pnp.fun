@@ -1,3 +1,4 @@
+import {intakeChecks,intakeSettings} from '../src/formal-intake.mjs';
 // Generate literal, reviewed cross-repository pins. Never select a PR ref.
 import {DEPLOYMENT_GATE} from '../github/open-handoff.mjs';
 import {requiresSubmittedClaim} from '../src/hosted-lean.mjs';
@@ -23,6 +24,9 @@ const v8=policy.version===8;
 const ratchetEnv=`\n        env:\n          RATCHET_V1_IMAGE: \${{ vars.RATCHET_V1_IMAGE || '' }}`;
 // Ratchet-only Policy v8 tracks never build Lean, so they get no Lean-only steps.
 const ratchetOnly=v8&&policy.checker==='equivalence-ratchet-v1';
+const intakeEnv=[...intakeChecks.map(check=>'OPEN_INTAKE_'+check.toUpperCase()),...intakeSettings].map(name=>{
+ return `      ${name}: \${{ vars.${name} || '' }}`;
+}).join('\n');
 const leanV7=v7&&!ratchetOnly;
 const claimFirst=requiresSubmittedClaim(descriptor.repository);
 // Both funded paths use the same guarded image setup. Preflight, readiness
@@ -136,6 +140,7 @@ ${executorConcurrency}
         working-directory: protocol
     env:
       OPEN_MATH_PROBLEM_DIR: \${{ github.workspace }}/problem
+${intakeEnv}
       # Passed only when it is one of the budgets the timeout above knows.
       OPEN_WORKER_BUDGET_MINUTES: \${{ contains(fromJSON('${JSON.stringify(WORKER_BUDGETS)}'), vars.OPEN_WORKER_BUDGET_MINUTES) && vars.OPEN_WORKER_BUDGET_MINUTES || '' }}
       OPEN_PREVERIFY_SWEEP: \${{ vars.OPEN_PREVERIFY_SWEEP || '' }}
@@ -317,6 +322,7 @@ jobs:
     env:
       OPEN_MATH_PROBLEM_DIR: \${{ github.workspace }}/problem
       OPEN_MATH_VERIFIER_DIR: \${{ github.workspace }}/protocol
+${intakeEnv}
     steps:
 ${checkouts}      - name: ${claimFirst?'Check PR format and static diagnostics':'Validate PR, rate limit, and artifact inputs before starting Docker'}
         id: prepare
@@ -461,6 +467,7 @@ jobs:
     env:
       OPEN_MATH_PROBLEM_DIR: \${{ github.workspace }}/problem
       OPEN_MATH_VERIFIER_DIR: \${{ github.workspace }}/protocol
+${intakeEnv}
     steps:
 ${sweepClock}${checkouts}      - name: Select a funded claim for pre-verification
         id: prepare

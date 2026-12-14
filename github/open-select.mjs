@@ -1,3 +1,4 @@
+import {cooldownUntil} from '../src/formal-intake.mjs';
 // Select one eligible signed comment using reviewed problem data. The worker
 // and verifier independently enforce the submission, receipt and merge gates.
 import fs from 'node:fs';
@@ -506,6 +507,10 @@ export async function selectOpenClaim({github,problem,event={},eventName,readEvi
   }
   // Only the checked PR supplies this identity. The map belongs to the
   // current selection and is never part of a candidate or executor call.
+  if(!report&&[6,7].includes(problem.policy?.version)){
+   const until=cooldownUntil(entries,item.claim.wallet);
+   if(until)console.log(`Intake cooldown (report only): would delay ${item.id} until ${until}.`);
+  }
   if(positiveId(pr.user?.id))selectedAuthors?.set(item,pr.user.id);
   return item;
  }

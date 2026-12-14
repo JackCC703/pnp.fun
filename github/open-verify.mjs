@@ -1,5 +1,7 @@
 // Resolve immutable GitHub inputs before sending one bounded artifact bundle
 // to the pinned verifier. Contributor files are data and never host scripts.
+import {assessIntake,intakeMode,probeEnabled,staticIntake} from '../src/formal-intake.mjs';
+import {readIntakeRows} from './intake-index.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -456,7 +458,33 @@ export function openVerifierFailure({stdout,stderr}){
  return stderr?.slice(-2800)||'proof check did not finish';
 }
 
-function runFormal({problem,claim,artifactBytes,artifactText,submission,dependencies}){
+export async function finishFormalIntake({github,problem,submission,result,staticCheck,readCredited,env=process.env}){
+ let index=null;
+ if(probeEnabled(env)){
+  try{
+   index=await readIntakeRows(github,problem.deployment.contract);
+   const match=index.find(row=>row.statement_hash===result.statement_hash);
+   if(match&&intakeMode('duplicate',env)==='enforce'){
+    // An index entry locates a possible match. Only a finalized credited
+    // native record authorizes a duplicate rejection.
+    const record=await readCredited(match.id),e=record?.evidence;
+    if(record?.status!=='credited'||e?.id!==match.id||e.evidence_kind!=='formal'||
+       e.statement_hash!==result.statement_hash||e.repository!==problem.deployment.repository||
+       !sameAddress(e.contract,problem.deployment.contract))index=null;
+   }
+  }
+  // A missed index is reported in the result. A warning on stderr would
+  // hide a subsequent rule rejection from the worker's prefix check.
+  catch{index=null;}
+ }
+ const intake=assessIntake({env,config:problem.descriptor.intake,milestones:problem.policy.milestones,
+  kind:submission.kind,statementHash:result.statement_hash,probe:result.intake_probe,index,staticCheck});
+ delete result.intake_probe;
+ if(intake)result.intake=intake;
+ return result;
+}
+
+function runFormal({problem,claim,artifactBytes,artifactText,submission,dependencies,staticCheck}){
  const image=process.env.TRUSTED_LEAN_IMAGE;
  const imageRe=problem.policy.version>=7?IMAGE_V7:IMAGE_V6;
  ensure(typeof image==='string'&&imageRe.test(image)&&(!problem.policy.image||image===problem.policy.image),'Pinned Lean image ID required');
@@ -468,9 +496,10 @@ function runFormal({problem,claim,artifactBytes,artifactText,submission,dependen
   const args=['scripts/verify_open.py',candidate,'--policy',path.join(problem.root,problem.descriptor.policy.path),
    '--policy-hash',problem.policyHash,'--dependencies',manifest,'--head',claim.head,'--base',claim.base,
    '--protocol-commit',claim.protocol_commit,'--repository',claim.repository];
-  const run=spawnSync('python3',args,{cwd:PROTOCOL_ROOT,encoding:'utf8',timeout:problem.policy.version>=7?2460000:problem.policy.version>=6?1200000:90000,maxBuffer:MAX_VERIFIER_OUTPUT,
-   env:{PATH:process.env.PATH,TRUSTED_LEAN_IMAGE:image}});
-  if(run.status!==0)throw Error('Isolated verifier rejected: '+openVerifierFailure(run));
+  const run=spawnSync('python3',args,{cwd:PROTOCOL_ROOT,encoding:'utf8',timeout:problem.policy.version>=7?2460000:problem.policy.version>=6?1200000:90000,maxBuffer:MAX_VERIFIER_OUTPUT+(probeEnabled(process.env)?32768:0),
+   env:{PATH:process.env.PATH,TRUSTED_LEAN_IMAGE:image,OPEN_INTAKE_TRIVIAL:intakeMode('trivial'),
+    OPEN_INTAKE_PROBE_SECONDS:process.env.OPEN_INTAKE_PROBE_SECONDS,OPEN_RUN_INTAKE_PROBE:probeEnabled(process.env)?'1':'0'}});
+  if(run.status!==0)throw Error('Isolated verifier rejected: '+openVerifierFailure(run)+(staticCheck?.message?' Intake: '+staticCheck.message:''));
   const result=validateOpenResult(JSON.parse(run.stdout),{
    problem,claim,artifactText,submission,direct:dependencies.direct,closure:dependencies.artifacts,
   });
@@ -582,6 +611,8 @@ async function main(){
  await requireOpenPathsAbsent({github,claim,canonicalHead,artifactPath:submission.evidence.artifact_path});
  const kind=submission.evidence.kind;
  const artifactText=validateOpenArtifactBytes(artifactBytes,kind,{policyVersion:problem.policy.version,ethlibLint:policyEthlibLint(problem.policy)});
+ const formalV2=kind==='formal'&&[6,7].includes(problem.policy.version)&&JSON.parse(artifactText).version===2;
+ const staticCheck=formalV2?staticIntake(JSON.parse(artifactText)):undefined;
  const dependencies=await resolveOpenDependencies({github,problem,claim,submission,artifactText,
   readRecord:id=>read(client,d.contract,'get',[id]),readInheritance:id=>read(client,d.contract,'get_inheritance',[id])});
  let result;
@@ -590,7 +621,8 @@ async function main(){
   result=runRatchet({problem,claim,artifactBytes,submission,config});
   ensure(ratchetBeats(config,result.ratchet.metric_value,best),`Ratchet ${config.metric} ${result.ratchet.metric_value} does not beat the live best ${best} by ${config.min_step_delta}`);
  }else result=kind==='formal'?
-  runFormal({problem,claim,artifactBytes,artifactText,submission,dependencies}):noteResult(problem,claim,artifactText);
+  runFormal({problem,claim,artifactBytes,artifactText,submission,dependencies,staticCheck}):noteResult(problem,claim,artifactText);
+ if(formalV2)await finishFormalIntake({github,problem,submission,result,staticCheck,readCredited:id=>read(client,d.contract,'get',[id])});
  const claimDigest=digest(claim);
  const evidence={...result,claim_digest:claimDigest,worker_commit:claim.protocol_commit,
   wallet:claim.wallet,pr:claim.pr,chainId:d.chainId,contract:d.contract,branch:d.branch,

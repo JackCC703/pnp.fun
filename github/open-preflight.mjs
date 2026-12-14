@@ -3,6 +3,7 @@
 // On claim-first tracks the unsigned formal path ends at static diagnostics.
 // Only the funded pre-verifier and research worker run Lean on those submissions.
 // Never uses VERIFIER_SIGNING_KEY / EXECUTOR_SIGNING_KEY and never registers on-chain.
+import {intakeSummary,intakeMode,probeEnabled,staticIntake} from '../src/formal-intake.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -16,7 +17,7 @@ import {decodeOpenSubmission,openSubmissionBlobs,shouldRequireSubmissionLicense,
 import {isCanonicalAncestor,pathsAbsentFromTree,readCommitTree,requiresUpToDateBranch} from '../src/canonical-ancestor.mjs';
 import {estimateBundleRisks,policyEthlibLint,policyNoSelfDefsInStatement} from '../src/full-lean.mjs';
 import {botComment,loadWorkflowOpenProblem,openTrackScope} from './open-select.mjs';
-import {resolveOpenDependencies,validateBundleDeps,writeOpenDependencyManifest,openVerifierFailure,nativeRatchetConfig,runIsolatedRatchet} from './open-verify.mjs';
+import {finishFormalIntake,resolveOpenDependencies,validateBundleDeps,writeOpenDependencyManifest,openVerifierFailure,nativeRatchetConfig,runIsolatedRatchet} from './open-verify.mjs';
 import {MAX_RATCHET_ARTIFACT,ratchetBeats} from '../src/ratchet.mjs';
 import {createOpenNativeReader,isUnknownContribution} from '../scripts/open-agent.mjs';
 import {readEvidenceFile} from './evidence-file.mjs';
@@ -151,7 +152,10 @@ async function inspectPreflightSnapshot(pr,{github,problem,prNumber,requestedHea
  const bundle=submission.evidence.kind==='formal'?JSON.parse(artifactText):null;
  if(bundle)validateBundleDeps(bundle,submission.dependencies.map(dep=>dep.id),problem.policy.version);
  const diagnostics=bundle?estimateBundleRisks(bundle,{policyVersion:problem.policy.version,noSelfDefsInStatement:policyNoSelfDefsInStatement(problem.policy),ethlibLint:policyEthlibLint(problem.policy)}):null;
+ const staticCheck=[6,7].includes(problem.policy.version)?staticIntake(bundle):undefined;
+ if(staticCheck?.message)diagnostics.warnings.push({code:'intake-static',message:staticCheck.message});
  return {
+  staticCheck,
   pr,
   signedBase,
   recordPath:submissionEntry.path,
@@ -185,7 +189,7 @@ export async function syncPreflightComment({github,prNumber,body,comments=null})
  return created?.id??null;
 }
 
-export function formatPreflightComment({pr,recordPath,status,elapsedSeconds=null,formalStatementBytes=null,estimatedEvidenceBytes=null,verifiedDependencies=[],diagnostics=null,error=null,runUrl=null,ratchet=null}){
+export function formatPreflightComment({pr,recordPath,status,elapsedSeconds=null,formalStatementBytes=null,estimatedEvidenceBytes=null,verifiedDependencies=[],diagnostics=null,error=null,runUrl=null,ratchet=null,intake=null}){
  const shortHead=String(pr.head?.sha||'').slice(0,12);
  const runPart=runUrl?` · [Actions run](${runUrl})`:'';
  const warnLines=(diagnostics?.warnings||[]).map(w=>`- **Static warning (\`${w.code}\`):** ${w.message}`).join('\n');
@@ -222,7 +226,7 @@ Running the exact isolated Lean 4.36 + 6-checker + \`32,768\`-byte statement che
   return `${PREFLIGHT_MARKER}
 ### Preflight Passed — Ready to Sign & Submit · head \`${shortHead}\`
 
-${metrics}${runPart}
+${metrics}${runPart}${intakeSummary(intake)?'\n\n'+intakeSummary(intake):''}
 
 #### Next step (sign & submit this exact revision)
 \`\`\`sh
@@ -386,6 +390,8 @@ async function main(){
     pr:{number:inspected.pr.number,head:{sha:inspected.pr.head.sha},base:{sha:inspected.pr.base.sha,repo:{full_name:d.repository}}},
     recordPath:inspected.recordPath,
     artifactBytesLength:inspected.artifactBytes.length,
+    formalV2:inspected.bundle?.version===2&&[6,7].includes(problem.policy.version),
+    submissionKind:inspected.submission.kind,staticCheck:inspected.staticCheck,
     declaredDependencies:inspected.submission.dependencies.map(dep=>dep.id),
     diagnostics:inspected.diagnostics,
     bundlePath,
@@ -422,11 +428,14 @@ async function main(){
    cwd:PROTOCOL_ROOT,encoding:'utf8',
    timeout:problem.policy.version>=7?2520000:problem.policy.version>=6?1260000:120000,
    maxBuffer:250000,
-   env:{PATH:process.env.PATH,TRUSTED_LEAN_IMAGE:process.env.TRUSTED_LEAN_IMAGE},
+   env:{PATH:process.env.PATH,TRUSTED_LEAN_IMAGE:process.env.TRUSTED_LEAN_IMAGE,OPEN_INTAKE_TRIVIAL:intakeMode('trivial'),
+    OPEN_INTAKE_PROBE_SECONDS:process.env.OPEN_INTAKE_PROBE_SECONDS,OPEN_RUN_INTAKE_PROBE:probeEnabled(process.env)?'1':'0'},
   });
   const elapsedSeconds=Math.max(1,Math.round((Date.now()-started)/1000));
   if(run.status!==0)throw Object.assign(Error(openVerifierFailure(run)),{elapsedSeconds});
   const output=JSON.parse(run.stdout);
+  if(plan.formalV2)await finishFormalIntake({github,problem,submission:{kind:plan.submissionKind},result:output,staticCheck:plan.staticCheck,
+   readCredited:id=>createOpenNativeReader(problem)('get',[id])});
   const formalStatementBytes=Buffer.byteLength(output.formal_statement||'','utf8');
   const onChainProofBytes=problem.policy.version>=7&&plan.artifactBytesLength>32768?1500:plan.artifactBytesLength;
   const estimatedEvidenceBytes=onChainProofBytes+formalStatementBytes+3000;
@@ -441,7 +450,7 @@ async function main(){
   const passBody=formatPreflightComment({
    pr:plan.pr,recordPath:plan.recordPath,status:'pass',elapsedSeconds,
    formalStatementBytes,estimatedEvidenceBytes,verifiedDependencies:output.proof_body_uses||[],
-   diagnostics:plan.diagnostics,runUrl,
+   diagnostics:plan.diagnostics,intake:output.intake,runUrl,
   });
   await syncPreflightComment({github,prNumber:plan.prNumber,body:passBody});
   await publishPreflightCheckRun(github,{

@@ -398,7 +398,7 @@ export async function verify({env=process.env,github,problem,run=verifierRun}={}
  const file=path.join(outDir,PREVERIFY_FILE);
  let envelope;
  try{
-  const attestation=await run(problem,candidate,PROTOCOL_ROOT);
+  const attestation=await run(problem,candidate,PROTOCOL_ROOT,env);
   envelope={version:1,id:candidate.id,ok:true,attestation};
  }catch(error){
   // Cache only rejections fixed by immutable bytes and already-verified dependencies.

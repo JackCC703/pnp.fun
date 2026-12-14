@@ -9,7 +9,7 @@ export const MAX_EVIDENCE_BYTES=8*1024*1024;
 // Older workers indented each element of Studio's receipt byte arrays.
 const MAX_LEGACY_REPORT_BYTES=16*1024*1024;
 const SHA=/^[a-f0-9]{40}$/;
-const FILE=/^(?:index\.json|reports\/[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}\.json)$/;
+const FILE=/^(?:index\.json|intake\/0x[a-f0-9]{40}\.json|reports\/[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}\.json)$/;
 const CLAIM_REPORT=/^reports\/pr-[1-9][0-9]*-[a-f0-9]{12}-[a-f0-9]{12}\.json$/;
 const requireEvidence=(ok,message)=>{if(!ok)throw Error('Malformed evidence file: '+message);};
 

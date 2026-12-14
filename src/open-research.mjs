@@ -1,3 +1,4 @@
+import {validateIntakeConfig} from './formal-intake.mjs';
 // Open admission: statements and directions are contribution data, never a task list.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -37,7 +38,8 @@ const artifactPath=new RegExp(`^research/(artifacts|notes)/(${slug})\\.(json|md)
 
 export function loadOpenProblem(directory,{requireDeployment=true}={}){
  const root=fs.realpathSync(directory),descriptor=parseProblemJSON(readProblemFile(root,'.open-math/open.json'));
- need(exact(descriptor,['schemaVersion','id','repository','branch','configBranch','protocol','policy',...(descriptor?.requireLicense!==undefined?['requireLicense']:[])])&&descriptor.schemaVersion===5,'exact open descriptor required');
+ need(exact(descriptor,['schemaVersion','id','repository','branch','configBranch','protocol','policy',...(descriptor?.intake!==undefined?['intake']:[]),...(descriptor?.requireLicense!==undefined?['requireLicense']:[])])&&descriptor.schemaVersion===5,'exact open descriptor required');
+ validateIntakeConfig(descriptor.intake);
  if(descriptor.requireLicense!==undefined)need(typeof descriptor.requireLicense==='boolean','requireLicense must be a boolean');
  need(supportedProblems.has(descriptor.id)&&repo(descriptor.repository)&&descriptor.branch==='research'&&descriptor.configBranch==='main','problem and canonical branches required');
  need((exact(descriptor.protocol,['repository','commit'])||exact(descriptor.protocol,['repository','commit','previousCommits']))&&repo(descriptor.protocol.repository)&&isCommit(descriptor.protocol.commit),'pinned protocol required');
