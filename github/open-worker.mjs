@@ -1,3 +1,5 @@
+import {intakeEnvironment,intakeMode,intakeSummary,probeEnabled} from '../src/formal-intake.mjs';
+import {creditedIntakeRow,indexCreditedStatement} from './intake-index.mjs';
 // Execute the reviewed open research protocol for one selected signed claim. All
 // transaction stages use the same exact-call journal as the historical pilot.
 import fs from 'node:fs';
@@ -30,7 +32,7 @@ import {classifyOpenWorkerStatus} from '../scripts/open-agent.mjs';
 import {requiresSubmittedClaim} from '../src/hosted-lean.mjs';
 import {assertNoteAllowance,creditedIndexIds,loadCreditedRecords,selectRelatedContributions} from '../src/note-cap.mjs';
 import {openBuildPlan} from './open-build-plan.mjs';
-import {fetchVerifiedPreverifyArtifact,isolatedProofRejection} from './preverify-cache.mjs';
+import {fetchVerifiedPreverifyArtifact,isolatedProofRejection,preverifyBeforeStart,WAIT_FOR_PREVERIFY} from './preverify-cache.mjs';
 import {nativeRatchetConfig} from './open-verify.mjs';
 
 export {selectRelatedContributions};
@@ -651,8 +653,8 @@ export async function verifierRun(problem,candidate,protocolRoot=PROTOCOL_ROOT,e
   let output;
   try{
    output=await execVerifier(process.execPath,[OPEN_VERIFY_SCRIPT,file],{
-    cwd:protocolRoot,encoding:'utf8',timeout:problem.policy.version>=7?2700000:problem.policy.version>=6?1620000:120000,maxBuffer:250000,
-    env:{PATH:env.PATH,GITHUB_REF:env.GITHUB_REF,GITHUB_REPOSITORY:problem.deployment.repository,
+    cwd:protocolRoot,encoding:'utf8',timeout:problem.policy.version>=7?2700000:problem.policy.version>=6?1620000:120000,maxBuffer:250000+(probeEnabled(env)?32768:0),
+    env:{...intakeEnvironment(env),PATH:env.PATH,GITHUB_REF:env.GITHUB_REF,GITHUB_REPOSITORY:problem.deployment.repository,
      GITHUB_TOKEN:env.GITHUB_TOKEN,VERIFIER_SIGNING_KEY:env.VERIFIER_SIGNING_KEY,
      OPEN_MATH_PROBLEM_DIR:problem.root,OPEN_MATH_VERIFIER_DIR:protocolRoot,TRUSTED_LEAN_IMAGE:env.TRUSTED_LEAN_IMAGE,TRUSTED_RATCHET_IMAGE:env.TRUSTED_RATCHET_IMAGE,
      CLAIM_COMMENT_ID:String(candidate.commentId),CLAIM_CREATED_AT:candidate.createdAt},
@@ -891,13 +893,14 @@ export function formatOpenTrackingComment({report,problem,candidate,pr}){
   ?'| 1. Envelope & schema preflight (research note; no Lean stage) | ~10–30 s |'
   :'| 1. Isolated Lean 4.36 + 6-checker check | ~2–5 min (18m 20s max) |';
 
+ const intakeText=intakeSummary(report.attestation?.evidence?.intake);
  const reasonBlock=errorText||(report.record?.status==='rejected'?report.record?.verdict?.reason:'');
  const trimmedReason=reasonBlock?`\n\n<details open><summary><strong>Diagnostic / verdict detail</strong></summary>\n\n\`\`\`text\n${String(reasonBlock).slice(0,2400)}\n\`\`\`\n</details>`:'';
 
  return `${marker}
 ### Submission Tracker · \`${report.id}\` (head \`${shortHead}\`)
 
-${headline}
+${headline}${intakeText?'\n\n'+intakeText:''}
 
 | Stage | Typical time | Status |
 | --- | --- | --- |
@@ -1095,8 +1098,12 @@ export async function writeOpenReport({report,problem,claim,id,commentId,getFile
   }
   index.mode='live-github-studio';
   index.deployment=Object.fromEntries(['protocolVersion','contract','problem','repository','branch','chainId','windowSeconds'].map(key=>[key,d[key]]));
+  const previous=index.entries.find(appliesToClaim);
+  const entry=openIndexEntry({report,problem,claim,id,commentId,reportPath});
+  if([6,7].includes(problem.policy?.version)&&['approved','credited','invalid','rejected'].includes(entry.status)&&intakeMode('cooldown')!=='off')
+   entry.decidedAt=previous?.decidedAt||(previous?.status===entry.status?previous.updatedAt:entry.updatedAt);
   index.entries=index.entries.filter(entry=>!appliesToClaim(entry));
-  index.entries.unshift(openIndexEntry({report,problem,claim,id,commentId,reportPath}));
+  index.entries.unshift(entry);
  };
  if(updateIndex){await updateIndex(apply);return;}
  const index=(await getFile('index.json'))?.data||{entries:[]};
@@ -1366,6 +1373,11 @@ async function main(){
  }
  const reportPath=`reports/${id}.json`;
  const savedReport=(await loadReport(reportPath))?.data;
+ const initialPreverify=await preverifyBeforeStart({savedReport,env,github,problem,candidate,authorId:pr.user?.id});
+ if(initialPreverify===WAIT_FOR_PREVERIFY){
+  console.log(`Waiting for intake re-verification of ${id}.`);
+  return {id,commentId,deferred:true};
+ }
  const reservation=options.parallelStart;
  if(reservation&&(!options.writer||options.pipeline!==true||d.protocolVersion!==6||rawRetryHash||candidate.recoveryOnly||
     savedReport||reservation.id!==id||reservation.commentId!==commentId||reservation.createdAt!==createdAt||
@@ -1398,7 +1410,7 @@ async function main(){
  // The report as this run's last successful save wrote it, minus updatedAt and run. Null
  // before the first save and after any failed one, since a failed save may have written
  // part of its state (say the report but not the index): the next save then always writes.
- let lastWritten=null;
+ let lastWritten=null,indexedIntake=false;
  async function save(){
   const {updatedAt:_,run:__,...content}=report,written=JSON.stringify(clean(content));
   // A save that would upload the same bytes as this run's previous one is skipped, and
@@ -1409,6 +1421,11 @@ async function main(){
    report.updatedAt=new Date().toISOString();
    report.run=`https://github.com/${d.repository}/actions/runs/${env.GITHUB_RUN_ID}`;
    await writeOpenReport({report,problem,claim,id,commentId,getFile,putFile,updateIndex});
+   const row=!indexedIntake&&creditedIntakeRow(report);
+   if(row){
+    try{await indexCreditedStatement(github,d.contract,row);indexedIntake=true;}
+    catch{console.warn('Intake index update pending for '+id);}
+   }
    lastWritten=written;
   }
   if(!candidate.recoveryOnly||releaseOnly){
@@ -1618,6 +1635,8 @@ async function main(){
   // expireIfStale verifies ancestry and path uniqueness; GitHub's PR base may already show a newer canonical head.
   if(await expireIfStale(pr)||pr.merged!==false)throw Error('PR changed; rebase and sign a new claim');
   return preverifiedOrRun({problem,candidate,authorId:pr.user.id,github,native,env,expectRejection:options.expectPreverifyRejection===true,
+   // Reuse the result checked before the first save, including a cache miss.
+   fetchPreverify:args=>initialPreverify===undefined?fetchVerifiedPreverifyArtifact({...args,since:null}):initialPreverify,
    expectedProof:reservation?.proof,evidenceKind:report.evidenceKind,run:()=>verifierRun(problem,candidate,protocolRoot,env)});
  }
  async function processPrimary(){

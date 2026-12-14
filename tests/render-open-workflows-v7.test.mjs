@@ -36,6 +36,12 @@ test('renders preverify and verify-readiness for Policy v6 and v7',t=>{
   // Lean v7 tracks also render the hosted Open-Mathematics-Check preflight.
   assert.deepEqual(out.files,version===7?['research.yml','federation.yml','preflight.yml','preverify.yml','verify-readiness.yml']:allFiles);
   const preverify=read('preverify.yml'),readiness=read('verify-readiness.yml');
+  for(const name of ['STATIC','TARGET','TRIVIAL','DUPLICATE','COOLDOWN','TRIVIAL_THRESHOLD','PROBE_SECONDS','SINCE']){
+   const binding="OPEN_INTAKE_"+name+": ${{ vars.OPEN_INTAKE_"+name+" || '' }}";
+   for(const file of ['research.yml','preverify.yml',...(version===7?['preflight.yml']:[])])assert.ok(read(file).includes(binding),file);
+  }
+  const gate=read('research.yml').split('\n  process:')[0];
+  assert.ok(gate.includes("OPEN_INTAKE_SINCE: ${{ vars.OPEN_INTAKE_SINCE || '' }}"));
   assert.match(preverify,/run: node github\/open-preverify\.mjs --prepare/);
   assert.match(preverify,/run: node github\/open-preverify\.mjs --verify/);
   assert.match(preverify,new RegExp('ref: '+protocolCommit));

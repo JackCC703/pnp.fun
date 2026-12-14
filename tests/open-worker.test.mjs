@@ -1,3 +1,7 @@
+import {intakeChecks,staticIntake} from '../src/formal-intake.mjs';
+import {finishFormalIntake} from '../github/open-verify.mjs';
+import {verify as preverifyVerify} from '../github/open-preverify.mjs';
+import {verifyPreverifyEnvelope} from '../github/preverify-cache.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
@@ -8,7 +12,7 @@ import {execFileSync} from 'node:child_process';
 import {privateKeyToAccount} from 'viem/accounts';
 import {abi} from 'genlayer-js';
 import {canonical,digest,message} from '../src/security.mjs';
-import {FULL_LEAN,validateFullLeanBundle} from '../src/full-lean.mjs';
+import {FULL_LEAN,V7_LIBRARIES,validateFullLeanBundle} from '../src/full-lean.mjs';
 import {sha256,openMigrationHash,validateOpenClaim,openNativeConfiguration} from '../src/open-research.mjs';
 import {verifyFinalizedOutcome} from '../src/studio.mjs';
 import {readOpenClaimComment,requireClaimAuthor,exactOpenReport,eligibleOpenClaim,selectOpenClaim,readOpenRecoveryClaim} from '../github/open-select.mjs';
@@ -545,7 +549,7 @@ test('finalized unresolved consensus leaves a saved claim ineligible for automat
 });
 
 
-test('full Lean evidence binds source, semantic statement, pins and every kernel',async()=>{
+test('full Lean evidence binds source, semantic statement, pins and every kernel',async t=>{
  const f=await fixture();
  const b={version:2,imports:['Mathlib.Data.Int.Basic'],source:'namespace Contribution\ntheorem result (n : Int) : n = n := rfl\nend Contribution\n',theorem:'Contribution.result',dependencies:[]};
  validateFullLeanBundle(b);
@@ -553,6 +557,36 @@ test('full Lean evidence binds source, semantic statement, pins and every kernel
  f.problem.policy={...f.problem.policy,version:6,toolchain:FULL_LEAN.toolchain,allowed_axioms:FULL_LEAN.axioms,mathlib:{repository:'leanprover-community/mathlib4',commit:FULL_LEAN.mathlibCommit},checker:FULL_LEAN.checker};
  f.problem.policyHash=sha256(json(f.problem.policy));f.claim.policy=f.problem.policyHash;
  const result={...f.result,policy:f.problem.policyHash,toolchain:FULL_LEAN.toolchain,bundle_hash:bundleHash,artifact_hash:bundleHash,proof_hash:sha256(b.source),theorem:`B_${bundleHash}.Contribution.result`,formal_statement:'forall (n : Int), Eq Int n n',canonical_semantics,statement_hash:sha256(canonical_semantics),proposition_hash:sha256('forall (n : Int), Eq Int n n'),legacy_adapters:{},full_kernel:{version:1,lean_commit:FULL_LEAN.leanCommit,mathlib_commit:FULL_LEAN.mathlibCommit,export_hash:hash('a'),baseline_hash:hash('b'),checker_set:['leanchecker','leanchecker-paranoid','lean4lean','nanoda','con-leche','con-ron']}};
+ // Exercise both the Actions artifact reader and the contract evidence projection.
+ // The byte fixtures come from de68e36 with the same deterministic test signer.
+ for(const version of [6,7]){
+  const policy={...f.problem.policy,version,...(version===7?{libraries:V7_LIBRARIES}:{})};
+  const policyHash=sha256(json(policy));
+  const problem={...f.problem,policy,policyHash,deployment:{...f.problem.deployment,policyHash}};
+  const claim={...f.claim,policy:policyHash};
+  const candidate=await readOpenClaimComment({comment:await signedComment(claim),problem,commentId:COMMENT});
+  const base={...f.attestation.evidence,...result,policy:policyHash,claim_digest:digest(claim),proof:artifactText,
+   ...(version===7?{full_kernel:{...result.full_kernel,libraries:V7_LIBRARIES},export_closure_hash:hash('e'),
+    dependency_statement_hashes:{},dependency_export_closure_hashes:{}}:{})};
+  const historic=await signedAttestation(base,claim);
+  const vars=Object.fromEntries(intakeChecks.map(k=>['OPEN_INTAKE_'+k.toUpperCase(),'off']));
+  const opts={problem,submission:f.submission,result:{...base},staticCheck:staticIntake(b,vars),env:vars};
+  await finishFormalIntake(opts);
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'intake-envelope-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const env={...vars,PREVERIFY_OUT_DIR:dir,PREVERIFY_PLAN_FILE:path.join(dir,'plan.json')};
+  fs.writeFileSync(env.PREVERIFY_PLAN_FILE,JSON.stringify({candidate,authorId:AUTHOR}));
+  await preverifyVerify({problem,env,github:{pr:async()=>f.pr},run:()=>signedAttestation(opts.result,claim)});
+  const bytes=fs.readFileSync(path.join(dir,'preverify.json'));
+  const golden=new URL('./fixtures/full-lean/intake/main-preverify-v'+version+'.json',import.meta.url);
+  assert.deepEqual(bytes,fs.readFileSync(golden));
+  const old=JSON.parse(bytes),binding={problem,candidate,authorId:AUTHOR};
+  assert.deepEqual((await verifyPreverifyEnvelope(old,binding)).attestation,historic);
+  const intake={static:{status:'pass'},probe:'unavailable',duplicate:{status:'no-indexed-match'}};
+  const attestation=await signedAttestation({...base,intake},claim);
+  assert.equal((await verifyPreverifyEnvelope({...old,attestation},binding)).attestation.evidence.intake.probe,'unavailable');
+  assert.equal(await openEvidenceJSON({...binding,attestation}),await openEvidenceJSON({...binding,attestation:historic}));
+ }
  const options={...f,artifactText};
  assert.equal(validateOpenResult(result,options),result);
  const large={...result,formal_statement:'theorem : '+'T'.repeat(32758)};large.proposition_hash=sha256(large.formal_statement);

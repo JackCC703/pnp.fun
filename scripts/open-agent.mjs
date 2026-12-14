@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // Trusted helper: contributor files are data, and signatures remain local.
+import {staticIntake} from '../src/formal-intake.mjs';
 import fs from 'node:fs';import path from 'node:path';import os from 'node:os';
 import {randomBytes,createHash} from 'node:crypto';import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';import {recoverMessageAddress,isAddress} from 'viem';
@@ -999,6 +1000,8 @@ export async function run(argv=process.argv.slice(2)){
    const agentWarnings=agentAttributionWarnings(s);
    const withWarnings=obj=>agentWarnings.length?{...obj,warnings:[...(Array.isArray(obj.warnings)?obj.warnings:[]),...agentWarnings]}:obj;
    const bundle=s.evidence.kind==='formal'?JSON.parse(artifactText):null;
+   const intake=[6,7].includes(problem.policy.version)?staticIntake(bundle):undefined;
+   if(intake?.message)agentWarnings.push(intake.message);
    const resolved=await resolveOpenDependencies({problem,submission:s,artifactText,github:gh,readRecord:id=>native('get',[id]),readInheritance:id=>native('get_inheritance',[id])});
    if(s.evidence.kind==='research-note'){out(withWarnings({record:'valid',evidence:'research-note',formalVerification:false,next:'GenLayer still needs to review whether the argument is supported and useful.'}));return;}
    if(s.evidence.kind==='ratchet'){
@@ -1010,7 +1013,7 @@ export async function run(argv=process.argv.slice(2)){
     const artifact=path.join(temp,'candidate.json');fs.writeFileSync(artifact,artifactBytes,{mode:0o600,flag:'wx'});
     const manifest=writeOpenDependencyManifest(temp,resolved);
     const run=spawnSync('python3',['-B',path.join(verifierRoot,'scripts/verify_open.py'),'--bundle',artifact,'--dependencies',manifest,'--policy',path.join(problem.root,problem.descriptor.policy.path),'--policy-hash',problem.policyHash,'--repository',d.repository,'--head','1'.repeat(40),'--base','2'.repeat(40),'--protocol-commit',problem.descriptor.protocol.commit,...(rest.includes('--lean')?[]:['--syntax-only'])],{cwd:verifierRoot,encoding:'utf8',timeout:problem.policy.version===7?2520000:problem.policy.version===6?1260000:120000,maxBuffer:150000,env:{PATH:process.env.PATH,TRUSTED_LEAN_IMAGE:process.env.TRUSTED_LEAN_IMAGE}});
-    if(run.status!==0)throw Error(openVerifierFailure(run));out(withWarnings(localCheckResult(JSON.parse(run.stdout),{lean:rest.includes('--lean'),bundle,policyVersion:problem.policy.version,noSelfDefsInStatement:policyNoSelfDefsInStatement(problem.policy),ethlibLint:policyEthlibLint(problem.policy),repository:d.repository})));
+    if(run.status!==0)throw Error(openVerifierFailure(run)+(intake?.message?' Intake: '+intake.message:''));out(withWarnings(localCheckResult(JSON.parse(run.stdout),{lean:rest.includes('--lean'),bundle,policyVersion:problem.policy.version,noSelfDefsInStatement:policyNoSelfDefsInStatement(problem.policy),ethlibLint:policyEthlibLint(problem.policy),repository:d.repository})));
    }finally{fs.rmSync(temp,{recursive:true,force:true});}
   }else if(command==='preflight'){
    const waitForResult=rest.includes('--wait'),positional=rest.filter(x=>x!=='--wait');

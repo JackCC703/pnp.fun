@@ -6,8 +6,10 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / 'lean'), str(ROOT / 'scripts')]
@@ -696,6 +698,95 @@ class FullLeanDataTests(unittest.TestCase):
             self.assertNotEqual(bundle_closure_hash(dep_own.export(), dep_prefix),
                                 bundle_closure_hash(dep_realized.export(), dep_prefix))
 
+    def test_backfill_default_only_prints_commands(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)
+            entry = {'status': 'credited', 'evidenceKind': 'formal', 'id': 'pr-8-' + 'a' * 12 + '-' + 'b' * 12}
+            source = path / 'index.json'
+            source.write_text(json.dumps({'entries': [entry, {**entry, 'status': 'invalid'}]}))
+            run = subprocess.run([sys.executable, '-B', str(ROOT / 'scripts/backfill-intake.py'),
+                                  '--repo', str(path / 'no-git-required'), '--evidence', str(path)],
+                                 check=True, capture_output=True, text=True)
+            self.assertIn('1 credited formal records', run.stdout)
+            self.assertIn('--record ' + entry['id'] + ' --run', run.stdout)
+            self.assertEqual(list(path.iterdir()), [source])
+
+    def test_intake_unavailable_on_process_failure_timeout_and_invalid_output(self):
+        compiler = verifier.RootCompiler(None)
+        compiler.paused = True
+        root = {'bundle_hash': 'a' * 64, 'bundle': {'version': 2, 'theorem': 'result'}}
+        h = 'c' * 64
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'probe.json'
+            deadline = time.monotonic() + 120
+            target = json.dumps({'statement_hash': h, 'target': {'roots': {}, 'declarations': [], 'truncated': False}}).encode()
+            for failure in [OSError('crash'), ValueError('bad output'), subprocess.TimeoutExpired('docker', 1)]:
+                with patch.object(verifier, 'process', side_effect=failure):
+                    self.assertIsNone(compiler.observe(root, h, path, deadline))
+            with patch.object(verifier, 'process'):
+                for data in [b'{}', b'[]', b'[]\n{}', b'null', b'\xff', target + b'\n',
+                             target + b'\n{"parts":null}\n', target + b'\ninvalid\n']:
+                    path.write_bytes(data)
+                    self.assertIsNone(compiler.observe(root, h, path, deadline))
+            path.write_bytes(target + b'\n')
+            with patch.object(verifier, 'process', side_effect=[None, ValueError('probe crashed')]):
+                self.assertIsNone(compiler.observe(root, h, path, deadline))
+
+    def test_intake_deadline_is_shared_by_unpause_and_probe_in_each_mode(self):
+        compiler = verifier.RootCompiler(None)
+        compiler.paused = True
+        root = {'bundle_hash': 'a' * 64, 'bundle': {'version': 2, 'theorem': 'result'}}
+        h = 'c' * 64
+        target = {'statement_hash': h, 'target': {'roots': {'Init': 1}, 'declarations': [], 'truncated': False}}
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'probe.json'
+            for mode in ('off', 'report', 'enforce'):
+                for setting, deadline, expected in [('', 300, 190), ('bad', 300, 190), ('inf', 300, 190),
+                                                    ('0.5', 300, 100.5), ('90', 140, 134)]:
+                    with self.subTest(mode=mode, setting=setting, deadline=deadline), patch.dict(os.environ, {
+                            'OPEN_INTAKE_TRIVIAL': mode, 'OPEN_INTAKE_PROBE_SECONDS': setting}), patch.object(
+                            verifier.time, 'monotonic', return_value=100), patch.object(
+                            verifier, 'process', side_effect=[None, verifier.StageTimeout('cap')]) as run:
+                        path.write_bytes(json.dumps(target).encode() + b'\n{"parts":')
+                        self.assertEqual(compiler.observe(root, h, path, deadline), {**target, 'parts': None})
+                        self.assertEqual([call.args[2] for call in run.call_args_list], [expected, expected])
+                        self.assertIn('PNP_TRIVIAL=' + ('off' if mode == 'off' else 'report'), run.call_args.args[0])
+
+    def test_intake_cap_stops_a_running_process_and_requires_a_complete_target(self):
+        compiler = verifier.RootCompiler(None)
+        compiler.paused = True
+        h = 'c' * 64
+        root = {'bundle_hash': 'a' * 64, 'bundle': {'version': 2, 'theorem': 'result'}}
+        target = {'statement_hash': h, 'target': {'roots': {}, 'declarations': [], 'truncated': False}}
+        process = verifier.process
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {'OPEN_INTAKE_PROBE_SECONDS': '1',
+                                                                           'OPEN_INTAKE_TRIVIAL': 'enforce'}):
+            for newline in (True, False):
+                def run(command, path, deadline, maximum):
+                    if command[1] == 'exec':
+                        # Stand in for a stalled Lean process with a flushed or torn target line.
+                        writer = 'import sys,time; sys.stdout.write(sys.argv[1]); sys.stdout.flush(); time.sleep(20)'
+                        data = json.dumps(target) + ('\n' if newline else '')
+                        process([sys.executable, '-c', writer, data], path, deadline, maximum)
+
+                with patch.object(verifier, 'process', side_effect=run):
+                    start = time.monotonic()
+                    result = compiler.observe(root, h, Path(temp) / str(newline), start + 120)
+                    self.assertLess(time.monotonic() - start, 5)
+                    self.assertEqual(result, {**target, 'parts': None} if newline else None)
+
+    def test_probe_rejects_mismatched_hash_and_malformed_diagnostic_counts(self):
+        h = 'c' * 64
+        probe = {'statement_hash': h, 'target': {'roots': {}, 'declarations': [], 'truncated': False},
+                 'parts': {'total': 1, 'fallen': 1, 'by_tactic': {'rfl': 1}}}
+        self.assertEqual(verifier.validate_intake_probe(probe, h), probe)
+        with self.assertRaises(ValueError):
+            verifier.validate_intake_probe(probe, 'a' * 64)
+        for parts in [{'total': 1, 'fallen': 2, 'by_tactic': {'rfl': 2}},
+                      {'total': 2, 'fallen': 1, 'by_tactic': {'other': 1}}]:
+            with self.assertRaises(ValueError):
+                verifier.validate_intake_probe({**probe, 'parts': parts}, h)
+
     def test_v7_policy_validation_and_skip_dependency_kernels(self):
         with tempfile.TemporaryDirectory() as temp:
             root_dir = Path(temp)
@@ -841,6 +932,10 @@ class FullLeanDataTests(unittest.TestCase):
                 verifier.run_container = orig_run
                 if orig_env is None: os.environ.pop('TRUSTED_LEAN_IMAGE', None)
                 else: os.environ['TRUSTED_LEAN_IMAGE'] = orig_env
+            # Actual verifier envelopes from the same deterministic fixture at main de68e36.
+            for version, result in [(6, res_v6), (7, res)]:
+                expected = ROOT / f'tests/fixtures/full-lean/intake/main-verifier-v{version}.json'
+                self.assertEqual((json.dumps(result, ensure_ascii=False, indent=2) + '\n').encode(), expected.read_bytes())
             # v7: dependency compiled once in the stage-module container (never re-exported per stage);
             # single-dependency root stays monolithic and is the only kernel-checked export.
             self.assertEqual([(c[0], c[1], c[2]) for c in v7_calls], [('candidate', 7, True)])
@@ -1476,6 +1571,51 @@ class FullLeanDockerTests(unittest.TestCase):
                 (reports / (self._testMethodName + '.json')).write_text(json.dumps(result, indent=2) + '\n')
                 (reports / (self._testMethodName + '.bundle.json')).write_bytes(raw)
             return result
+
+    def test_intake_target_follows_module_provenance_through_assembled_definitions(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp); directory.chmod(0o755)
+            (directory / 'Dep_Upstream.lean').write_text('def upstream (n : Nat) := n + 3\n')
+            (directory / 'Dep_0.lean').write_text(
+                'import Dep_Upstream\ndef libraryDep (n : Nat) := n + 1\ndef upstreamDep (n : Nat) := upstream n\n')
+            (directory / 'Candidate.lean').write_text(
+                'import Dep_0\nnamespace PriorBundle\ndef aliasDep := upstreamDep\nend PriorBundle\n'
+                'namespace Root\ndef owned := libraryDep\ndef wrapped := PriorBundle.aliasDep\n'
+                'theorem localOnly (n : Nat) : owned n = owned n := rfl\n'
+                'theorem reaches (n : Nat) : wrapped n = wrapped n := rfl\nend Root\n')
+            script = """
+                cd /input
+                export LEAN_PATH="/workspace:$LEAN_PATH"
+                for module in Dep_Upstream Dep_0 Candidate; do
+                    lean --root=/input -o "/workspace/$module.olean" "$module.lean"
+                done
+                for name in localOnly reaches; do
+                    PNP_ROOT="Root.$name" lean /trusted/full_lean/IntakeProbe.lean
+                done
+            """
+            command = ['env', 'PNP_STATEMENT_HASH=' + 'a' * 64, 'PNP_TRIVIAL=off', 'sh', '-ec',
+                       'cd /opt/full-lean; exec lake env sh -ec "$1"', 'sh', script]
+            result = directory / 'probe.jsonl'
+            verifier.run_container(directory, os.environ['TRUSTED_LEAN_IMAGE'], command, result,
+                                   time.monotonic() + 90, writable=True, trusted_code=True)
+            local, upstream = [json.loads(line)['target'] for line in result.read_bytes().splitlines()]
+            self.assertEqual(local['declarations'], [])
+            self.assertEqual(set(local['roots']), {'Init'})
+            self.assertEqual(upstream['declarations'], ['upstream'])
+            self.assertEqual(set(upstream['roots']), {'Init', 'Dep_Upstream'})
+
+    def test_detached_probe_keeps_checked_export_and_report_intact(self):
+        raw = bundle('theorem result : ∀ n : Nat, n = n ∧ True := by intro n; exact ⟨rfl, True.intro⟩',
+                     theorem='result')
+        with patch.dict(os.environ, {'OPEN_RUN_INTAKE_PROBE': '0'}):
+            expected = self.run_bundle(raw)
+        with patch.dict(os.environ, {'OPEN_RUN_INTAKE_PROBE': '1'}):
+            result = self.run_bundle(raw)
+        probe = result.pop('intake_probe')
+        self.assertEqual(result, expected)
+        self.assertEqual(probe['statement_hash'], expected['statement_hash'])
+        self.assertEqual((probe['parts']['total'], probe['parts']['fallen']), (2, 2))
+        self.assertEqual(probe['target']['declarations'], [])
 
     def test_simple_formal_proof(self):
         result = self.run_bundle(bundle())
