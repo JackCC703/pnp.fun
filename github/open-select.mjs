@@ -204,7 +204,10 @@ export function lazyOpenPullRequests(github,branch,maxPages=MAX_OPEN_PR_PAGES,{l
   finally{reads++;elapsed+=Date.now()-start;}
  }
  const source=oldestPullBatches(openPullPages(github,branch,maxPages,log,timedRead)),batches=[];
- return {async *[Symbol.asyncIterator](){
+ // A speculative reader can use the completed prefix without owning a live
+ // cursor. Capture the length now, even if another scan later reads farther.
+ return {loadedPrefix:async()=> (await Promise.all(batches.slice())).flatMap(batch=>batch.done?[]:batch.value),
+  async *[Symbol.asyncIterator](){
   const before=reads;
   try{
    for(let i=0;;i++){
