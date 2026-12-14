@@ -4,7 +4,7 @@ import {privateKeyToAccount} from 'viem/accounts';
 import {digest,message} from '../src/security.mjs';
 import {clearEvidence} from '../github/open-handoff.mjs';
 import {signPreverifyRejection,verifyPreverifyEnvelope} from '../github/preverify-cache.mjs';
-import {primaryRejectionDigest,automaticPrimary,primaryQueueWindow,verifiedPrimaryPlan,openGateDecision,readOpenClaimComment,selectOpenClaim,selectOpenClaimOrQueue,selectReadyClaim} from '../github/open-select.mjs';
+import {lazyOpenPullRequests,primaryRejectionDigest,automaticPrimary,primaryQueueWindow,verifiedPrimaryPlan,openGateDecision,readOpenClaimComment,selectOpenClaim,selectOpenClaimOrQueue,selectReadyClaim} from '../github/open-select.mjs';
 
 const ordinary='Open-Mathematics-Claim: stale';
 async function gate({body=ordinary,waiting=4,limit=4,triggered=null}={}){
@@ -82,6 +82,62 @@ test('large primary and fallback scans stop at a complete FIFO prefix and bind t
   assert.deepEqual(q.pages,[null]);
   assert.deepEqual(q.reads,[1]);
  }
+});
+
+test('selection timing separates repeated rows from new page reads without changing requests',async t=>{
+ t.mock.timers.enable({apis:['Date'],now:100_000});
+ const run=async enabled=>{
+  const q=await queue(),window=primaryQueueWindow(),log=[],calls=[];
+  q.node.comments.nodes.unshift({...q.node.comments.nodes[0],databaseId:9500,body:'private title must stay out of logs'});
+  const trace=enabled?{phase:'foreground',log:{log:s=>log.push(s)}}:undefined;
+  const tick=(name,ms)=>{calls.push(name);t.mock.timers.tick(ms);};
+  const github={...q.github,branchHead:async()=>{tick('head',3);return base;},pr:n=>{tick('pr',5);return q.github.pr(n);},
+   graphql:(...args)=>{tick('page',7);return q.github.graphql(...args);}};
+  const scan=excludeCommentIds=>selectOpenClaim({...window.options,trace,problem,github,eventName:'schedule',excludeCommentIds,
+   intake:{has:async()=>{tick('fund',13);return true;}},
+   readEvidence:async file=>{tick(file,file==='index.json'?2:11);return null;}});
+  const selected=await scan();
+  assert.equal(selected.commentId,9501);
+  assert.equal(await scan([9501]),null);
+  assert.equal(await scan([9501]),null);
+  return {log,calls,selected,pages:q.pages};
+ };
+ const {log,...timed}=await run(true),{log:quiet,...original}=await run(false);
+ assert.deepEqual(timed,original);
+ assert.deepEqual(timed.pages,[null,'next']);
+ assert.deepEqual(quiet,[]);
+ assert.equal(log.length,3);
+ assert.doesNotMatch(log.join(' '),/private title|0x|github.com|9501|sample.json/);
+ const [first,second,third]=log.map(line=>JSON.parse(line.slice('Open selection '.length)));
+ assert.deepEqual([first.outcome,first.pageMs,first.prMs,first.headMs,first.evidenceMs,first.fundingMs,first.totalMs],
+  ['selected',7,5,6,11,13,44]);
+ assert.deepEqual([second,third].map(s=>[s.outcome,s.listingScan,s.rows,s.revisited,s.pageReads,s.pageLoads,s.pageMs,s.excluded,s.skips]),
+  [['none',first.scan,2,1,1,1,7,1,1],['none',first.scan,2,2,0,0,0,1,1]]);
+});
+
+test('a memoized page counts as a lookup without an additional GitHub load',async()=>{
+ const q=await queue(),lines=[];
+ const page=await q.github.graphql(null,{cursor:null});
+ const result=await selectOpenClaim({...q,eventName:'schedule',trace:{phase:'foreground',log:{log:s=>lines.push(s)}},
+  listPulls:(gh,branch,n)=>lazyOpenPullRequests(gh,branch,n,{readPage:async()=>page})});
+ assert.equal(result.commentId,9501);
+ assert.deepEqual(q.pages,[null]);
+ const row=JSON.parse(lines[0].slice('Open selection '.length));
+ assert.deepEqual([row.pageReads,row.pageLoads],[1,0]);
+});
+
+test('an interrupted selection records its stage without masking the original failure',async()=>{
+ const q=await queue(),failure=Error('do not publish this'),log=[];
+ for(const fail of [false,true]){
+  await assert.rejects(selectOpenClaim({...q,eventName:'schedule',trace:{phase:'ahead',log:{log:s=>{
+   if(fail)throw Error('log sink failed');
+   log.push(s);
+  }}},readEvidence:async()=>{throw failure;}}),e=>e===failure);
+ }
+ assert.equal(log.length,1);
+ assert.match(log[0],/"outcome":"interrupted"/);
+ assert.match(log[0],/"index":1/);
+ assert.doesNotMatch(log[0],/do not publish/);
 });
 
 test('a stale listing cannot select a moved head, and an unindexed report still permits recovery',async()=>{

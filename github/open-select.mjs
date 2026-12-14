@@ -197,16 +197,17 @@ async function* oldestPullBatches(pages){
 // A scan may select repeatedly with different exclusions. Each reader starts
 // at the oldest PR and can extend the same listing after another reader stops.
 export function lazyOpenPullRequests(github,branch,maxPages=MAX_OPEN_PR_PAGES,{log=console,readPage=directPage}={}){
- let reads=0,elapsed=0;
- async function timedRead(...args){
+ let reads=0,loads=0,elapsed=0;
+ async function timedRead(key,load,...options){
   const start=Date.now();
-  try{return await readPage(...args);}
+  try{return await readPage(key,()=>{loads++;return load();},...options);}
   finally{reads++;elapsed+=Date.now()-start;}
  }
  const source=oldestPullBatches(openPullPages(github,branch,maxPages,log,timedRead)),batches=[];
  // A speculative reader can use the completed prefix without owning a live
  // cursor. Capture the length now, even if another scan later reads farther.
- return {loadedPrefix:async()=> (await Promise.all(batches.slice())).flatMap(batch=>batch.done?[]:batch.value),
+ return {pageUsage:()=>({reads,loads,elapsed}),
+  loadedPrefix:async()=> (await Promise.all(batches.slice())).flatMap(batch=>batch.done?[]:batch.value),
   async *[Symbol.asyncIterator](){
   const before=reads;
   try{
@@ -412,18 +413,65 @@ function awaitingFirstVerification(report){
   wallet.wallet===report.claim?.claim?.wallet;
 }
 
+// Measure foreground and speculative work separately. These are elapsed
+// selector waits, including cache hits, not additional GitHub requests.
+const observedListings=new WeakMap();
+let sequence=0;
+export async function selectOpenClaim(args){
+ const {trace}=args;
+ if(!['primary','foreground','ahead'].includes(trace?.phase))return scanOpenClaim(args);
+ const since=Date.now(),s={scan:++sequence,phase:trace.phase,fifo:args.eventName==='schedule',
+  rows:0,comments:0,skips:0,resumeSkips:0,excluded:0,terminal:0,invalid:0,unfunded:0};
+ let pages,prior,seen,outcome='interrupted';
+ const time=async(key,read)=>{
+  const start=Date.now();
+  try{return await read();}
+  finally{s[key]=(s[key]??0)+1;s[key+'Ms']=(s[key+'Ms']??0)+Date.now()-start;}
+ };
+ try{
+  const selected=await scanOpenClaim({...args,
+   readEvidence:(file,...rest)=>time(file==='index.json'?'index':'evidence',()=>args.readEvidence(file,...rest)),
+   listPulls:async(...a)=>{
+    const listing=await time('listing',()=>(args.listPulls??listOpenPullRequests)(...a));
+    if(listing?.pageUsage){
+     pages=listing.pageUsage;
+     prior=pages();
+     seen=observedListings.get(listing)??{first:s.scan,rows:0};
+     observedListings.set(listing,seen);
+    }
+    return listing;
+   },
+   listComments:(gh,item,n)=>Array.isArray(item?._inlineComments)?
+    (args.listComments??pullRequestComments)(gh,item,n):
+    time('commentLists',()=>(args.listComments??pullRequestComments)(gh,item,n)),
+  },s,time);
+  outcome=selected?'selected':'none';
+  return selected;
+ }finally{
+  try{
+   if(pages){
+    const usage=pages();
+    Object.assign(s,{listingScan:seen.first,revisited:Math.min(s.rows,seen.rows),
+     pageReads:usage.reads-prior.reads,pageLoads:usage.loads-prior.loads,pageMs:usage.elapsed-prior.elapsed});
+    seen.rows=Math.max(seen.rows,s.rows);
+   }
+   (trace.log??console).log('Open selection '+JSON.stringify({...s,outcome,totalMs:Date.now()-since}));
+  }catch{/* Observations must never affect worker decisions. */}
+ }
+}
+
 // pollIntake:false never waits for a wallet submission (the gate job already waited
 // outside the executor lock). skipResumableIds remembers saved claims this pass
 // found unselectable, so a repeated scan does not re-read them.
-export async function selectOpenClaim({github,problem,event={},eventName,readEvidence,intake,wait=delay,excludeCommentIds,skipCommentIds,pollIntake=true,skipResumableIds,
- listPulls=listOpenPullRequests,listComments=pullRequestComments,checkBudget,selectedAuthors}){
+async function scanOpenClaim({github,problem,event={},eventName,readEvidence,intake,wait=delay,excludeCommentIds,skipCommentIds,pollIntake=true,skipResumableIds,
+ listPulls=listOpenPullRequests,listComments=pullRequestComments,checkBudget,selectedAuthors},stats,time=(_key,read)=>read()){
  const excluded=excludeCommentIds?new Set(Array.from(excludeCommentIds,Number).filter(positiveId)):null;
  const {deployment:d}=problem;
  if(![5,6].includes(d.protocolVersion)||github.repository!==d.repository)throw Error('Reviewed open research deployment required');
  const index=await readEvidence('index.json');
  if(index&&(!Array.isArray(index.entries)||index.entries.some(e=>!e||typeof e.id!=='string')))throw Error('Malformed evidence index');
  const entries=(index?.entries||[]).filter(entry=>openIndexScope(entry,d));
- let canonicalHead=await github.branchHead(d.branch);
+ let canonicalHead=await time('head',()=>github.branchHead(d.branch));
  // One selection pass memoizes ancestry per SHA and reads the live tree lazily,
  // only when a candidate was signed on an older canonical commit.
  const ancestry=new Map();let canonicalTree,strictBranch;
@@ -433,18 +481,19 @@ export async function selectOpenClaim({github,problem,event={},eventName,readEvi
  async function baseCurrent(claim,pr){
   if(pr.mergeable===false||pr.base?.ref!==d.branch)return false;
   if(claim.base===canonicalHead&&pr.base.sha===canonicalHead)return true;
-  return (await openClaimStillMergeable({github,claim,pr,canonicalHead,isAncestor,upToDateRequired,loadTree})).ok;
+  return (await time('ancestry',()=>openClaimStillMergeable({github,claim,pr,canonicalHead,isAncestor,upToDateRequired,loadTree}))).ok;
  }
 
  async function finalizedRequest(item,hash,poll){
   checkBudget?.();
-  let ready=await intake.has(item,hash);
+  let ready=await time('funding',()=>intake.has(item,hash));
   // The contributor may broadcast immediately after posting the signed comment.
   // Limit polling to the exact foreground event so background scans stay fast.
   for(let attempt=0;poll && pollIntake && !ready && attempt<4;attempt++){
    await wait(20000);
-   ready=await intake.has(item,hash);
+   ready=await time('funding',()=>intake.has(item,hash));
   }
+  if(stats&&!ready)stats.unfunded++;
   return ready;
  }
 
@@ -493,7 +542,7 @@ export async function selectOpenClaim({github,problem,event={},eventName,readEvi
   if(!report){
    // The branch may advance during selection; a fresh claim stays eligible only if
    // it is still an ancestor snapshot of the new head with no path collision.
-   const latest=await github.branchHead(d.branch);
+   const latest=await time('head',()=>github.branchHead(d.branch));
    if(latest!==canonicalHead){
     canonicalHead=latest;canonicalTree=undefined;
     if(!await baseCurrent(item.claim,pr))return null;
@@ -542,7 +591,7 @@ export async function selectOpenClaim({github,problem,event={},eventName,readEvi
   if(comment?.id!==commentId||typeof comment.issue_url!=='string'||!comment.issue_url.startsWith(prefix))return null;
   const suffix=comment.issue_url.slice(prefix.length);
   if(!/^[1-9][0-9]*$/.test(suffix)||!positiveId(Number(suffix)))return null;
-  const pr=await github.pr(Number(suffix));
+  const pr=await time('pr',()=>github.pr(Number(suffix)));
   try{requireClaimAuthor(await readOpenClaimComment({comment,problem,commentId}),comment,pr,d);}
   catch{
    try{
@@ -608,7 +657,7 @@ export async function selectOpenClaim({github,problem,event={},eventName,readEvi
  async function firstResumable(entries){
   for(const entry of entries){
    checkBudget?.();
-   if(excluded?.has(entry.commentId)||skipResumableIds?.has(entry.id))continue;
+   if(excluded?.has(entry.commentId)||skipResumableIds?.has(entry.id)){if(stats)stats.resumeSkips++;continue;}
    const item=await byCommentId(entry.commentId,{requireSaved:true});
    if(item&&item.id===entry.id)return item;
    skipResumableIds?.add(entry.id);
@@ -626,6 +675,7 @@ export async function selectOpenClaim({github,problem,event={},eventName,readEvi
  if(!prs)throw Error('Malformed PR queue');
  for await(const item of Array.isArray(prs)?prs.sort(oldest):prs){
   checkBudget?.();
+  if(stats)stats.rows++;
   // The list summary carries state/draft/base; only mergeable needs the full PR read,
   // which is deferred until a comment could actually be selected.
   if(item.state!=='open'||item.draft===true||item.base?.ref!==d.branch)continue;
@@ -634,15 +684,17 @@ export async function selectOpenClaim({github,problem,event={},eventName,readEvi
   let pr=null;
   for(const comment of comments.sort(oldest)){
    checkBudget?.();
-   if(excluded?.has(comment?.id)||waiting.has(comment?.id)||skipCommentIds?.has(comment?.id))continue;
+   if(stats)stats.comments++;
+   if(excluded?.has(comment?.id)||waiting.has(comment?.id)){if(stats)stats.excluded++;continue;}
+   if(skipCommentIds?.has(comment?.id)){if(stats)stats.skips++;continue;}
    // Exact pre-filters of candidate(): unparseable claims and terminal/credited index
    // entries can never be selected. No head-SHA pre-filter: a saved report stays
    // eligible on a moved head (eligibleOpenClaim recovery path).
    if(typeof comment?.body!=='string'||!comment.body.startsWith('Open-Mathematics-Claim: ')){if(positiveId(comment?.id))skipCommentIds?.add(comment.id);continue;}
    let parsed;
-   try{parsed=await readOpenClaimComment({comment,problem,commentId:comment.id});}catch{if(positiveId(comment?.id))skipCommentIds?.add(comment.id);continue;}
-   if(entries.some(e=>e.id===parsed.id&&(terminalEntry(e)||(e.status==='credited'&&e.needsResume!==true)))){skipCommentIds?.add(comment.id);continue;}
-   pr??=await github.pr(item.number);
+   try{parsed=await readOpenClaimComment({comment,problem,commentId:comment.id});}catch{if(stats)stats.invalid++;if(positiveId(comment?.id))skipCommentIds?.add(comment.id);continue;}
+   if(entries.some(e=>e.id===parsed.id&&(terminalEntry(e)||(e.status==='credited'&&e.needsResume!==true)))){if(stats)stats.terminal++;skipCommentIds?.add(comment.id);continue;}
+   pr??=await time('pr',()=>github.pr(item.number));
    // PRs signed on an ancestor of the live branch are scanned too (FIFO); candidate() checks ancestry and paths.
    if(pr.state!=='open'||pr.draft===true||pr.mergeable===false||pr.base?.ref!==d.branch){skipCommentIds?.add(comment.id);break;}
    const selected=await candidate(comment,pr);
@@ -1224,7 +1276,8 @@ async function main(){
  const preferVerified=preferOlder&&problem.policy.version===7&&largeQueues.has(github.repository.toLowerCase())&&
   preverifyWaitEnabled(process.env)&&automaticPrimary(process.env.GITHUB_EVENT_NAME,event);
  const window=preferVerified?primaryQueueWindow():null;
- const selectQueued=fallbackCovered=>selectOpenClaimOrQueue({github,problem,...trigger,readEvidence,intake,preferOlder,fallbackCovered,primaryScan:window?.options,
+ const trace=gate?undefined:{phase:'primary'};
+ const selectQueued=fallbackCovered=>selectOpenClaimOrQueue({github,problem,...trigger,readEvidence,intake,preferOlder,fallbackCovered,primaryScan:{...window?.options,trace},
   pollIntake:gate||process.env.OPEN_SELECT_INTAKE_POLL!=='0'});
  if(gate){
   const maxWaiting=gateWaitingLimit(process.env.OPEN_GATE_MAX_WAITING,GATE_MAX_WAITING);
@@ -1255,7 +1308,7 @@ async function main(){
   handoff:selected=>deploymentSuccessor({github,problem,event,selected,env:process.env,readEvidence,
    maxPulls:openQueuePageLimit(github.repository)*PAGE_SIZE}),
   scan:(excludeCommentIds,listPulls=primaryListing,until)=>selectOpenClaim({github,problem,eventName:'schedule',event:{},readEvidence,intake,pollIntake:false,
-   excludeCommentIds,...(until===undefined?{listPulls,skipCommentIds,skipResumableIds}:window.probe(until))}),
+   excludeCommentIds,trace,...(until===undefined?{listPulls,skipCommentIds,skipResumableIds}:window.probe(until))}),
   plan:candidate=>selectedBuildPlan({github,problem,selected:candidate,readEvidence,isolatedRejections:preferVerified}),
   pending,
   awaiting:preverifyHoldProbe({github,pending}),
