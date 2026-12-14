@@ -1,4 +1,5 @@
-import {intakeEnvironment,intakeMode,intakeSummary,probeEnabled} from '../src/formal-intake.mjs';
+import {intakeEnvironment,intakeSummary,probeEnabled} from '../src/formal-intake.mjs';
+import {capConfig,classifyIntakeFailure} from '../src/intake-cap.mjs';
 import {creditedIntakeRow,indexCreditedStatement} from './intake-index.mjs';
 // Execute the reviewed open research protocol for one selected signed claim. All
 // transaction stages use the same exact-call journal as the historical pilot.
@@ -1097,8 +1098,9 @@ export function openCreditDueAt(report){
 }
 
 /** Exact index.json entry for one open report (shared by the worker and the impact drain). */
-export function openIndexEntry({report,problem,claim,id,commentId,reportPath=`reports/${id}.json`}){
- const d=problem.deployment,creditDueAt=openCreditDueAt(report);
+export function openIndexEntry({report,problem,claim,id,commentId,reportPath=`reports/${id}.json`,env=process.env}){
+ const d=problem.deployment,creditDueAt=openCreditDueAt(report),cap=capConfig(env);
+ const failureKind=cap.enabled?classifyIntakeFailure(report):null;
  return {
   id,contract:d.contract,chainId:d.chainId,repository:d.repository,
   pr:claim.pr,head:claim.head,wallet:claim.wallet,policy:claim.policy,protocolCommit:claim.protocol_commit,
@@ -1112,6 +1114,8 @@ export function openIndexEntry({report,problem,claim,id,commentId,reportPath=`re
   dependencies:report.record?.evidence?.dependencies||[],report:reportPath,run:report.run,updatedAt:report.updatedAt,commentId,
   ...(report.registrationPendingSince?{registrationPendingSince:report.registrationPendingSince}:{}),
   ...(creditDueAt!==undefined?{creditDueAt,...(report.transactions.merge.finalityDeferredAt?{creditFinalityDeferred:true}:{})}:{}),
+  ...(cap.enabled&&positiveId(report.githubAuthorId)?{githubAuthorId:report.githubAuthorId}:{}),
+  ...(failureKind?{failureKind}:{}),
   needsResume:!report.completedAt&&!report.blockedConsensus&&!report.operatorStop&&!terminal.has(report.status)&&report.status!=='dependency-audit-pending',
  };
 }
@@ -1120,14 +1124,17 @@ export function openIndexEntry({report,problem,claim,id,commentId,reportPath=`re
 // tracks. A fresh registration rejection has no earlier decision to inherit.
 export function publishedOpenIndexEntry(args,previous){
  const entry=openIndexEntry(args);
- if([6,7].includes(args.problem.policy?.version)&&['approved','credited','invalid','rejected'].includes(entry.status)&&intakeMode('cooldown')!=='off')
+ const env=args.env??process.env,cap=capConfig(env);
+ const versions=cap.enabled?[6,7,8]:[6,7];
+ const recordDecidedAt=cap.enabled||env.OPEN_INTAKE_COOLDOWN!=='off';
+ if(versions.includes(args.problem.policy?.version)&&['approved','credited','invalid','rejected'].includes(entry.status)&&recordDecidedAt)
   entry.decidedAt=previous?.decidedAt||(previous?.status===entry.status?previous.updatedAt:entry.updatedAt);
  return entry;
 }
 
 // updateIndex (optional) owns the index read-modify-write: it hands apply the current index
 // and may call it again on a fresh read when its write was refused.
-export async function writeOpenReport({report,problem,claim,id,commentId,getFile,putFile,updateIndex}){
+export async function writeOpenReport({report,problem,claim,id,commentId,getFile,putFile,updateIndex,env=process.env}){
  const d=problem.deployment,reportPath=`reports/${id}.json`;
  let written;
  const appliesToClaim=entry=>entry.id===id&&openIndexScope(entry,d);
@@ -1143,7 +1150,7 @@ export async function writeOpenReport({report,problem,claim,id,commentId,getFile
   index.mode='live-github-studio';
   index.deployment=Object.fromEntries(['protocolVersion','contract','problem','repository','branch','chainId','windowSeconds'].map(key=>[key,d[key]]));
   const previous=index.entries.find(appliesToClaim);
-  const entry=publishedOpenIndexEntry({report,problem,claim,id,commentId,reportPath},previous);
+  const entry=publishedOpenIndexEntry({report,problem,claim,id,commentId,reportPath,env},previous);
   index.entries=index.entries.filter(entry=>!appliesToClaim(entry));
   index.entries.unshift(entry);
  };
@@ -1221,7 +1228,7 @@ export async function drainElapsedCreditedImpacts({github,problem,native,executo
    async function save(){
     otherReport.updatedAt=new Date(now()).toISOString();
     if(runUrl)otherReport.run=runUrl;
-    await writeOpenReport({report:otherReport,problem,claim,id:entry.id,commentId:entry.commentId,getFile,putFile,updateIndex});
+    await writeOpenReport({report:otherReport,problem,claim,id:entry.id,commentId:entry.commentId,getFile,putFile,updateIndex,env});
     if(syncComments){
      try{await syncOpenTrackingComment({github,prNumber:claim.pr,commentId:entry.commentId,
       body:formatOpenTrackingComment({report:otherReport,problem,candidate}),state:trackingState});}
@@ -1440,6 +1447,7 @@ async function main(){
   head:claim.head,base:claim.base,claim:envelope,commentId,commentCreatedAt:createdAt,transactions:{},
   startedAt:new Date().toISOString(),status:'verifying',
  };
+ if(capConfig(env).enabled&&positiveId(pr?.user?.id)&&!report.githubAuthorId)report.githubAuthorId=pr.user.id;
  if(!exactOpenReport(candidate,report,d)||!report.transactions||typeof report.transactions!=='object'||
   Array.isArray(report.transactions))throw Error('Report binding mismatch');
  if(terminal.has(report.status)||(report.status==='rejected'&&report.completedAt))throw Error('This exact claim has a terminal outcome');
@@ -1462,7 +1470,7 @@ async function main(){
    lastWritten=null;
    report.updatedAt=new Date().toISOString();
    report.run=`https://github.com/${d.repository}/actions/runs/${env.GITHUB_RUN_ID}`;
-   await writeOpenReport({report,problem,claim,id,commentId,getFile,putFile,updateIndex});
+   await writeOpenReport({report,problem,claim,id,commentId,getFile,putFile,updateIndex,env});
    const row=!indexedIntake&&creditedIntakeRow(report);
    if(row){
     try{await indexCreditedStatement(github,d.contract,row);indexedIntake=true;}

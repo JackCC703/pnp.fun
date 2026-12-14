@@ -268,3 +268,20 @@ test('the short receipt variable reaches the worker verbatim and defaults to emp
    assert.equal(evaluateExpression(expression,{vars:value===undefined?{}:{OPEN_WORKER_SHORT_RECEIPTS:value}}),value??'');
  }
 });
+
+test('intake-cap.yml skips before runner allocation unless OPEN_INTAKE_CAP is report or enforce on research',t=>{
+ for(const policy of policies){
+  const condition=jobCondition(render(policy,t)['intake-cap.yml'],'check');
+  const runs=(vars,baseRef='research')=>expressionIsTrue(condition,{
+   vars,
+   github:{event:{pull_request:{base:{ref:baseRef}}}},
+  });
+  for(const vars of [{},{OPEN_INTAKE_CAP:''},{OPEN_INTAKE_CAP:'off'},{OPEN_INTAKE_CAP:'0'},{OPEN_INTAKE_CAP:'false'},{OPEN_INTAKE_CAP:'1'}]){
+   assert.equal(runs(vars,'research'),false,JSON.stringify(vars));
+  }
+  assert.equal(runs({OPEN_INTAKE_CAP:'report'},'research'),true);
+  assert.equal(runs({OPEN_INTAKE_CAP:'enforce'},'research'),true);
+  assert.equal(runs({OPEN_INTAKE_CAP:'REPORT'},'research'),true);
+  assert.equal(runs({OPEN_INTAKE_CAP:'enforce'},'main'),false);
+ }
+});

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {assessIntake,cooldownUntil,intakeChecks,intakeEnvironment,intakeMode,intakeSummary,staticIntake,validateIntakeConfig} from '../src/formal-intake.mjs';
+import {assessIntake,intakeChecks,intakeEnvironment,intakeMode,intakeSummary,staticIntake,validateIntakeConfig} from '../src/formal-intake.mjs';
 import {creditedIntakeRow,indexCreditedStatement,readIntakeRows} from '../github/intake-index.mjs';
 import {gitBlobSha} from '../github/evidence-file.mjs';
 import {finishFormalIntake} from '../github/open-verify.mjs';
@@ -22,7 +22,7 @@ test('static intake is root-only and skips comments, strings and longer identifi
  for(const command of ['import X','module','prelude']){
   const input={...bundle,source:'/-\n  import Example\n-/\n  '+command};
   assert.equal(staticIntake(input,env('static','report')).line,4);
-  assert.throws(()=>staticIntake(input,env('static','enforce')),/Line 4/);
+  assert.throws(()=>staticIntake(input,env('static','enforce')),err=>/Line 4/.test(err.message)&&err.code==='INTAKE_STATIC');
  }
  const clean={...bundle,source:'/- module\n prelude\n-/\ndef modules := "import T"\n-- prelude'};
  assert.deepEqual(staticIntake(clean,env('static','enforce')),{status:'pass'});
@@ -59,7 +59,7 @@ for(const mode of ['off','report','enforce']){
    [probe.target,{},true],[probe.target,{targetRoots:['EthLib']},true],
    [probe.target,{targetRoots:['Statement','Init']},false]
   ]){
-   if(mode==='enforce'&&!hit)assert.throws(()=>run(target,config),/Isolated verifier rejected: Target rule failed.*root statement uses a declaration/);
+   if(mode==='enforce'&&!hit)assert.throws(()=>run(target,config),err=>/Isolated verifier rejected: Target rule failed.*root statement uses a declaration/.test(err.message)&&err.code==='INTAKE_TARGET');
    else assert.equal(run(target,config)?.target?.status,mode==='off'?undefined:hit?'pass':'finding');
   }
  });
@@ -68,7 +68,7 @@ for(const mode of ['off','report','enforce']){
   const vars=env('trivial',mode);
   const check=(options,status)=>{
    const run=()=>assess({env:vars,...options});
-   if(mode==='enforce'&&status==='finding')assert.throws(run,/Triviality rule failed \(1\/2 parts closed.*revise the root statement/);
+   if(mode==='enforce'&&status==='finding')assert.throws(run,err=>/Triviality rule failed \(1\/2 parts closed.*revise the root statement/.test(err.message)&&err.code==='INTAKE_TRIVIAL');
    else assert.equal(run()?.parts?.status,mode==='off'?undefined:status);
   };
   check({},'finding');
@@ -77,7 +77,8 @@ for(const mode of ['off','report','enforce']){
   check({env:{...vars,OPEN_INTAKE_TRIVIAL_THRESHOLD:'1'},config:{trivialThreshold:0}},'pass');
   for(const value of ['', 'bad', '-1', '1.1'])
    check({env:{...vars,OPEN_INTAKE_TRIVIAL_THRESHOLD:value},config:{trivialThreshold:1}},'pass');
-  check({kind:'counterexample'},'exempt');
+  // Contributor-supplied kind='counterexample' must never exempt from triviality.
+  check({kind:'counterexample'},'finding');
   const milestone={id:'bound',statement_hash:hash};
   check({milestones:[milestone]},'exempt');
   check({milestones:[{...milestone,retired:true}]},'finding');
@@ -109,11 +110,13 @@ test('target and triviality failures reach the worker when the credit index is u
  assert.equal(warnings.mock.callCount(),0);
 });
 
-test('simultaneous failures explain both changes and exemptions only apply to triviality',()=>{
+test('simultaneous failures explain both changes and only active milestones exempt triviality',()=>{
  const opts={env:{...env('target','enforce'),OPEN_INTAKE_TRIVIAL:'enforce'},probe:{...probe,target:librariesOnly}};
- assert.throws(()=>assess(opts),/Target rule failed.*Triviality rule failed/);
+ assert.throws(()=>assess(opts),error=>/Target rule failed.*Triviality rule failed/.test(error.message)&&error.code==='INTAKE_TARGET');
  assert.throws(()=>assess({...opts,kind:'counterexample'}),error=>
-  /Target rule failed/.test(error.message)&&!error.message.includes('Triviality rule failed'));
+  /Target rule failed.*Triviality rule failed/.test(error.message)&&error.code==='INTAKE_TARGET');
+ assert.throws(()=>assess({...opts,milestones:[{id:'bound',statement_hash:hash}]}),error=>
+  /Target rule failed/.test(error.message)&&!error.message.includes('Triviality rule failed')&&error.code==='INTAKE_TARGET');
 });
 
 test('worker forwards the probe budget and threshold override',()=>{
@@ -128,7 +131,7 @@ test('worker forwards the probe budget and threshold override',()=>{
 test('duplicate enforcement uses the independent audited hash and names the earlier record',()=>{
  assert.equal(assess({env:off}),undefined);
  assert.equal(assess({env:env('duplicate','report')}).duplicate.id,id);
- assert.throws(()=>assess({env:env('duplicate','enforce')}),new RegExp(id));
+ assert.throws(()=>assess({env:env('duplicate','enforce')}),err=>new RegExp(id).test(err.message)&&err.code==='INTAKE_DUPLICATE');
  assert.equal(assess({env:env('duplicate','enforce'),statementHash:'0'.repeat(64)}).duplicate.status,'no-indexed-match');
  assert.equal(assess({env:env('duplicate','enforce'),index:null}).duplicate.status,'unavailable');
 });
@@ -150,21 +153,6 @@ test('probe unavailable produces a signed-result field and tracker text in every
   assert.match(intakeSummary(result),/probe unavailable/);
   assert.equal(result.parts,undefined);
  }
-});
-
-test('cooldown starts at failure six, caps at twelve hours and never mutates the queue',()=>{
- const now=Date.now(),wallet=contract;
- const rows=Array.from({length:35},(_,i)=>({wallet,status:i%2?'rejected':'invalid',updatedAt:new Date(now-i*1000).toISOString()}));
- const snapshot=structuredClone(rows);
- for(const mode of ['off','report','enforce']){
-  const vars=env('cooldown',mode);
-  assert.equal(cooldownUntil(rows.slice(0,5),wallet,vars,now),undefined);
-  assert.equal(cooldownUntil(rows.slice(0,6),wallet,vars,now),mode==='off'?undefined:new Date(now+1800000).toISOString());
-  assert.equal(cooldownUntil(rows,wallet,vars,now),mode==='off'?undefined:new Date(now+43200000).toISOString());
-  assert.equal(cooldownUntil(rows,wallet,vars,now+43200000),undefined);
-  for(const status of ['credited','approved'])assert.equal(cooldownUntil([{...rows[0],status},...rows],wallet,vars,now),undefined);
- }
- assert.deepEqual(rows,snapshot);
 });
 
 test('only a credited formal report is indexed and conflicting evidence writes are retried',async()=>{

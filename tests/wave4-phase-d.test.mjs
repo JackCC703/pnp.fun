@@ -100,7 +100,7 @@ function renderFor(version,t){
 test('Policy v8 renders a ratchet image step and a pinned preflight; v7 renders a Lean-only preflight; v5-v6 render no ratchet or preflight workflow',t=>{
  for(const version of [5,6,7]){
   const {out,read}=renderFor(version,t);
-  assert.deepEqual(out.files,version===7?['research.yml','federation.yml','preflight.yml','preverify.yml','verify-readiness.yml']:['research.yml','federation.yml','preverify.yml','verify-readiness.yml']);
+  assert.deepEqual(out.files,version===7?['research.yml','federation.yml','preflight.yml','preverify.yml','intake-cap.yml','verify-readiness.yml']:['research.yml','federation.yml','preverify.yml','intake-cap.yml','verify-readiness.yml']);
   assert.doesNotMatch(read('research.yml'),/ratchet/i);
   if(version===7){
    const v7preflight=read('preflight.yml');
@@ -112,7 +112,7 @@ test('Policy v8 renders a ratchet image step and a pinned preflight; v7 renders 
   }
  }
  const {out,read}=renderFor(8,t);
- assert.deepEqual(out.files,['research.yml','federation.yml','preflight.yml','preverify.yml','verify-readiness.yml']);
+ assert.deepEqual(out.files,['research.yml','federation.yml','preflight.yml','preverify.yml','intake-cap.yml','verify-readiness.yml']);
  const research=read('research.yml');
  assert.match(research,/name: Build pinned isolated Lean\n        if: steps\.claim\.outputs\.comment_id != '' && steps\.claim\.outputs\.needs_lean != 'false'\n        timeout-minutes: 90\n        run: bash github\/build-full-lean-v7\.sh/);
  assert.match(research,/name: Build pinned isolated ratchet checker\n        if: steps\.claim\.outputs\.comment_id != '' && steps\.claim\.outputs\.needs_ratchet != 'false'\n        timeout-minutes: 90\n        run: bash github\/build-ratchet-v1\.sh\n        env:\n          RATCHET_V1_IMAGE: \$\{\{ vars\.RATCHET_V1_IMAGE \|\| '' \}\}\n      - name: Verify and implement/);

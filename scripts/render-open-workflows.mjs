@@ -24,9 +24,12 @@ const v8=policy.version===8;
 const ratchetEnv=`\n        env:\n          RATCHET_V1_IMAGE: \${{ vars.RATCHET_V1_IMAGE || '' }}`;
 // Ratchet-only Policy v8 tracks never build Lean, so they get no Lean-only steps.
 const ratchetOnly=v8&&policy.checker==='equivalence-ratchet-v1';
-const intakeEnv=[...intakeChecks.map(check=>'OPEN_INTAKE_'+check.toUpperCase()),...intakeSettings].map(name=>{
+const intakeEnv=[...intakeChecks.filter(check=>check!=='cooldown').map(check=>'OPEN_INTAKE_'+check.toUpperCase()),...intakeSettings].map(name=>{
  return `      ${name}: \${{ vars.${name} || '' }}`;
 }).join('\n');
+const capVars=['OPEN_INTAKE_CAP','OPEN_INTAKE_UNCREDITED_POOL','OPEN_INTAKE_FAILURE_LOCKOUT'];
+const capEnv=indent=>capVars.map(name=>`${indent}${name}: \${{ vars.${name} || '' }}`).join('\n');
+const targetBranch=descriptor.branch??'research';
 const leanV7=v7&&!ratchetOnly;
 const claimFirst=requiresSubmittedClaim(descriptor.repository);
 // Both funded paths use the same guarded image setup. Preflight, readiness
@@ -119,6 +122,7 @@ ${checkouts}      - name: Check for work before queueing for the executor
         run: node github/open-select.mjs --gate
         env:
           OPEN_INTAKE_SINCE: \${{ vars.OPEN_INTAKE_SINCE || '' }}
+${capEnv('          ')}
           OPEN_GATE_MAX_WAITING: \${{ vars.OPEN_GATE_MAX_WAITING || '' }}
           OPEN_GATE_SCHEDULE_MAX_WAITING: \${{ vars.OPEN_GATE_SCHEDULE_MAX_WAITING || '' }}
           GITHUB_TOKEN: \${{ github.token }}${studioKey}
@@ -142,6 +146,7 @@ ${executorConcurrency}
     env:
       OPEN_MATH_PROBLEM_DIR: \${{ github.workspace }}/problem
 ${intakeEnv}
+${capEnv('      ')}
       # Passed only when it is one of the budgets the timeout above knows.
       OPEN_WORKER_BUDGET_MINUTES: \${{ contains(fromJSON('${JSON.stringify(WORKER_BUDGETS)}'), vars.OPEN_WORKER_BUDGET_MINUTES) && vars.OPEN_WORKER_BUDGET_MINUTES || '' }}
       OPEN_PREVERIFY_SWEEP: \${{ vars.OPEN_PREVERIFY_SWEEP || '' }}
@@ -469,6 +474,7 @@ jobs:
       OPEN_MATH_PROBLEM_DIR: \${{ github.workspace }}/problem
       OPEN_MATH_VERIFIER_DIR: \${{ github.workspace }}/protocol
 ${intakeEnv}
+${capEnv('      ')}
     steps:
 ${sweepClock}${checkouts}      - name: Select a funded claim for pre-verification
         id: prepare
@@ -545,6 +551,51 @@ ${freeDisk('')}      - name: Build pinned Lean image
         working-directory: protocol
         run: python3 ../problem/.github/check-verifier.py ../problem
 `;
-const outputs={'research.yml':research,'federation.yml':federation,...(v7?{'preflight.yml':preflight}:{}),'preverify.yml':preverify,...(ratchetOnly?{}:{'verify-readiness.yml':verifyReadiness})};
+const intakeCap=`name: Intake Cap
+on:
+  pull_request_target:
+    types: [opened, reopened]
+    branches: [${targetBranch}]
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  check:
+    if: >-
+      github.event.pull_request.base.ref == '${targetBranch}' &&
+      (vars.OPEN_INTAKE_CAP == 'report' || vars.OPEN_INTAKE_CAP == 'enforce')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Read reviewed problem configuration from main
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: main
+          path: problem
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Read the pinned protocol implementation
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: MuncleUscles/pnp.fun
+          ref: ${protocolCommit}
+          path: protocol
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22.22.0
+          cache: npm
+          cache-dependency-path: protocol/package-lock.json
+      - working-directory: protocol
+        run: npm ci --ignore-scripts
+      - name: Check contributor in-flight cap
+        run: node protocol/github/open-intake-cap.mjs
+        env:
+          GITHUB_TOKEN: \${{ secrets.GITHUB_TOKEN }}
+          OPEN_PROBLEM_DIR: problem
+${capEnv('          ')}
+`;
+const outputs={'research.yml':research,'federation.yml':federation,...(v7?{'preflight.yml':preflight}:{}),'preverify.yml':preverify,'intake-cap.yml':intakeCap,...(ratchetOnly?{}:{'verify-readiness.yml':verifyReadiness})};
 fs.mkdirSync(path.join(directory,'.github/workflows'),{recursive:true});for(const [name,value]of Object.entries(outputs))fs.writeFileSync(path.join(directory,'.github/workflows',name),value);
 console.log(JSON.stringify({protocolCommit,files:Object.keys(outputs)}));
