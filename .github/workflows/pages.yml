@@ -17,7 +17,8 @@ jobs:
   deploy:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    # Allow a full paced ledger refresh when a push cannot reuse the last snapshot.
+    timeout-minutes: 65
     defaults:
       run:
         working-directory: protocol
