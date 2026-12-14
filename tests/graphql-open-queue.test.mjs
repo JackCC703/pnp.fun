@@ -47,14 +47,14 @@ async function signClaimComment({pr,commentId,head=HEAD,base=BASE,slug=`claim-${
  return {claim,body,createdAt:CREATED};
 }
 
-test('only the two large reviewed queues scan up to 1,000 pull requests',()=>{
- assert.equal(openQueuePageLimit(REPO),10);
- assert.equal(openQueuePageLimit('MuncleUscles/pq-evm-blueprints'),10);
+test('only the two large reviewed queues scan up to 2,000 pull requests',()=>{
+ assert.equal(openQueuePageLimit(REPO),20);
+ assert.equal(openQueuePageLimit('MuncleUscles/pq-evm-blueprints'),20);
  assert.equal(openQueuePageLimit('MuncleUscles/pq-theory'),5);
  assert.equal(openQueuePageLimit('Other/verified-ethereum'),5);
 });
 
-for(const [total,pr,pages] of [[120,115,3],[623,1,13],[623,623,13]])
+for(const [total,pr,pages] of [[120,115,3],[623,1,13],[623,623,13],[1651,1007,34]])
 test(`selection, sweep and offset find a funded claim on PR #${pr} of ${total} in ${pages} GraphQL pages each`,async()=>{
  const problem=problemFixture();
  const target=await signClaimComment({pr,commentId:90115});
@@ -421,12 +421,12 @@ test('the GraphQL listing stops at maxPages x 100 pull requests',async()=>{
  calls=0;
  const warned=[],options={log:{warn:line=>warned.push(line)}};
  const limit=openQueuePageLimit(REPO);
- assert.equal((await listOpenPullRequests(github,'research',limit,options)).length,1000);
- assert.equal(calls,20);
- assert.match(warned.at(-1),/GraphQL scan reached the 1000 pull request limit/);
+ assert.equal((await listOpenPullRequests(github,'research',limit,options)).length,2000);
+ assert.equal(calls,40);
+ assert.match(warned.at(-1),/GraphQL scan reached the 2000 pull request limit/);
  calls=0;
- assert.equal((await queueNumbers(lazyOpenPullRequests(github,'research',limit,options))).length,1000);
- assert.equal(calls,20);
+ assert.equal((await queueNumbers(lazyOpenPullRequests(github,'research',limit,options))).length,2000);
+ assert.equal(calls,40);
  let restCalls=0;
  const outage={...github,graphql:async()=>{throw Error('GitHub 403');},
   request:async()=>{restCalls++;return Array.from({length:100},(_,i)=>({number:i+1}));}};

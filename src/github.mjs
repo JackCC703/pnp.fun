@@ -1,40 +1,124 @@
+import {createHash} from 'node:crypto';
 import {canonical,digest} from './security.mjs';
 
 import {boundedJSON} from './bounded-json.mjs';
-import {CanonicalMergeMismatch,addedContributionPaths,ancestorSnapshotCurrent,readCanonicalTree,readCommitTree,verifyCanonicalMergeCommit} from './canonical-ancestor.mjs';
+import {CanonicalMergeMismatch,addedContributionPaths,ancestorSnapshotCurrent,readCanonicalTree,readCommitTree,requireCompleteTree,verifyCanonicalMergeCommit} from './canonical-ancestor.mjs';
+
+// Keep only successful object reads. In particular, a full SHA in a URL does
+// not make checks, branch membership, or the evidence ref immutable.
+const objectPath=/^\/git\/(commits|blobs|trees)\/([a-f0-9]{40})(\?recursive=1)?$/;
+const comparisonPath=/^\/compare\/([a-f0-9]{40})\.\.\.([a-f0-9]{40})$/;
+const shaPattern=/^[a-f0-9]{40}$/;
+const maxObjects=128,maxObjectBytes=16*1024*1024;
+function cacheableObject(path,data){
+  const pair=comparisonPath.exec(path);
+  if(pair)return data?.status==='ahead'&&data.behind_by===0&&data.merge_base_commit?.sha===pair[1]&&
+    Number.isSafeInteger(data.ahead_by)&&data.ahead_by>0&&data.base_commit?.sha===pair[1]&&
+    Array.isArray(data.commits)&&data.commits.at(-1)?.sha===pair[2];
+  const [,type,sha,recursive]=objectPath.exec(path);
+  if(data?.sha!==sha)return false;
+  if(type==='trees'){
+    requireCompleteTree(data);
+    return data.tree.every(entry=>shaPattern.test(entry.sha));
+  }
+  if(recursive)return false;
+  if(type==='commits')return shaPattern.test(data.tree?.sha)&&Array.isArray(data.parents)&&
+    data.parents.every(parent=>shaPattern.test(parent?.sha));
+  if(data.encoding!=='base64'||typeof data.content!=='string'||data.content.length>maxObjectBytes)return false;
+  const bytes=Buffer.from(data.content,'base64');
+  return bytes.length===data.size&&bytes.toString('base64')===data.content.replace(/[\r\n]/g,'')&&
+    createHash('sha1').update('blob '+bytes.length+'\0').update(bytes).digest('hex')===sha;
+}
+
+// Serialized copies keep each result private to the caller. Bound both the
+// number of small objects and the bytes retained by large recursive trees.
+class GitObjectCache {
+  entries=new Map();
+  bytes=0;
+  get(key){
+    const bytes=this.entries.get(key);
+    if(!bytes)return;
+    this.entries.delete(key);
+    this.entries.set(key,bytes);
+    return JSON.parse(bytes.toString());
+  }
+  put(key,path,data){
+    if(this.entries.has(key))return;
+    try{
+      if(!cacheableObject(path,data))return;
+      const json=JSON.stringify(data);
+      if(Buffer.byteLength(json)>maxObjectBytes)return;
+      const bytes=Buffer.from(json);
+      while(this.entries.size>=maxObjects||this.bytes+bytes.length>maxObjectBytes){
+        const oldest=this.entries.keys().next().value;
+        this.bytes-=this.entries.get(oldest).length;
+        this.entries.delete(oldest);
+      }
+      this.entries.set(key,bytes);
+      this.bytes+=bytes.length;
+    }catch{
+      // The normal caller still validates the original response.
+    }
+  }
+}
 
 export class GitHub {
+  #objects=new GitObjectCache();
+  #core=null;
+  #totals={cached:0,graphql:0,write:0,evidence:0,actions:0,git:0,pulls:0,other:0};
+  requestCounts(){return {...this.#totals};}
   constructor({repository,token,fetcher=fetch}){if(!/^[\w.-]+\/[\w.-]+$/.test(repository))throw Error('Repository enrollment required');this.repository=repository;this.token=token;this.fetcher=fetcher;this.requests=0;this.rate=null;}
-  // The job token's request limit is per repository and hour. Every response says what is
-  // left; keep the latest so a caller can log it (reads only, never changes a request).
+  // Keep the latest response for logging. For admission use the core budget
+  // separately: other resources may have a different allowance and reset time.
   noteResponse(r){
     this.requests++;
-    const header=name=>{const value=Number(r?.headers?.get?.(name));return Number.isFinite(value)?value:null;};
+    const header=name=>{const raw=r?.headers?.get?.(name);return raw!=null&&/^\d+$/.test(raw)?Number(raw):null;};
     const remaining=r?.headers?.get?.('x-ratelimit-remaining')==null?null:header('x-ratelimit-remaining');
     if(remaining!==null)this.rate={remaining,limit:header('x-ratelimit-limit'),reset:header('x-ratelimit-reset'),resource:r.headers.get('x-ratelimit-resource')||null};
+    if(remaining!==null&&this.rate.resource==='core'&&this.rate.reset>0&&this.rate.limit>0){
+      // Responses to overlapping reads may finish out of order.
+      if(!this.#core||this.rate.reset>this.#core.reset||
+        (this.rate.reset===this.#core.reset&&remaining<this.#core.remaining))this.#core=this.rate;
+    }
   }
+  coreQuota(){return this.#core&&{...this.#core};}
   usage(){return {requests:this.requests,...(this.rate||{})};}
   async request(path,{method='GET',body,maxResponseBytes}={}){
     if(maxResponseBytes!==undefined&&(!Number.isSafeInteger(maxResponseBytes)||maxResponseBytes<1))throw Error('Positive GitHub response byte limit required');
+    const immutable=method==='GET'&&body===undefined&&typeof path==='string'&&(objectPath.test(path)||comparisonPath.test(path));
+    // A hit must have passed the same transport limit, including redirect policy.
+    const key=immutable&&`${this.repository}:${maxResponseBytes??''}:${path}`;
+    if(key){
+      const cached=this.#objects.get(key);
+      if(cached!==undefined){this.#totals.cached++;return cached;}
+    }
     const r=await this.fetcher(`https://api.github.com/repos/${this.repository}${path}`,{method,headers:{Accept:'application/vnd.github+json',...(this.token?{Authorization:`Bearer ${this.token}`}:{ }),'X-GitHub-Api-Version':'2022-11-28','Content-Type':'application/json'},body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(15000),...(maxResponseBytes===undefined?{}:{redirect:'error'})});
     this.noteResponse(r);
+    // Fixed labels only. URLs and payloads may contain contributor data.
+    const category=method!=='GET'?'write':path.startsWith('/contents/')?'evidence':
+      path.startsWith('/actions/')?'actions':/^\/(?:git|compare)\//.test(path)?'git':
+      /^\/(?:pulls|issues)\//.test(path)?'pulls':'other';
+    this.#totals[category]++;
     if(!r.ok){
       const err=Error(`GitHub ${r.status}`);
-      if(r.status===403&&r.headers?.get?.('x-ratelimit-remaining')==='0'){
+      if((r.status===403||r.status===429)&&r.headers?.get?.('x-ratelimit-remaining')==='0'){
         err.code='GITHUB_RATE_LIMIT';
         const reset=Number(r.headers.get('x-ratelimit-reset'));
         if(Number.isFinite(reset)&&reset>0)err.retryAfterSeconds=Math.max(1,Math.ceil(reset-Date.now()/1000));
       }
       throw err;
     }
-    return r.status===204?null:maxResponseBytes===undefined?r.json():boundedJSON(r,maxResponseBytes);
+    const data=r.status===204?null:await (maxResponseBytes===undefined?r.json():boundedJSON(r,maxResponseBytes));
+    if(key&&r.status===200&&!r.redirected)this.#objects.put(key,path,data);
+    return data;
   }
   async graphql(query,variables={}){
     if(!this.token)throw Error('GitHub token required for GraphQL');
+    this.#totals.graphql++;
     const r=await this.fetcher('https://api.github.com/graphql',{method:'POST',headers:{Accept:'application/vnd.github+json',Authorization:`Bearer ${this.token}`,'X-GitHub-Api-Version':'2022-11-28','Content-Type':'application/json'},body:JSON.stringify({query,variables}),signal:AbortSignal.timeout(20000)});
     if(!r.ok){
       const err=Error(`GitHub ${r.status}`);
-      if(r.status===403&&r.headers?.get?.('x-ratelimit-remaining')==='0'){
+      if((r.status===403||r.status===429)&&r.headers?.get?.('x-ratelimit-remaining')==='0'){
         err.code='GITHUB_RATE_LIMIT';
         const reset=Number(r.headers.get('x-ratelimit-reset'));
         if(Number.isFinite(reset)&&reset>0)err.retryAfterSeconds=Math.max(1,Math.ceil(reset-Date.now()/1000));
@@ -43,7 +127,13 @@ export class GitHub {
     }
     const payload=await r.json();
     if(Array.isArray(payload?.errors)&&payload.errors.length){
-      if(payload.errors.some(e=>e?.type==='RATE_LIMITED')){const err=Error('GitHub 429');err.code='GITHUB_RATE_LIMIT';throw err;}
+      if(payload.errors.some(e=>e?.type==='RATE_LIMITED')){
+        const err=Error('GitHub 429');err.code='GITHUB_RATE_LIMIT';
+        const reset=Number(r.headers?.get?.('x-ratelimit-reset'));
+        if(r.headers?.get?.('x-ratelimit-remaining')==='0'&&Number.isFinite(reset)&&reset>0)
+          err.retryAfterSeconds=Math.max(1,Math.ceil(reset-Date.now()/1000));
+        throw err;
+      }
       const err=Error(`GitHub GraphQL: ${payload.errors[0]?.message||'query failed'}`);
       err.code='GITHUB_GRAPHQL_ERROR';
       throw err;
