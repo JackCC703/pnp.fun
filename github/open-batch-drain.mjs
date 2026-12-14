@@ -9,8 +9,8 @@ import {verifyOpenCheckout} from '../src/open-research.mjs';
 import {walletIntake} from '../src/wallet-intake.mjs';
 import {EvidenceChangedElsewhere,readEvidenceFile} from './evidence-file.mjs';
 import {recoverExecutorOperation,recoverResearchOperation,temporaryResearchFailure} from './research-recovery.mjs';
-import {lazyOpenPullRequests,listOpenPullRequests,MAX_OPEN_PR_PAGES,pullRequestComments,loadWorkflowOpenProblem,needsDockerPlan,openIndexScope,positiveId,preverifyWaitEnabled,releaseOnlyClaim,selectOpenClaim,selectedBuildPlan,signedBefore,withChainPolicyGrace} from './open-select.mjs';
-import {createOpenOperatorClients,createOpenPriorCache,executeOpenClaim,openCreditDueAt,openPipelineEnabled,safeError,WINDOW_MARGIN_MS} from './open-worker.mjs';
+import {lazyOpenPullRequests,listOpenPullRequests,MAX_OPEN_PR_PAGES,pullRequestComments,loadWorkflowOpenProblem,needsDockerPlan,exactOpenReport,openIndexScope,positiveId,preverifyWaitEnabled,releaseOnlyClaim,selectOpenClaim,selectedBuildPlan,signedBefore,withChainPolicyGrace} from './open-select.mjs';
+import {createOpenOperatorClients,createOpenPriorCache,executeOpenClaim,confirmedDuplicateRegistration,openIndexEntry,openCreditDueAt,openPipelineEnabled,safeError,WINDOW_MARGIN_MS} from './open-worker.mjs';
 import {pathsCollide,requiresUpToDateBranch,submissionSlugCandidatePaths} from '../src/canonical-ancestor.mjs';
 import {PREVERIFY_RUN_MAX_AGE_MS,fetchVerifiedPreverifyArtifact,preverifyArtifactName,preverifyHoldProbe,preverifyPendingReader,preverifyStartedName} from './preverify-cache.mjs';
 import {clientFor,sleep} from './runtime.mjs';
@@ -569,6 +569,10 @@ export async function drainOpenClaimPipeline({
   // Save any exception immediately, then join every task before releasing
   // the executor lock. An uncertain journal is recovered by the next run.
   job.done=step('start',selected,{...call,parallelStart}).then(result=>{
+   if(result?.id===id&&result.commentId===commentId&&result.status==='registration-rejected'&&!writer.stopped){
+    job.rejection={selected,result};
+    return;
+   }
    if(result?.id!==id||result?.commentId!==commentId||result?.windowDeferred!==true){
     starting=false;
     if(!halted)stopReason='concurrent-recovery';
@@ -581,6 +585,20 @@ export async function drainOpenClaimPipeline({
    writer.stop();
    halted=true;
   }).finally(()=>{job.finished=true;});
+ }
+ // The index was read after this task finished. Require exactly the entry
+ // that the confirmed report produced, including its timestamp and run.
+ async function publishedRejection({selected,result},index){
+  const {id,commentId,claim}=selected;
+  if(!Array.isArray(index?.entries)||index.mode!=='live-github-studio'||!openIndexScope(index.deployment,d)||
+     index.deployment.protocolVersion!==d.protocolVersion||index.deployment.branch!==d.branch)return false;
+  const entries=index.entries.filter(e=>e.id===id&&openIndexScope(e,d));
+  if(entries.length!==1||entries[0].needsResume!==false||entries[0].status!=='rejected')return false;
+  const report=await readEvidence(`reports/${id}.json`);
+  if(!exactOpenReport(selected,report,d)||report.status!=='rejected'||!report.completedAt||
+     report.registrationRejection?.hash!==result.hash||report.transactions?.register?.hash!==result.hash||
+     !confirmedDuplicateRegistration(result,writer,report))return false;
+  return digest(entries[0])===digest(openIndexEntry({report,problem,claim,id,commentId}));
  }
  async function waitForProgress(pending){
   // A new provisional review or a due settlement is enough to wake us.
@@ -981,6 +999,10 @@ export async function drainOpenClaimPipeline({
   const finished=[...running.values()].filter(job=>job.finished);
   const {flight:published,index,resuming}=await readFlight();
   for(const job of finished){
+   if(job.rejection&&!await publishedRejection(job.rejection,index)){
+    starting=false;stopReason='concurrent-recovery';
+    log.warn('Pipeline: registration rejection absent from fresh journal. Stopping admission for recovery.');
+   }
    if(job.window&&!published.some(f=>f.id===job.id&&f.commentId===job.commentId)){
     starting=false;stopReason='concurrent-recovery';
     log.warn('Pipeline: completed review absent from fresh journal. Stopping admission for recovery.');
@@ -1166,6 +1188,13 @@ export async function drainOpenClaimPipeline({
    if(choice?.selected){
     const {selected,keys}=choice;
     if(halted||writer?.stopped||!starting||remaining()<=startReserveMs)continue;
+    // A duplicate may have completed during selection. Read its final
+    // journal before starting another claim, even an independent one.
+    if([...running.values()].some(job=>job.rejection)){
+     rejectedStarts.delete(selected.commentId);
+     lastScanAt=-Infinity;
+     continue;
+    }
     const parallel=writer&&!resuming&&keys?.known&&keys.proof&&keys.wallet&&keys.author&&
      !selected.retryHash&&!selected.recoveryOnly&&!choice.discovery&&!keys.savedStatus&&
      !rejectedStarts.has(selected.commentId)&&!running.has(selected.id);
