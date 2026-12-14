@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {execFileSync} from 'node:child_process';
-import {buildOpenSite,parseOpenSiteArgs,publishedFeedRows,publishesAttribution,lastPublishedAttribution} from '../scripts/build-open-site.mjs';
+import {buildOpenSite,capturePrimaryLedger,parseOpenSiteArgs,publishedFeedRows,publishesAttribution,lastPublishedAttribution} from '../scripts/build-open-site.mjs';
 import {PublishedDataUnavailable} from '../scripts/published-data.mjs';
 import {otherTrackContracts} from '../public/open/problem-directory.mjs';
 import {initiativeIds} from '../public/open/initiative-activity.mjs';
@@ -12,6 +12,67 @@ import deployments from '../public/open/wallet-tracks.json' with {type:'json'};
 import {sha256} from '../src/open-research.mjs';
 
 const json=value=>JSON.stringify(value,null,2)+'\n';
+const slots='Server busy: all 8 execution slots occupied, retry later';
+const busyCapture=`GenLayer RPC error (gen_call): ${slots}
+JsonRpcVersionUnsupportedError: Version of JSON-RPC protocol is not supported.
+
+Details: ${slots}`;
+function primaryFixture(t,failures){
+ const protocolRoot=fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(),'primary-capture-')));
+ t.after(()=>fs.rmSync(protocolRoot,{recursive:true,force:true}));
+ const directory=path.join(protocolRoot,'problem'),destination=path.join(protocolRoot,'site');
+ const output=path.join(destination,'ledger-snapshot.json');
+ fs.mkdirSync(path.join(protocolRoot,'scripts'));fs.mkdirSync(destination);
+ fs.writeFileSync(path.join(protocolRoot,'scripts/capture-open-ledger.mjs'),`
+  import fs from 'node:fs';
+  const [problem,file]=process.argv.slice(2);
+  fs.appendFileSync(file+'.calls','x');
+  const attempt=fs.statSync(file+'.calls').size;
+  const failure=${JSON.stringify(failures)}[attempt-1];
+  if(failure){
+   fs.writeFileSync(file,'stale');
+   fs.writeFileSync(file+'.pending','partial');
+   console.error(failure);
+   process.exitCode=1;
+  }else{
+   if(fs.existsSync(file+'.pending')||fs.existsSync(file))throw Error('stale capture');
+   fs.writeFileSync(file,JSON.stringify({problem,cwd:process.cwd(),attempt}));
+  }`);
+ const env={GITHUB_ACTIONS:'true',GITHUB_REPOSITORY:'MuncleUscles/pnp.fun',
+  GITHUB_WORKFLOW_REF:'MuncleUscles/pnp.fun/.github/workflows/pages.yml@refs/heads/main'};
+ const delays=[];
+ const run=()=>capturePrimaryLedger({protocolRoot,directory,destination},{env,wait:async ms=>delays.push(ms)});
+ return {run,env,delays,protocolRoot,directory,output,calls:()=>fs.statSync(output+'.calls').size};
+}
+
+test('primary capture retries a failed Pages gen_call once under the same pin with a fresh snapshot',async t=>{
+ t.mock.method(console,'warn',()=>{});
+ const f=primaryFixture(t,[busyCapture]);
+ await f.run();
+ assert.equal(f.delays.length,1);
+ assert.ok(f.delays[0]>=24000&&f.delays[0]<=30000);
+ assert.deepEqual(JSON.parse(fs.readFileSync(f.output)),{problem:f.directory,cwd:f.protocolRoot,attempt:2});
+});
+test('primary capture aborts after the second busy response',async t=>{
+ t.mock.method(console,'warn',()=>{});
+ const f=primaryFixture(t,[busyCapture,busyCapture]);
+ await assert.rejects(f.run(),{status:1});
+ assert.equal(f.calls(),2);
+ assert.equal(f.delays.length,1);
+ assert.equal(fs.existsSync(f.output),false);
+ assert.equal(fs.existsSync(f.output+'.pending'),false);
+});
+test('primary capture never retries other workflows, unrelated SDK errors or invalid data',async t=>{
+ for(const message of [busyCapture.replace('gen_call','eth_chainId'),busyCapture.replace(slots,'Invalid request'),
+  busyCapture.replace('Details: '+slots,'Details: Invalid request'),'Wrong native chain','Snapshot too old',busyCapture]){
+  const f=primaryFixture(t,[message]);
+  if(message===busyCapture)f.env.GITHUB_WORKFLOW_REF=f.env.GITHUB_WORKFLOW_REF.replace('pages.yml','other.yml');
+  await assert.rejects(f.run(),{status:1});
+  assert.equal(f.calls(),1);
+  assert.deepEqual(f.delays,[]);
+ }
+});
+
 function fixture(t,repository='Owner/problem'){
  const directory=fs.mkdtempSync(path.join(os.tmpdir(),'open-site-build-'));
  t.after(()=>fs.rmSync(directory,{recursive:true,force:true}));
