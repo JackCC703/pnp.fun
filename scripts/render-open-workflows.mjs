@@ -316,6 +316,64 @@ ${checkouts}      - name: ${claimFirst?'Check PR format and static diagnostics':
           PR_NUMBER: \${{ inputs.pr_number || '' }}
 ${preflightLean}${preflightRatchet}${preflightVerify}`;
 // Pre-verification publishes a signed artifact that the research worker consumes.
+// Only submitted-claim Lean tracks have warm sweep rounds. Each round is a
+// separate set of literal Actions steps. Upload before selecting another
+// claim and keep the signing key confined to the isolated verifier steps.
+const warmSweeps=claimFirst&&leanV7;
+const sweepClock=warmSweeps?`      - name: Start sweep clock
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_run'
+        working-directory: .
+        run: echo "PREVERIFY_SWEEP_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
+`:'';
+function cleanupSweep(round){
+ const paths=round===1?'/tmp/open-preverify-plan.json /tmp/open-preverify-started/started.json /tmp/open-preverify-out/preverify.json':
+  `/tmp/open-preverify-${round}/plan.json /tmp/open-preverify-${round}/started.json /tmp/open-preverify-${round}/preverify.json`;
+ return `      - name: Clear sweep files ${round}
+        if: always() && steps.prepare${round===1?'':round}.outcome != 'skipped' && (github.event_name == 'schedule' || github.event_name == 'workflow_run')
+        run: rm -f -- ${paths}
+`;
+}
+function warmRound(round){
+ const last=round===2?'':String(round-1),dir=`/tmp/open-preverify-${round}`,step=`steps.prepare${round}.outputs`;
+ return `      - name: Recheck the next funded sweep claim (${round}/4)
+        id: prepare${round}
+        if: (github.event_name == 'schedule' || github.event_name == 'workflow_run') && steps.prepare${last}.outputs.sweep == 'true' && steps.prepare${last}.outputs.next != '' && steps.upload${last}.outputs.artifact-id != ''
+        run: node github/open-preverify.mjs --prepare
+        env:
+          GITHUB_TOKEN: \${{ github.token }}${studioKey}
+          PREVERIFY_SWEEP_SLOT: \${{ strategy.job-index }}
+          PREVERIFY_SWEEP_SLOTS: \${{ strategy.job-total }}
+          PREVERIFY_WARM_ROUND: '${round}'
+          PREVERIFY_WARM_NEXT: \${{ steps.prepare${last}.outputs.next }}
+          PREVERIFY_PLAN_FILE: ${dir}/plan.json
+          PREVERIFY_STARTED_FILE: ${dir}/started.json
+      - name: Mark sweep claim ${round}
+        if: ${step}.ready == 'true' && ${step}.sweep == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: open-preverify-started-\${{ ${step}.id }}
+          path: ${dir}/started.json
+          if-no-files-found: error
+          retention-days: 1
+      - name: Run isolated pre-verification (${round}/4)
+        if: ${step}.ready == 'true' && ${step}.sweep == 'true'
+        run: node github/open-preverify.mjs --verify
+        env:
+          GITHUB_TOKEN: \${{ github.token }}${studioKey}
+          VERIFIER_SIGNING_KEY: \${{ secrets.VERIFIER_SIGNING_KEY }}
+          PREVERIFY_PLAN_FILE: ${dir}/plan.json
+          PREVERIFY_OUT_DIR: ${dir}
+      - name: Upload signed pre-verification artifact (${round}/4)
+        id: upload${round}
+        if: ${step}.ready == 'true' && ${step}.sweep == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: open-preverify-\${{ ${step}.id }}
+          path: ${dir}/preverify.json
+          if-no-files-found: ignore
+          retention-days: 5
+${cleanupSweep(round)}`;
+}
 const preverify=`name: Open research pre-verification
 run-name: \${{ github.event.issue.number && format('Open research pre-verification PR {0}', github.event.issue.number) || inputs.comment_id && format('Open research pre-verification comment {0}', inputs.comment_id) || 'Open research pre-verification' }}
 on:
@@ -386,7 +444,7 @@ jobs:
       cancel-in-progress: false
       queue: max
     runs-on: ubuntu-24.04
-    timeout-minutes: ${v7?55:40}
+    timeout-minutes: ${warmSweeps?"${{ (github.event_name == 'schedule' || github.event_name == 'workflow_run') && 65 || 55 }}":v7?55:40}
     defaults:
       run:
         working-directory: protocol
@@ -394,7 +452,7 @@ jobs:
       OPEN_MATH_PROBLEM_DIR: \${{ github.workspace }}/problem
       OPEN_MATH_VERIFIER_DIR: \${{ github.workspace }}/protocol
     steps:
-${checkouts}      - name: Select a funded claim for pre-verification
+${sweepClock}${checkouts}      - name: Select a funded claim for pre-verification
         id: prepare
         run: node github/open-preverify.mjs --prepare
         env:
@@ -424,14 +482,14 @@ ${ratchetOnly?'':`${freeDisk("steps.prepare.outputs.ready == 'true' && steps.pre
           VERIFIER_SIGNING_KEY: \${{ secrets.VERIFIER_SIGNING_KEY }}
           PREVERIFY_OUT_DIR: /tmp/open-preverify-out
       - name: Upload signed pre-verification artifact
-        if: steps.prepare.outputs.ready == 'true'
+${warmSweeps?'        id: upload\n':''}        if: steps.prepare.outputs.ready == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: open-preverify-\${{ steps.prepare.outputs.id }}
           path: /tmp/open-preverify-out/preverify.json
           if-no-files-found: ignore
           retention-days: 5
-`;
+${warmSweeps?cleanupSweep(1)+[2,3,4].map(warmRound).join(''):''}`;
 // Readiness proves the pinned Lean image accepts and rejects proofs; ratchet-only tracks have no Lean.
 const verifyReadiness=`name: ${descriptor.id??'Open research'} Lean v${v7?7:policy.version} readiness
 on:
