@@ -9,7 +9,7 @@ import {verifyOpenCheckout} from '../src/open-research.mjs';
 import {walletIntake} from '../src/wallet-intake.mjs';
 import {EvidenceChangedElsewhere,readEvidenceFile} from './evidence-file.mjs';
 import {recoverResearchOperation,temporaryResearchFailure} from './research-recovery.mjs';
-import {listOpenPullRequests,pullRequestComments,loadWorkflowOpenProblem,needsDockerPlan,openIndexScope,positiveId,preverifyWaitEnabled,releaseOnlyClaim,selectOpenClaim,selectedBuildPlan,signedBefore,withChainPolicyGrace} from './open-select.mjs';
+import {lazyOpenPullRequests,listOpenPullRequests,MAX_OPEN_PR_PAGES,pullRequestComments,loadWorkflowOpenProblem,needsDockerPlan,openIndexScope,positiveId,preverifyWaitEnabled,releaseOnlyClaim,selectOpenClaim,selectedBuildPlan,signedBefore,withChainPolicyGrace} from './open-select.mjs';
 import {createOpenOperatorClients,createOpenPriorCache,executeOpenClaim,openCreditDueAt,openPipelineEnabled,safeError,WINDOW_MARGIN_MS} from './open-worker.mjs';
 import {pathsCollide,requiresUpToDateBranch,submissionSlugCandidatePaths} from '../src/canonical-ancestor.mjs';
 import {PREVERIFY_RUN_MAX_AGE_MS,fetchVerifiedPreverifyArtifact,preverifyArtifactName,preverifyHoldProbe,preverifyPendingReader,preverifyStartedName} from './preverify-cache.mjs';
@@ -535,7 +535,13 @@ export async function drainOpenClaimPipeline({
   // within it, including on a read-ahead miss. Keep live PR and result checks
   // per candidate and discard the listing before any execution or rescan.
   let listing;
-  const listPulls=(...args)=>listing??=(reads.listPulls??listOpenPullRequests)(...args);
+  const listPulls=(gh,branch,pages)=>{
+   if(pages<=MAX_OPEN_PR_PAGES)return listing??=(reads.listPulls??listOpenPullRequests)(gh,branch,pages);
+   // Only the two large queues opt in. Each scan owns its iterator and
+   // hold set. Share individual, validated page reads across the prior
+   // step, never a cursor, selection or an iterator that may be suspended.
+   return listing??=lazyOpenPullRequests(gh,branch,pages,{log,readPage:reads.readPage});
+  };
   const sweepState=async selected=>{
    try{const answer=await sweepCanTake(selected);return answer===true?'open':answer==='running'?'running':null;}catch{return null;}
   };
@@ -666,7 +672,7 @@ export async function drainOpenClaimPipeline({
     return read(`${kind}:${item.id}:${item.commentId}:${Boolean(item.recoveryOnly)}`,load,keep);
    };
   }
-  return {...base,github:view,readEvidence:evidence,intake:scanIntake,
+  return {...base,github:view,readEvidence:evidence,intake:scanIntake,readPage:read,
    listPulls:(gh,branch,pages)=>read('pull-list',()=>listOpenPullRequests(gh,branch,pages,{log:ahead?quiet:log}),Array.isArray),
    listComments:(gh,item,pages)=>Array.isArray(item._inlineComments)?item._inlineComments:
     read(`comments:${item.number}`,()=>pullRequestComments(gh,item,pages),Array.isArray),
