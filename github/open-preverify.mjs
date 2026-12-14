@@ -15,7 +15,7 @@ import {verifyOpenCheckout} from '../src/open-research.mjs';
 import {readEvidenceFile} from './evidence-file.mjs';
 import {openBuildPlan} from './open-build-plan.mjs';
 import {MAX_COMMENT_PAGES,openQueuePageLimit,listOpenPullRequests,loadWorkflowOpenProblem,openIndexScope,positiveId,pullRequestComments,readOpenClaimComment,requestPages,requireClaimAuthor,withChainPolicyGrace} from './open-select.mjs';
-import {PREVERIFY_SWEEP_EVENTS,failedPreverifySweep,fetchVerifiedPreverifyArtifact,listPreverifyArtifactState,listPreverifyArtifacts,preverifyPendingReader,signPreverifyRejection,PREVERIFY_FILE} from './preverify-cache.mjs';
+import {PREVERIFY_SWEEP_EVENTS,failedPreverifySweep,fetchVerifiedPreverifyArtifact,listPreverifyArtifactState,listPreverifyArtifacts,preverifyArtifactName,preverifyPendingReader,preverifyStartedName,signPreverifyRejection,PREVERIFY_FILE} from './preverify-cache.mjs';
 import {redactStudioSecrets,verifierRun} from './open-worker.mjs';
 import {clientFor} from './runtime.mjs';
 import {openClaimStillMergeable} from '../src/canonical-ancestor.mjs';
@@ -34,6 +34,10 @@ export const MAX_SWEEP_SLOTS=8;
 export const MAX_SWEEP_COMMENT_READS=20;
 // The sweep's schedule: the start of its window over the unverified claims moves once per tick.
 export const SWEEP_TICK_MS=15*60_000;
+// Keep the full 45-minute verifier allowance and five minutes for upload in
+// a 65-minute sweep job. Only the pinned Lean image is reused.
+const WARM_START_LIMIT_MS=15*60_000;
+const MAX_WARM_PROBES=3;
 
 /** The slot of a scheduled sweep job and how many slots run: {slot,slots}. Anything unreadable is one slot. */
 export function sweepSlot(env={}){
@@ -125,7 +129,7 @@ export async function sweepPreverifyCandidate({github,problem,entries,readEviden
  // Why each claim asked about was left, so a tick that takes nothing says why in its log.
  const left=new Map();
  const leave=reason=>{left.set(reason,(left.get(reason)||0)+1);};
- for(const {item,comment,parsed,retrying} of window){
+ for(const [index,{item,comment,parsed,retrying}] of window.entries()){
   // A run named for this claim or its pull request is already verifying it. Other sweep
   // slots take other comment ids, so their markers are not read here.
   const active=await pending(parsed);
@@ -142,7 +146,11 @@ export async function sweepPreverifyCandidate({github,problem,entries,readEviden
   if(!await needsPreverify({github,problem,candidate:parsed,authorId:pr.user.id,entries,readEvidence})){leave('already attested or verified');continue;}
   if(retrying)log.log(`Sweep: retrying failed verification for ${parsed.id} (claim comment ${parsed.commentId}).`);
   else log.log(`Sweep: taking ${parsed.id} (claim comment ${parsed.commentId}), one of ${waiting.length} unverified claims.`);
-  return {candidate:parsed,authorId:pr.user.id,sweep:true};
+  // Carry only the remaining identifiers from this slot's bounded FIFO
+  // window. No previous verdict, signature, funding decision or PR data.
+  const next=window.slice(index+1).filter(row=>!row.retrying&&row.parsed.id!==parsed.id)
+   .map(({parsed:{id,commentId}})=>({id,commentId}));
+  return {candidate:parsed,authorId:pr.user.id,sweep:true,next};
  }
  if(window.length)log.log(`Sweep: asked about ${window.length} of ${waiting.length+attempted.length} unverified claims; none can be taken now (${[...left].map(([reason,count])=>`${count} ${reason}`).join(', ')}).`);
  else log.log('Sweep: no claim is without a result, an earlier sweep or an index entry; nothing to do.');
@@ -248,13 +256,69 @@ function output(env,text){
  fs.appendFileSync(env.GITHUB_OUTPUT,text);
 }
 
-export async function prepare({env=process.env,github,problem,event,readEvidence,intake,buildPlan=openBuildPlan,wait,sweep}={}){
- const selected=await resolvePreverifyCandidate({github,problem,env,event,readEvidence,intake,wait,sweep});
- if(!selected){output(env,'ready=false\n');return null;}
+function warmTimeLeft(env,now){
+ const age=now()-Number(env.PREVERIFY_SWEEP_STARTED_AT)*1000;
+ return age>=0&&age<WARM_START_LIMIT_MS;
+}
+
+// Hints from the first scan are never authority. Re-fetch the exact signed
+// comment and the current head in a fresh process, and stop on ambiguity.
+async function warmSweep({env,github,problem,readEvidence,intake,now,
+ pending=preverifyPendingReader({github,markers:async()=>new Set()}),mergeable=openClaimStillMergeable}){
+ const d=problem.deployment,image=env.TRUSTED_LEAN_IMAGE;
+ if(!PREVERIFY_SWEEP_EVENTS.includes(env.GITHUB_EVENT_NAME)||env.GITHUB_REF!=='refs/heads/main'||
+   env.COMMENT_ID||env.PREVERIFY_OFFSET||env.GITHUB_REPOSITORY!==d.repository||!requiresSubmittedClaim(d.repository)||
+   ![7,8].includes(problem.policy.version)||problem.policy.checker==='equivalence-ratchet-v1'||
+   !/^(?:[A-Za-z0-9][A-Za-z0-9./:_-]*@)?sha256:[a-f0-9]{64}$/.test(image)||problem.policy.image&&image!==problem.policy.image||
+   !/^[234]$/.test(env.PREVERIFY_WARM_ROUND)||!warmTimeLeft(env,now))return null;
+ const {slot,slots}=sweepSlot(env);
+ if(slot>=slots||String(slot)!==env.PREVERIFY_SWEEP_SLOT||String(slots)!==env.PREVERIFY_SWEEP_SLOTS)return null;
+ const hints=JSON.parse(env.PREVERIFY_WARM_NEXT);
+ if(!Array.isArray(hints)||!hints.length||hints.length>=MAX_SWEEP_FUNDING_CHECKS)return null;
+ if(!/^[a-f0-9]{40}$/.test(env.GITHUB_SHA)||await github.branchHead('main')!==env.GITHUB_SHA)return null;
+ const index=await readEvidence('index.json');
+ if(!Array.isArray(index?.entries))return null;
+ for(const [i,{commentId,id}] of hints.slice(0,MAX_WARM_PROBES).entries()){
+  if(!warmTimeLeft(env,now)||!positiveId(commentId)||commentId%slots!==slot)return null;
+  if(index.entries.some(entry=>entry.id===id))continue;
+  let comment;
+  try{comment=await github.request(`/issues/comments/${commentId}`);}
+  catch(error){if(error.message==='GitHub 404')continue;throw error;}
+  const found=await readCandidate({github,problem,comment,commentId});
+  if(!found||found.candidate.id!==id)continue;
+  const {candidate,pr}=found;
+  if(await pending(candidate)!==false||!await intake.has(candidate))continue;
+  if(!(await mergeable({github,claim:candidate.claim,pr})).ok)continue;
+  if(!await needsPreverify({github,problem,candidate,authorId:pr.user.id,entries:index.entries,readEvidence,checkCache:false}))continue;
+  // Never retry on a continuation, including markers from this same run.
+  let clear=true;
+  for(const name of [preverifyStartedName(id),preverifyArtifactName(id)]){
+   const page=await github.request(`/actions/artifacts?name=${encodeURIComponent(name)}&per_page=1`);
+   if(page?.total_count!==0||!Array.isArray(page.artifacts)||page.artifacts.length){clear=false;break;}
+  }
+  if(!clear)continue;
+  return {candidate,authorId:pr.user.id,sweep:true,next:hints.slice(i+1).filter(row=>row.id!==id)};
+ }
+ return null;
+}
+
+export async function prepare({env=process.env,github,problem,event,readEvidence,intake,buildPlan=openBuildPlan,wait,sweep,now=Date.now}={}){
+ const warm=env.PREVERIFY_WARM_NEXT!==undefined;
+ const selected=warm?await warmSweep({github,problem,env,readEvidence,intake,now,...sweep}):
+  await resolvePreverifyCandidate({github,problem,env,event,readEvidence,intake,wait,sweep});
+ if(!selected){
+  if(warm)console.log('Sweep: no eligible follow-up within this slot and time budget.');
+  output(env,'ready=false\n');return null;
+ }
  const {candidate,authorId}=selected;
  const plan=await buildPlan({github,problem,candidate});
  const needsLean=plan.needs_lean!==false,needsRatchet=plan.needs_ratchet===true;
- fs.writeFileSync(env.PREVERIFY_PLAN_FILE||DEFAULT_PLAN,JSON.stringify({candidate,authorId}),{mode:0o600});
+ if(warm&&(!needsLean||needsRatchet||!warmTimeLeft(env,now))){output(env,'ready=false\n');return null;}
+ if(warm){
+  fs.mkdirSync(path.dirname(env.PREVERIFY_PLAN_FILE),{mode:0o700});
+  console.log(`Sweep: warm claim ${env.PREVERIFY_WARM_ROUND}/4, ${candidate.id} (comment ${candidate.commentId}).`);
+ }
+ fs.writeFileSync(env.PREVERIFY_PLAN_FILE||DEFAULT_PLAN,JSON.stringify({candidate,authorId}),{mode:0o600,flag:'wx'});
  if(selected.sweep===true){
   // Uploaded as `open-preverify-started-<id>`: the worker reads it to see which claim this run took.
   const started=env.PREVERIFY_STARTED_FILE||DEFAULT_STARTED;
@@ -262,6 +326,8 @@ export async function prepare({env=process.env,github,problem,event,readEvidence
   fs.writeFileSync(started,JSON.stringify({version:1,id:candidate.id,comment_id:candidate.commentId}));
  }
  output(env,`ready=true\nid=${candidate.id}\ncomment_id=${candidate.commentId}\nneeds_lean=${needsLean}\nneeds_ratchet=${needsRatchet}\nsweep=${selected.sweep===true}\n`);
+ if(selected.sweep&&needsLean&&!needsRatchet&&selected.next?.length&&warmTimeLeft(env,now)&&env.PREVERIFY_WARM_ROUND!=='4')
+  output(env,`next=${JSON.stringify(selected.next)}\n`);
  return selected;
 }
 
@@ -309,6 +375,11 @@ async function main(){
  if(!['--prepare','--verify'].includes(mode))throw Error('Usage: open-preverify.mjs --prepare|--verify');
  const loaded=loadWorkflowOpenProblem(process.env);
  verifyOpenCheckout(loaded,PROTOCOL_ROOT);
+ if(mode==='--prepare'&&process.env.PREVERIFY_WARM_NEXT!==undefined&&!warmTimeLeft(process.env,Date.now)){
+  output(process.env,'ready=false\n');
+  console.log('Sweep: preserving verifier and upload time; no more claims.');
+  return;
+ }
  const github=new GitHub({repository:loaded.deployment.repository,token:process.env.GITHUB_TOKEN});
  const reader=withStudioBatchPacing(clientFor());
  const problem=await withChainPolicyGrace(loaded,reader);

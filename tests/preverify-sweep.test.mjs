@@ -7,8 +7,8 @@ import os from 'node:os';
 import path from 'node:path';
 import {privateKeyToAccount} from 'viem/accounts';
 import {digest,message} from '../src/security.mjs';
-import {MAX_SWEEP_COMMENT_READS,MAX_SWEEP_FUNDING_CHECKS,MAX_SWEEP_RETRY_CHECKS,SWEEP_TICK_MS,prepare,resolvePreverifyCandidate,sweepPreverifyCandidate,sweepSlot} from '../github/open-preverify.mjs';
-import {failedPreverifySweep,listPreverifiedIds,listPreverifyArtifactState,listPreverifyInFlight,preverifyArtifactName,preverifyPendingReader,preverifyStartedName,sweepMarkers,PREVERIFY_RUN_MAX_AGE_MS} from '../github/preverify-cache.mjs';
+import {MAX_SWEEP_COMMENT_READS,MAX_SWEEP_FUNDING_CHECKS,MAX_SWEEP_RETRY_CHECKS,SWEEP_TICK_MS,prepare,verify,resolvePreverifyCandidate,sweepPreverifyCandidate,sweepSlot} from '../github/open-preverify.mjs';
+import {failedPreverifySweep,listPreverifiedIds,listPreverifyArtifactState,listPreverifyInFlight,preverifyArtifactName,preverifyPendingReader,preverifyStartedName,sweepMarkers,verifyPreverifyEnvelope,PREVERIFY_RUN_MAX_AGE_MS} from '../github/preverify-cache.mjs';
 
 const WALLET=privateKeyToAccount('0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d');
 const REPO='MuncleUscles/verified-ethereum';
@@ -518,4 +518,118 @@ test('every sweep tick says in one line what it took, or why it took nothing',as
  const [c1,c2,c3]=q.claims;
  assert.equal(await sweep(q,{log,state:known([c1.id],[c2.id]),entries:[{id:c3.id,status:'verifying'}]}),null);
  assert.deepEqual(lines,['Sweep: no claim is without a result, an earlier sweep or an index entry; nothing to do.']);
+});
+
+async function warmFixture(t,n=6){
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'warm-sweep-'));
+ t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+ const q=await queue(n),problem=problemFixture(),clock={ms:Date.parse(CREATED)};
+ const key='0x'+'aa'.repeat(32);
+ problem.deployment.verifier=privateKeyToAccount(key).address;
+ const github={...q.github,request:async url=>{
+  if(url.startsWith('/issues/comments/')){
+   const id=Number(url.split('/').pop()),claim=q.claims.find(c=>c.commentId===id);
+   return {id,user:{id:AUTHOR},issue_url:'https://api.github.com/repos/'+REPO+'/issues/'+claim.pr,
+    body:claim.body,created_at:CREATED,updated_at:CREATED};
+  }
+  return q.github.request(url);
+ }};
+ const funded=[];
+ const args={problem,github,now:()=>clock.ms,event:{},readEvidence:async file=>file==='index.json'?{entries:[]}:null,
+  buildPlan:async()=>({needs_lean:true}),intake:{has:async c=>{funded.push(c.commentId);return true;}},
+  sweep:{state:known(),pending:async()=>false,mergeable:async()=>({ok:true}),log:silent}};
+ const env=(round,next)=>({
+  GITHUB_REPOSITORY:REPO,GITHUB_SHA:BASE,GITHUB_REF:'refs/heads/main',GITHUB_EVENT_NAME:'schedule',
+  GITHUB_OUTPUT:path.join(root,round+'.out'),PREVERIFY_SWEEP_STARTED_AT:String(Date.parse(CREATED)/1000),
+  PREVERIFY_SWEEP_SLOT:'0',PREVERIFY_SWEEP_SLOTS:'1',TRUSTED_LEAN_IMAGE:'sha256:'+'1'.repeat(64),
+  PREVERIFY_PLAN_FILE:path.join(root,round===1?'':String(round),'plan.json'),
+  PREVERIFY_OUT_DIR:path.join(root,round===1?'out':String(round)),
+  PREVERIFY_STARTED_FILE:path.join(root,String(round),'started.json'),
+  ...(round===1?{}:{PREVERIFY_WARM_ROUND:String(round),PREVERIFY_WARM_NEXT:next})});
+ const next=env=>fs.readFileSync(env.GITHUB_OUTPUT,'utf8').match(/^next=(.+)$/m)?.[1];
+ const hints=JSON.stringify(q.claims.slice(1).map(({id,commentId})=>({id,commentId})));
+ return {q,args,env,next,hints,clock,funded,key};
+}
+
+test('four warm claims keep their own markers, plans and signed results, then stop with work still waiting',async t=>{
+ const {q,args,env,next,funded,key}=await warmFixture(t);
+ let hints;
+ const signed=[];
+ for(let round=1;round<=4;round++){
+  const e=env(round,hints);
+  const selected=await prepare({...args,env:e});
+  const claim=q.claims[round-1];
+  assert.equal(selected.candidate.id,claim.id);
+  assert.deepEqual(JSON.parse(fs.readFileSync(e.PREVERIFY_STARTED_FILE)),{version:1,id:claim.id,comment_id:claim.commentId});
+  const envelope=await verify({...args,env:{...e,VERIFIER_SIGNING_KEY:key},run:async(_,candidate)=>{
+   assert.equal(candidate.id,claim.id);
+   throw Error('Proof verifier rejected: Isolated verifier rejected: fixture');
+  }});
+  assert.equal(envelope.id,claim.id);
+  const result=JSON.parse(fs.readFileSync(path.join(e.PREVERIFY_OUT_DIR,'preverify.json')));
+  const opts={problem:args.problem,candidate:selected.candidate,authorId:AUTHOR};
+  assert.equal((await verifyPreverifyEnvelope(result,opts))?.ok,false);
+  for(const previous of signed)assert.equal(await verifyPreverifyEnvelope(previous,opts),null);
+  signed.push(result);
+  hints=next(e);
+  if(round<4)assert.deepEqual(JSON.parse(hints).map(x=>x.commentId),q.claims.slice(round).map(c=>c.commentId));
+  else assert.equal(hints,undefined);
+ }
+ assert.deepEqual(funded,[9001,9002,9003,9004]);
+ assert.equal(q.calls.graphql,1,'no repeat discovery');
+});
+
+test('warm admission stops before reads for a non-sweep, exhausted time, missing image, invalid slot or fifth round',async t=>{
+ const {args,env,hints,clock}=await warmFixture(t);
+ const base=env(2,hints);
+ const reject=async change=>{
+  const e={...base,...change};
+  assert.equal(await prepare({...args,env:e,github:{branchHead:async()=>assert.fail('unexpected read')}}),null);
+  assert.equal(fs.existsSync(e.PREVERIFY_STARTED_FILE),false);
+  assert.equal(fs.existsSync(e.PREVERIFY_PLAN_FILE),false);
+ };
+ for(const change of [{GITHUB_EVENT_NAME:'issue_comment'},{GITHUB_EVENT_NAME:'workflow_dispatch'},{COMMENT_ID:'9002'},
+  {PREVERIFY_OFFSET:'0'},{GITHUB_REF:'refs/heads/other'},{TRUSTED_LEAN_IMAGE:'image:latest'},{GITHUB_REPOSITORY:'other/verified-ethereum'},
+  {PREVERIFY_SWEEP_SLOT:'2'},{PREVERIFY_WARM_ROUND:'5'},{PREVERIFY_SWEEP_STARTED_AT:undefined},{PREVERIFY_WARM_NEXT:'[]'}])await reject(change);
+ clock.ms+=15*60_000;
+ await reject({});
+});
+
+test('warm selection uses the same slot and current author, signature, funding, active run, merge and evidence checks',async t=>{
+ const {q,args,env,hints,funded}=await warmFixture(t,9);
+ const e={...env(2,hints),GITHUB_EVENT_NAME:'workflow_run'};
+ const candidate=q.claims[1];
+ const only={...e,PREVERIFY_WARM_NEXT:JSON.stringify([JSON.parse(hints)[0]])};
+ const none=async over=>{
+  assert.equal(await prepare({...args,env:only,...over}),null);
+  assert.equal(fs.existsSync(e.PREVERIFY_STARTED_FILE),false);
+ };
+ await none({env:{...only,PREVERIFY_SWEEP_SLOTS:'2',PREVERIFY_SWEEP_SLOT:'1'}});
+ await none({github:{...args.github,branchHead:async()=>'9'.repeat(40)}});
+ await none({readEvidence:async()=>({entries:[{id:candidate.id,status:'submitted'}]})});
+ await none({readEvidence:async file=>file==='index.json'?{entries:[]}:{transactions:{register:{}}}});
+ await none({github:{...args.github,pr:async pr=>({...await args.github.pr(pr),user:{id:42}})}});
+ await none({github:{...args.github,pr:async pr=>({...await args.github.pr(pr),head:{sha:BASE}})}});
+ await none({github:{...args.github,request:async url=>({...await args.github.request(url),body:'edited'})}});
+ await none({sweep:{...args.sweep,pending:async()=>true}});
+ await none({sweep:{...args.sweep,pending:async()=>null}});
+ await none({sweep:{...args.sweep,mergeable:async()=>({ok:false})}});
+ await none({intake:{has:async()=>false}});
+ await none({buildPlan:async()=>({needs_lean:true,needs_ratchet:true})});
+ for(const name of [preverifyStartedName(candidate.id),preverifyArtifactName(candidate.id)])
+  await none({github:{...args.github,request:async url=>url.includes(name)?{total_count:1,artifacts:[{name}]}:args.github.request(url)}});
+ funded.length=0;
+ const selected=await prepare({...args,env:e,intake:{has:async c=>{funded.push(c.commentId);return c.commentId===9004;}}});
+ assert.equal(selected.candidate.commentId,9004);
+ assert.deepEqual(funded,[9002,9003,9004]);
+});
+
+test('warm lookup stops after three probes and rechecks the budget before publishing a marker',async t=>{
+ const {args,env,hints,clock,funded}=await warmFixture(t);
+ const e=env(2,hints);
+ assert.equal(await prepare({...args,env:e,intake:{has:async c=>{funded.push(c.commentId);return false;}}}),null);
+ assert.deepEqual(funded,[9002,9003,9004]);
+ assert.equal(await prepare({...args,env:e,buildPlan:async()=>{clock.ms+=15*60_000;return {needs_lean:true};}}),null);
+ assert.equal(fs.existsSync(e.PREVERIFY_PLAN_FILE),false);
+ assert.equal(fs.existsSync(e.PREVERIFY_STARTED_FILE),false);
 });
