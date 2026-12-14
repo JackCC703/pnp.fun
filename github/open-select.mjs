@@ -1228,6 +1228,29 @@ export async function openGateDecision({eventName,event={},selectQueued,waitingR
  return {work:true,reason:fallback?'queued claim':'triggering claim',commentId:selected.commentId};
 }
 
+// Only covered ordinary claim wakes under quota pressure may skip selection.
+// Keep Process, Retry and CRLF diagnostics on the usual selection path.
+// A missed or unreadable count never replaces the later gate checks.
+async function coveredClaimWake(env){
+ const limit=gateWaitingLimit(env.OPEN_GATE_MAX_WAITING,GATE_MAX_WAITING);
+ if(!limit||env.GITHUB_REF!=='refs/heads/main'||!env.GITHUB_REPOSITORY||!env.GITHUB_TOKEN)return null;
+ const event=JSON.parse(fs.readFileSync(env.GITHUB_EVENT_PATH,'utf8'));
+ const body=event?.comment?.body;
+ if(event?.repository?.full_name!==env.GITHUB_REPOSITORY||event.action!=='created'||event.inputs||event.workflow_run||
+    !event.issue?.pull_request||!positiveId(event.issue.number)||!positiveId(event.comment?.id)||
+    typeof body!=='string'||body.length>20000||body.includes('\r')||!PREFIX.test(body))return null;
+ const github=new GitHub({repository:env.GITHUB_REPOSITORY,token:env.GITHUB_TOKEN});
+ const waiting=await countWaitingWorkerRuns(github,{limit});
+ if(waiting===null||waiting<limit)return null;
+ // Preserve skipped-claim diagnostics unless we're spending the same
+ // last 60% the batch worker can reserve for outstanding settlements.
+ // Never infer pressure when rate headers are missing or stale.
+ const quota=github.coreQuota();
+ const now=Date.now();
+ if(!quota||quota.remaining>Math.floor(quota.limit*0.6)||quota.reset*1000<=now||quota.reset*1000>now+3602_000)return null;
+ return waiting;
+}
+
 async function main(){
  const gate=process.argv.includes('--gate');
  if(!process.env.GITHUB_OUTPUT)throw Error('GitHub output file required');
@@ -1256,6 +1279,14 @@ async function main(){
   fs.appendFileSync(process.env.GITHUB_OUTPUT,'work=true\n');
   console.log('Gate: this trigger always queues for the executor.');
   return;
+ }
+ if(gate){
+  const waiting=await coveredClaimWake(process.env);
+  if(waiting!==null){
+   fs.appendFileSync(process.env.GITHUB_OUTPUT,'work=false\n');
+   console.log(`Gate: ${waiting} worker runs already wait for the executor. Conserving GitHub quota by skipping ordinary claim selection.`);
+   return;
+  }
  }
  if(!gate&&!process.env.OPEN_WORKER_JOB_START_MS){
   const started=String(Date.now());

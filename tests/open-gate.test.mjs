@@ -117,6 +117,44 @@ test('the gate command lets every non-comment trigger queue without selecting, a
  }finally{fs.rmSync(dir,{recursive:true,force:true});}
 });
 
+test('only covered ordinary claims under quota pressure can stop before selection',()=>{
+ const script=fileURLToPath(new URL('../github/open-select.mjs',import.meta.url));
+ const repo='org/track',dir=fs.mkdtempSync(path.join(os.tmpdir(),'open-gate-'));
+ try{
+  const pathEvent=path.join(dir,'event.json'),preload=path.join(dir,'stub.mjs');
+  fs.writeFileSync(preload,`globalThis.fetch=async url=>{
+   console.log(url);
+   if(process.env.UNREADABLE)throw Error('offline');
+   const headers=process.env.MISSING?{}:{'x-ratelimit-resource':process.env.RESOURCE||'core',
+    'x-ratelimit-limit':'5000','x-ratelimit-remaining':process.env.LEFT||'3000',
+    'x-ratelimit-reset':String(Math.floor(Date.now()/1000)+(process.env.STALE?-1:process.env.FUTURE?3700:300))};
+   const runs=process.env.EMPTY?[]:[{created_at:new Date().toISOString()}];
+   return Response.json({total_count:runs.length,workflow_runs:runs},{headers});
+  };`);
+  const body=['Open-Mathematics-Claim: '+'a'.repeat(64),'```json','{}','```'].join('\n');
+  for(const [text,extra,reads,covered] of [
+   [body,{},1,true],[body,{LEFT:'0'},1,true],[body,{LEFT:'3001'},1,false],[body,{RESOURCE:'graphql'},1,false],
+   [body,{EMPTY:'1'},1,false],[body,{MISSING:'1'},1,false],[body,{STALE:'1'},1,false],[body,{FUTURE:'1'},1,false],
+   [body,{UNREADABLE:'1'},1,false],[body,{OPEN_GATE_MAX_WAITING:'off'},0,false],
+   [body,{GITHUB_REPOSITORY:'other/track'},0,false],[body,{GITHUB_REF:'refs/heads/research'},0,false],
+   [body.replaceAll('\n','\r\n'),{},0,false],['Open-Mathematics-Claim: stale',{},0,false],
+   ['Open-Mathematics-Process: 5',{},0,false],['Open-Mathematics-Retry: 5 0x'+'b'.repeat(64),{},0,false],
+  ]){
+   fs.writeFileSync(pathEvent,JSON.stringify({action:'created',repository:{full_name:repo},issue:{number:1,pull_request:{}},
+    comment:{id:123,body:text}}));
+   const output=path.join(dir,'output');
+   fs.writeFileSync(output,'');
+   const run=spawnSync(process.execPath,['--import',preload,script,'--gate'],{encoding:'utf8',
+    env:{PATH:process.env.PATH,GITHUB_EVENT_NAME:'issue_comment',GITHUB_OUTPUT:output,GITHUB_REF:'refs/heads/main',
+     GITHUB_EVENT_PATH:pathEvent,GITHUB_REPOSITORY:repo,GITHUB_TOKEN:'test',OPEN_GATE_MAX_WAITING:'1',...extra}});
+   assert.equal(run.status===0,covered,'every other case needs the missing problem checkout');
+   assert.equal(fs.readFileSync(output,'utf8'),covered?'work=false\n':'');
+   assert.deepEqual(run.stdout.split('\n').filter(l=>l.startsWith('https:')),reads?
+    ['https://api.github.com/repos/org/track/actions/workflows/research.yml/runs?status=pending&per_page=1']:[]);
+  }
+ }finally{fs.rmSync(dir,{recursive:true,force:true});}
+});
+
 test('a claim or wake comment does not queue when enough worker runs already wait, and its claim is reported as waiting',async()=>{
  const found=value=>async()=>value;
  const counted=[];
