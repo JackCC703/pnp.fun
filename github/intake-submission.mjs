@@ -13,5 +13,5 @@ export async function isResearchSubmissionPr(github,number){
 export async function currentResearchHead(github,pr,branch){
  if(!/^[a-f0-9]{40}$/.test(pr.headSha||''))return false;
  const live=await github.request('/pulls/'+pr.number);
- return live?.state==='open'&&live.number===pr.number&&live.base?.ref===branch&&live.head?.sha===pr.headSha;
+ return live?.state==='open'&&live.merged!==true&&live.number===pr.number&&live.base?.ref===branch&&live.head?.sha===pr.headSha;
 }

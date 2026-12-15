@@ -366,7 +366,7 @@ test('workflow renderer binds policy v7 image digest and packages permission whi
   execFileSync(process.execPath,['scripts/render-open-workflows.mjs',dir,commit('6')],{encoding:'utf8'});
   const research=fs.readFileSync(path.join(dir,'.github/workflows/research.yml'),'utf8');
   assert.ok(research.includes(`run: bash ${expected}`),`expected ${expected} for v${version}`);
-  assert.match(research,/^permissions:\n  contents: write\n  pull-requests: write\n  checks: write\n  actions: read\n/m);
+  assert.match(research,/^permissions:\n  contents: write\n  pull-requests: write\n  checks: write\n  actions: write\n/m);
   if(version>=7){
    assert.ok(research.includes('packages: read'));
    assert.ok(research.includes(`FULL_LEAN_V7_IMAGE: ${pinnedImage}`));

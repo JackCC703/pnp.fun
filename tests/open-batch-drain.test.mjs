@@ -550,9 +550,9 @@ test('trigger classification distinguishes pinned comment/recovery runs from unp
   fs.writeFileSync(path.join(dir,'.open-math/open-policy.json'),JSON.stringify({version}));
   execFileSync(process.execPath,['scripts/render-open-workflows.mjs',dir,commit('6')],{cwd:ROOT,encoding:'utf8'});
   const research=fs.readFileSync(path.join(dir,'.github/workflows/research.yml'),'utf8');
-  // The drain uses Actions' implicit success() condition. A deferred primary returns 0.
-  assert.match(research,/if: steps.claim.outputs.comment_id != ''\n        timeout-minutes: (75|90)\n        run: node github\/open-worker\.mjs/);
-  assert.match(research,/- name: Batch-drain pre-verified claims\n        if: steps\.claim\.outputs\.handoff != 'true'\n        run: node github\/open-batch-drain\.mjs\n        env:\n          PRIMARY_COMMENT_ID: \$\{\{ steps\.claim\.outputs\.comment_id \}\}/);
+  assert.match(research,/id: primary\n        if: steps\.claim\.outputs\.comment_id != ''\n        timeout-minutes: (75|90)\n        continue-on-error: true\n        run: node github\/open-worker\.mjs/);
+  assert.match(research,/- name: Batch-drain pre-verified claims\n        if: \$\{\{ success\(\) && steps\.claim\.outputs\.handoff != 'true' && \(steps\.primary\.outcome == 'success' \|\| steps\.primary\.outcome == 'skipped' \|\| steps\.primary\.outputs\.settled_claim_failure == 'true'\) \}\}\n        run: node github\/open-batch-drain\.mjs\n        env:\n          PRIMARY_COMMENT_ID: \$\{\{ steps\.claim\.outputs\.comment_id \}\}/);
+  assert.match(research,/- name: Fail if primary step hit an unhandled error\n        if: \$\{\{ !cancelled\(\) && steps\.primary\.outcome == 'failure' && steps\.primary\.outputs\.settled_claim_failure != 'true' \}\}\n        run: exit 1/);
   assert.match(research,/run: node github\/open-batch-drain\.mjs\n        env:\n(?:          [^\n]+\n)+          STUDIO_API_KEY: \$\{\{ secrets\.STUDIO_API_KEY \}\}/);
  }
 });

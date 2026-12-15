@@ -4,7 +4,7 @@
     {
       "date": "2026-12-14",
       "title": "Limit on open submissions per contributor",
-      "summary": "Each contributor can have a limited number of undecided submissions per track: 1 before a first credited result, then `min(50, 2 + credited² / decided)` over the last 14 days. A pull request opened over the limit without a signed claim is closed with a comment. Signed claims over the limit wait and are not closed. Registered claims are not affected. A submission can no longer skip the triviality rule by calling itself a counterexample.",
+      "summary": "Each contributor can have a limited number of undecided submissions per track: 1 before a first credited result, then `min(50, 2 + credited² / decided)` over the last 14 days. Pre-existing signed claims over the limit wait and are not closed. New submissions opened or claimed over the limit are closed with a comment. Registered claims are not affected. A submission can no longer skip the triviality rule by calling itself a counterexample.",
       "tracks": [
         "verified-ethereum",
         "keccak-proving",

@@ -94,8 +94,7 @@ export function pinnedTriggerCommentId(eventName,event={}){
 export function isFatalBatchError(error){
  if(error?.fatal===true)return true;
  const msg=String(error?.message||'');
- return /^(Wrong enrolled operator|Reviewed problem |Reviewed open research deployment required|Wrong native chain|Malformed evidence index|Malformed PR queue|Malformed comment queue|Repository enrollment required)/.test(msg)||
-  /configuration.*mismatch|differs from the reviewed|cold upgrader|live upgrader|refresh tools to the pinned protocol commit|untracked files in trusted protocol checkout/.test(msg);
+ return /Wrong enrolled operator|Wrong enrolled verifier|Reviewed problem |Reviewed open research deployment required|Wrong native chain|Malformed evidence index|Malformed PR queue|Malformed comment queue|Repository enrollment required|configuration.*mismatch|differs from the reviewed|cold upgrader|live upgrader|refresh tools to the pinned protocol commit|untracked files in trusted protocol checkout|Pinned Lean image ID required|Pinned TRUSTED_RATCHET_IMAGE required|Proof verifier used a different Lean image|Invalid trusted legacy adapter manifest|GitHub PR merge status is missing|Cannot connect to the Docker daemon|No such image|isolated verification did not finish|proof check did not finish/.test(msg);
 }
 
 /**
@@ -1588,6 +1587,43 @@ export function createDrainPreverifyCache(fetchArtifact=fetchVerifiedPreverifyAr
  };
 }
 
+const PARKED_RUN_STATUSES=new Set(['queued','waiting','pending']);
+
+/**
+ * Self-handoff when a warm runner stops on `time-budget`: if it made progress
+ * (`outcomes.length > 0`) and no successor run is already parked (`queued` /
+ * `waiting` / `pending`), dispatch a fresh `research.yml` run on `branch`.
+ * Non-fatal: any GitHub API error is logged and swallowed.
+ */
+export async function maybeDispatchTimeBudgetSuccessor({
+ github,
+ stopReason,
+ outcomes,
+ branch='main',
+ workflow='research.yml',
+ log=console,
+}){
+ if(stopReason!=='time-budget')return {dispatched:false,reason:'not-time-budget'};
+ if(!Array.isArray(outcomes)||outcomes.length===0)return {dispatched:false,reason:'no-progress'};
+ try{
+  const listed=await github.request(`/actions/workflows/${workflow}/runs?per_page=10`);
+  const runs=Array.isArray(listed?.workflow_runs)?listed.workflow_runs:[];
+  if(runs.some(run=>run&&PARKED_RUN_STATUSES.has(run.status))){
+   log.log?.(`Time-budget handoff skipped: a successor ${workflow} run is already queued/waiting.`);
+   return {dispatched:false,reason:'successor-already-parked'};
+  }
+  await github.request(`/actions/workflows/${workflow}/dispatches`,{
+   method:'POST',
+   body:{ref:branch},
+  });
+  log.log?.(`Dispatched successor ${workflow} run on ${branch} after time-budget stop (${outcomes.length} claim step(s) completed).`);
+  return {dispatched:true,reason:'dispatched'};
+ }catch(error){
+  log.warn?.(`Could not dispatch time-budget successor ${workflow}: ${safeError(error)}`);
+  return {dispatched:false,reason:'dispatch-failed',error:safeError(error)};
+ }
+}
+
 async function main({persistedSkips}={}){
  const loaded=loadWorkflowOpenProblem(process.env),d=loaded.deployment;
  verifyOpenCheckout(loaded,PROTOCOL_ROOT);
@@ -1666,6 +1702,14 @@ async function main({persistedSkips}={}){
  });
  if(result.outcomes.length){
   console.log(`${pipeline?'Pipeline':'Batch drain'} ran ${result.outcomes.length} claim step(s) (stopReason=${result.stopReason}).`);
+ }
+ if(result.stopReason==='time-budget'){
+  await maybeDispatchTimeBudgetSuccessor({
+   github,
+   stopReason:result.stopReason,
+   outcomes:result.outcomes,
+   branch:loaded.descriptor?.configBranch||'main',
+  });
  }
 }
 

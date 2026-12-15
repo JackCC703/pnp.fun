@@ -85,6 +85,10 @@ for(const [name,implementationCommit] of [['matching account pin',protocolCommit
    assert.equal(pr[1]+'12',preverifyRunName({pr:12}));
    assert.equal(comment[1]+'34',preverifyRunName({commentId:34}));
    const research=fs.readFileSync(path.join(directory,'.github/workflows/research.yml'),'utf8');
+   assert.match(research,/^permissions:\n  contents: write\n  pull-requests: write\n  checks: write\n  actions: write\n/m);
+   assert.match(research,/      - name: Verify and implement GenLayer's final decision\n        id: primary\n        if: steps\.claim\.outputs\.comment_id != ''\n        timeout-minutes: 75\n        continue-on-error: true\n/);
+   assert.match(research,/      - name: Batch-drain pre-verified claims\n        if: \$\{\{ success\(\) && steps\.claim\.outputs\.handoff != 'true' && \(steps\.primary\.outcome == 'success' \|\| steps\.primary\.outcome == 'skipped' \|\| steps\.primary\.outputs\.settled_claim_failure == 'true'\) \}\}\n/);
+   assert.match(research,/      - name: Fail if primary step hit an unhandled error\n        if: \$\{\{ !cancelled\(\) && steps\.primary\.outcome == 'failure' && steps\.primary\.outputs\.settled_claim_failure != 'true' \}\}\n        run: exit 1\n/);
    assert.match(research.slice(research.indexOf('\n  process:\n')),/      OPEN_WORKER_PREVERIFY_WAIT: \$\{\{ vars\.OPEN_WORKER_PREVERIFY_WAIT \|\| '' \}\}\n/);
   }finally{fs.rmSync(directory,{recursive:true,force:true});}
  });

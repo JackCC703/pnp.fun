@@ -12,6 +12,19 @@ export const PENALTY_FAILURE_KINDS = new Set([
  'intake-trivial',
  'intake-duplicate',
 ]);
+export const AUTO_CLOSE_FAILURE_KINDS = new Set([
+ 'proof-invalid',
+ 'intake-static',
+ 'intake-target',
+ 'intake-trivial',
+ 'intake-duplicate',
+ 'jury-rejection',
+]);
+export const TERMINAL_CLOSE_NOTICE = 'This pull request is being closed because this submission reached a terminal verdict. To submit a revised version, open a new pull request.';
+
+export function shouldAutoCloseTerminalFailure(failureKind) {
+ return typeof failureKind === 'string' && AUTO_CLOSE_FAILURE_KINDS.has(failureKind);
+}
 
 const DAY_MS = 86_400_000;
 const HOUR_MS = 3_600_000;
@@ -40,8 +53,9 @@ const CODE_TO_FAILURE_KIND = new Map([
  ['NOTE_ACCOUNT_LIMIT', 'state'],
 ]);
 
-const CHECKER_LIMIT_RE = /Full verifier timed out|Verifier process timed out|overflowed its stack|stack overflow|WHNF|fuel|memory|oom|Killed|exceed 32768-byte|exceeds the contract limit|Verifier stdout exceeds bound|Verifier stderr exceeds bound|Proof reference reduction budget exceeded/i;
-const STATE_FAILURE_RE = /Canonical PR changed|PR changed|PR is not an open|Stale PR expired|Canonical branch|Submission slug already exists|Dependency must be credited|Dependency .* not credited|does not beat the live best|at most 1 credited non-formal research note per track|statement or artifact already reserved credited or historical|Unregistered claim invalidated|Original signed comment became unavailable/i;
+const CHECKER_LIMIT_RE = /Full verifier timed out|Verifier process timed out|Ratchet verifier timed out \(not judged\)|CaDiCaL exhausted its deterministic budget|Z3 returned unknown|path budget exhausted|step budget exhausted|maximum number of heartbeats|Verifier output exceeded bound|Serialized proof node bound|Serialized proof exceeds size bound|Stage module objects exceed bound|Total serialized export exceeds bound|Stage output frame exceeds bound|Credited dependency closure|isolated verification did not finish|reached its limit tracing dependency credit|Stack space overflow|Heap exhausted|std::bad_alloc|out of memory|maximum recursion depth exceeded|overflowed its stack|stack overflow|WHNF|fuel|memory|oom|Killed|exceed 32768-byte|exceeds the contract limit|Verifier stdout exceeds bound|Verifier stderr exceeds bound|Proof reference reduction budget exceeded/i;
+const EMPTY_ISOLATED_STAGE_RE = /Kernel .* rejected serialized proof: Isolated stage rejected input:\s*$/;
+const STATE_FAILURE_RE = /Canonical PR changed|PR changed|PR is not an open|Stale PR expired|Canonical branch|Submission slug already exists|Dependency must be credited|Dependency .* not credited|Credited dependency is not an exact canonical merge|does not beat the live best|at most 1 credited non-formal research note per track|statement or artifact already reserved credited or historical|Unregistered claim invalidated|Original signed comment became unavailable|Awaiting the contributor wallet|Stale claim|Selected comment does not belong to this PR author|Selected claim comment was edited|GitHub PR merge status is missing|Wrong native chain|Pinned Lean image ID required|Pinned TRUSTED_RATCHET_IMAGE|Proof verifier used a different Lean image|live contract code differs from the reviewed deployment source|native configuration or role mismatch/i;
 
 function normalizeMode(raw) {
  const value = typeof raw === 'string' ? raw.trim() : '';
@@ -85,6 +99,19 @@ function prNumericId(pr) {
  const raw = pr?.id ?? pr?.databaseId ?? pr?.number ?? 0;
  const num = Number(raw);
  return Number.isFinite(num) ? num : 0;
+}
+
+/**
+ * True iff a PR or its signed claim was created at or after the rollout cutoff.
+ * Fails closed (returns `false`, grandfathering the submission) when the cutoff
+ * is unset or timestamps are missing/unparseable.
+ */
+export function isPostRolloutSubmission({ pr, claimInfo, cutoffMs } = {}) {
+ if (!Number.isFinite(cutoffMs)) return false;
+ const prCreatedMs = Date.parse(pr?.createdAt ?? pr?.created_at ?? '');
+ const claimCreatedMs = Date.parse(claimInfo?.commentCreatedAt ?? '');
+ return (Number.isFinite(prCreatedMs) && prCreatedMs >= cutoffMs) ||
+  (Number.isFinite(claimCreatedMs) && claimCreatedMs >= cutoffMs);
 }
 
 /**
@@ -141,7 +168,7 @@ export function classifyIntakeFailure(report) {
  if (/Target rule failed\s*[—-]/.test(text)) return 'intake-target';
  if (/Triviality rule failed \(\d+\/\d+ parts closed/.test(text)) return 'intake-trivial';
  if (/Identical statement already credited as /.test(text)) return 'intake-duplicate';
- if (CHECKER_LIMIT_RE.test(text)) return 'checker-limit';
+ if (CHECKER_LIMIT_RE.test(text) || EMPTY_ISOLATED_STAGE_RE.test(text)) return 'checker-limit';
  if (STATE_FAILURE_RE.test(text)) return 'state';
 
  if (report.status === 'rejected') return 'state';
@@ -646,7 +673,9 @@ export function classifyOpenPrsForCap({
    }
 
    if (stats.lockedOut) openCloseReasons.push('failure-lockout');
-   if (accountRank !== null && accountRank > stats.cap) openCloseReasons.push('account-cap');
+   if ((accountRank !== null && accountRank > stats.cap) || (walletRank !== null && walletRank > stats.cap)) {
+    openCloseReasons.push('account-cap');
+   }
    overCapAtOpen = openCloseReasons.length > 0;
    openCloseReason = pickPrimaryReason(openCloseReasons, config);
    enforcedOpenClose = hasEnforcedReason(openCloseReasons, config);
@@ -818,7 +847,7 @@ function formatUtcDateTime(ms) {
  * registered claim is closed. Matches the approved contributor-facing copy
  * and contains no time estimates.
  */
-export function formatCapCloseComment({ decision, config = capConfig(), repo, authorLogin }) {
+export function formatCapCloseComment({ decision, config = capConfig(), repo, authorLogin, claimed = false }) {
  void config;
  void repo;
  void authorLogin;
@@ -828,6 +857,9 @@ export function formatCapCloseComment({ decision, config = capConfig(), repo, au
   const streak = decision?.penaltyStreak
    ?? Math.max(decision?.stats?.account?.penaltyStreak ?? 0, decision?.stats?.wallet?.penaltyStreak ?? 0)
    ?? 3;
+  if (claimed) {
+   return formatPausedHeldCloseComment({ zeroUntilMs: decision?.zeroUntilMs, streak });
+  }
   const untilUtc = formatUtcDateTime(decision?.zeroUntilMs);
   return [
    '<!-- open-mathematics-cap-close -->',
@@ -839,6 +871,16 @@ export function formatCapCloseComment({ decision, config = capConfig(), repo, au
 
  const count = decision?.accountInFlight ?? 0;
  const cap = decision?.cap ?? 1;
+ if (claimed) {
+  return [
+   '<!-- open-mathematics-cap-close -->',
+   `Closed: this account has **${count}** open submissions on this track and its limit is **${cap}**.`,
+   '',
+   'To submit this one, wait for an open submission to be decided, or close one that has no registered claim, then open a new pull request (a signed claim on a closed pull request cannot be reused).',
+   '',
+   'The limit starts at 1 and grows with credited results: `min(50, 2 + credited² / decided)` over the last 14 days, from the public `evidence/index.json`.',
+  ].join('\n');
+ }
  return [
   '<!-- open-mathematics-cap-close -->',
   `Closed: this account has **${count}** open submissions on this track and its limit is **${cap}**.`,
@@ -846,5 +888,37 @@ export function formatCapCloseComment({ decision, config = capConfig(), repo, au
   'To submit this one, wait for an open submission to be decided, or close one that has no registered claim, then reopen this pull request.',
   '',
   'The limit starts at 1 and grows with credited results: `min(50, 2 + credited² / decided)` over the last 14 days, from the public `evidence/index.json`.',
+ ].join('\n');
+}
+
+/**
+ * Format the bot comment posted when a backlog sweep closes an open PR whose
+ * current head commit already reached a qualifying terminal verdict.
+ */
+export function formatTerminalBacklogCloseComment({ failureKind, prNumber } = {}) {
+ void prNumber;
+ const kind = typeof failureKind === 'string' && failureKind ? failureKind : 'terminal';
+ return [
+  '<!-- open-mathematics-terminal-close -->',
+  `Closed: this submission reached a terminal verdict on this commit (\`${kind}\`).`,
+  '',
+  'To submit a revised version, open a new pull request.',
+ ].join('\n');
+}
+
+/**
+ * Format the bot comment posted when a held PR belonging to a contributor in
+ * failure-lockout pause is closed without registering a claim on-chain.
+ */
+export function formatPausedHeldCloseComment({ zeroUntilMs, streak } = {}) {
+ const untilUtc = formatUtcDateTime(zeroUntilMs);
+ const streakNote = Number.isFinite(streak) && streak > 0
+  ? ` after **${streak}** consecutive jury rejections or intake-rule failures on this track`
+  : '';
+ return [
+  '<!-- open-mathematics-cap-close -->',
+  `Closed: new intake for this contributor is paused until **${untilUtc}**${streakNote} (\`evidence/index.json\`). No claim was registered on-chain for this commit.`,
+  '',
+  'To submit a revised version once the pause ends, open a new pull request (a signed claim on a closed pull request cannot be reused).',
  ].join('\n');
 }

@@ -103,10 +103,12 @@ test('the gate job filters runs outside the executor queue and the process job d
   assert.match(process,/      OPEN_WORKER_SHORT_RECEIPTS: \$\{\{ vars\.OPEN_WORKER_SHORT_RECEIPTS \|\| '' \}\}\n/);
   const steps=[...process.matchAll(/      - name: ([^\n]+)\n((?:        [^\n]+\n)+)/g)].map(([,name,body])=>({name,body}));
   const names=steps.map(step=>step.name);
-  assert.deepEqual(names.slice(-3),["Verify and implement GenLayer's final decision",'Batch-drain pre-verified claims','Reconcile native GitHub identity and points']);
-  // A failed claim step still ends the claim work; only the account sync runs regardless.
+  assert.deepEqual(names.slice(-4),["Verify and implement GenLayer's final decision",'Batch-drain pre-verified claims','Fail if primary step hit an unhandled error','Reconcile native GitHub identity and points']);
+  // A settled contributor claim failure keeps the warm runner draining; an unhandled primary error skips the drain and fails the job.
   assert.match(gate,/- name: Confirm deployment catch-up\n        if: steps\.gate\.outputs\.deployment_catchup == 'true'\n/);
-  assert.match(steps.at(-2).body,/^        if: steps\.claim\.outputs\.handoff != 'true'\n        run: node github\/open-batch-drain\.mjs\n/);
+  assert.match(steps.at(-4).body,/^        id: primary\n        if: steps\.claim\.outputs\.comment_id != ''\n        timeout-minutes: (?:75|90)\n        continue-on-error: true\n        run: node github\/open-worker\.mjs\n/);
+  assert.match(steps.at(-3).body,/^        if: \$\{\{ success\(\) && steps\.claim\.outputs\.handoff != 'true' && \(steps\.primary\.outcome == 'success' \|\| steps\.primary\.outcome == 'skipped' \|\| steps\.primary\.outputs\.settled_claim_failure == 'true'\) \}\}\n        run: node github\/open-batch-drain\.mjs\n/);
+  assert.match(steps.at(-2).body,/^        if: \$\{\{ !cancelled\(\) && steps\.primary\.outcome == 'failure' && steps\.primary\.outputs\.settled_claim_failure != 'true' \}\}\n        run: exit 1\n$/);
   assert.match(steps.at(-1).body,/^        if: \$\{\{ !cancelled\(\) && steps\.claim\.outputs\.handoff != 'true' \}\}\n/);
   assert.match(steps.at(-1).body,/run: node github\/sync-accounts\.mjs \.\.\/problem\n        env:\n          GITHUB_TOKEN: \$\{\{ github\.token \}\}\n          EXECUTOR_SIGNING_KEY: \$\{\{ secrets\.EXECUTOR_SIGNING_KEY \}\}\n$/);
  }

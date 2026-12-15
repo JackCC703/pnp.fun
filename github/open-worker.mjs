@@ -1,5 +1,5 @@
 import {intakeEnvironment,intakeSummary,probeEnabled} from '../src/formal-intake.mjs';
-import {capConfig,classifyIntakeFailure} from '../src/intake-cap.mjs';
+import {capConfig,classifyIntakeFailure,shouldAutoCloseTerminalFailure,TERMINAL_CLOSE_NOTICE} from '../src/intake-cap.mjs';
 import {creditedIntakeRow,indexCreditedStatement} from './intake-index.mjs';
 // Execute the reviewed open research protocol for one selected signed claim. All
 // transaction stages use the same exact-call journal as the historical pilot.
@@ -274,6 +274,10 @@ export function openClaimFailureOutcome(report,error){
  return claimFailureOutcome(report,error);
 }
 
+const TERMINAL_CLOSE_COMMAND_RE=/^(?:Open-Mathematics-Claim:|Open-Mathematics-Retry:|Open-Mathematics-Process:)/;
+const MAX_TERMINAL_CLOSE_COMMENT_PAGES=3;
+const FATAL_WORKER_ERROR_RE=/Wrong enrolled operator|Wrong enrolled verifier|Reviewed problem |Reviewed open research deployment required|Wrong native chain|Malformed evidence index|Malformed PR queue|Malformed comment queue|Repository enrollment required|configuration.*mismatch|differs from the reviewed|cold upgrader|live upgrader|refresh tools to the pinned protocol commit|untracked files in trusted protocol checkout|Pinned Lean image ID required|Pinned TRUSTED_RATCHET_IMAGE required|Proof verifier used a different Lean image|Invalid trusted legacy adapter manifest|GitHub PR merge status is missing|Cannot connect to the Docker daemon|No such image|isolated verification did not finish|proof check did not finish/;
+
 export async function recordOpenFailure({report,error,failure=String(error.message),save,check,finalizedCheck,releaseOnly=false}){
  failure=redactStudioSecrets(failure);
  const {status,registrationRejection}=openClaimFailureOutcome(report,error);
@@ -292,6 +296,9 @@ export async function recordOpenFailure({report,error,failure=String(error.messa
  const preserveFinalized=!registrationRejection&&finalizedCheck&&['approved','credited'].includes(report.record?.status);
  report.error=failure;
  report.temporaryFailure=temporaryResearchFailure(error);
+ if(status==='invalid'&&!report.temporaryFailure&&!report.blockedConsensus&&error?.fatal!==true&&!FATAL_WORKER_ERROR_RE.test(failure)){
+  report.completedAt??=new Date().toISOString();
+ }
  // The scheduled sweep waits RELEASE_RETRY_MS before it tries this release again.
  // An ambiguous broadcast counts as temporary, yet it may never resolve by itself.
  if((releaseOnly||releaseUnfinished(report))&&(!report.temporaryFailure||/^Ambiguous broadcast for journal stage /.test(String(error?.message))))
@@ -726,10 +733,80 @@ async function serviceStep(stage,operation){
  }
 }
 
+export function appendGithubOutput(key,value,env=process.env){
+ const file=env?.GITHUB_OUTPUT;
+ if(!file)return false;
+ try{fs.appendFileSync(file,`${key}=${value}\n`,'utf8');return true;}
+ catch{return false;}
+}
+
+export function isSettledClaimFailure({report,error,releaseOnly=false}={}){
+ if(releaseOnly)return false;
+ if(!report||!['invalid','rejected'].includes(report.status))return false;
+ if(report.temporaryFailure===true||report.blockedConsensus===true||report.operatorStop)return false;
+ if(error){
+  if(error.fatal===true||temporaryResearchFailure(error)||FATAL_WORKER_ERROR_RE.test(String(error.message||'')))return false;
+ }
+ if(FATAL_WORKER_ERROR_RE.test(String(report.error||'')))return false;
+ if(!report.registrationRejection&&classifyIntakeFailure({...report,error:report.error??error?.message})==='state')return false;
+ return true;
+}
+
+export async function canSafelyCloseTerminalPr({github,prNumber,decidedHead,decidedCommentId,branch}){
+ if(!positiveId(prNumber)||!/^[a-f0-9]{40}$/.test(decidedHead||'')||typeof branch!=='string'||!branch||!positiveId(decidedCommentId)){
+  return {ok:false,reason:'missing-args'};
+ }
+ let pr;
+ try{pr=await github.request('/pulls/'+prNumber);}
+ catch{return {ok:false,reason:'github-read-failed'};}
+ if(!pr||typeof pr!=='object')return {ok:false,reason:'pr-unreadable'};
+ if(pr.state!=='open'||pr.merged===true)return {ok:false,reason:'pr-not-open'};
+ if(pr.base?.ref!==branch)return {ok:false,reason:'base-changed'};
+ if(pr.head?.sha!==decidedHead)return {ok:false,reason:'head-changed'};
+
+ for(let page=1;page<=MAX_TERMINAL_CLOSE_COMMENT_PAGES;page++){
+  let batch;
+  try{batch=await github.request(`/issues/${prNumber}/comments?per_page=100&page=${page}`);}
+  catch{return {ok:false,reason:'github-read-failed'};}
+  if(!Array.isArray(batch))return {ok:false,reason:'comments-malformed'};
+  for(const comment of batch){
+   if(!comment||typeof comment!=='object'||!positiveId(comment.id))return {ok:false,reason:'comments-malformed'};
+   if(comment.id>decidedCommentId){
+    const body=typeof comment.body==='string'?comment.body.trimStart():'';
+    if(TERMINAL_CLOSE_COMMAND_RE.test(body))return {ok:false,reason:'newer-claim-or-command'};
+   }
+  }
+  if(batch.length<100)return {ok:true};
+  if(page===MAX_TERMINAL_CLOSE_COMMENT_PAGES)return {ok:false,reason:'comments-truncated'};
+ }
+ return {ok:true};
+}
+
+export async function maybeCloseTerminalPr({github,report,prNumber,decidedHead,decidedCommentId,branch,env=process.env,log=console}){
+ if(capConfig(env).mode!=='enforce')return {closed:false,reason:'not-enforced',failureKind:null};
+ if(report?.blockedConsensus||report?.operatorStop||report?.temporaryFailure||report?.needsResume===true||!report?.completedAt){
+  return {closed:false,reason:'not-terminal',failureKind:null};
+ }
+ const isTerminalCandidate=report?.status==='invalid'
+  ||(report?.status==='rejected'&&report?.superseded!==true&&report?.record?.status==='rejected');
+ if(!isTerminalCandidate)return {closed:false,reason:'not-terminal',failureKind:null};
+ const failureKind=report?.failureKind??classifyIntakeFailure(report);
+ if(!shouldAutoCloseTerminalFailure(failureKind))return {closed:false,reason:'excluded-failure-kind',failureKind};
+ const check=await canSafelyCloseTerminalPr({github,prNumber,decidedHead,decidedCommentId,branch});
+ if(!check.ok)return {closed:false,reason:check.reason,failureKind};
+ try{
+  await github.request('/pulls/'+prNumber,{method:'PATCH',body:{state:'closed'}});
+  return {closed:true,failureKind};
+ }catch(error){
+  log?.warn?.(`Could not auto-close terminal PR #${prNumber}:`,safeError(error));
+  return {closed:false,reason:'close-failed',failureKind};
+ }
+}
+
 // A shared queue listing may identify a rejection but cannot authorize a
 // verification, registration, retry or recovery. No signing callback here.
 export async function recordIsolatedRejection({selected,candidate,problem,github,pr,report,savedReport,
- intake,readIndex,verifyLedger,save,check,wait,fetchPreverify=fetchVerifiedPreverifyArtifact}){
+ intake,readIndex,verifyLedger,save,check,wait,fetchPreverify=fetchVerifiedPreverifyArtifact,env=process.env}){
  const {id,commentId,claim}=candidate,d=problem.deployment;
  if(d.protocolVersion!==6||github.repository!==d.repository||!selected||canonical(selected)!==canonical(candidate)||
     candidate.recoveryOnly||candidate.retryHash||savedReport||!exactOpenReport(candidate,report,d)||
@@ -753,6 +830,7 @@ export async function recordIsolatedRejection({selected,candidate,problem,github
  // The terminal report can land before the index. Retry with this writer's
  // saved blob SHA, since a new claim step would refuse the terminal report.
  await recordOpenFailure({report,error:Error(cached.error),save:()=>recoverResearchOperation(save,{wait}),check});
+ await maybeCloseTerminalPr({github,report,prNumber:claim.pr,decidedHead:claim.head,decidedCommentId:commentId,branch:d.branch,env});
  return {id,commentId,status:report.status};
 }
 
@@ -768,7 +846,7 @@ export async function recordPrimaryRejection({selectionDigest,requestedRetry,env
     !positiveId(d.verifierAppId)||selectionDigest!==digest(candidate))
   throw Error('Invalid primary rejection selection');
  try{
-  const result=await recordIsolatedRejection({...options,selected:candidate,check:async(...args)=>{
+  const result=await recordIsolatedRejection({...options,env,selected:candidate,check:async(...args)=>{
    const posted=await check(...args);
    if(!positiveId(posted?.id)||posted.app?.id!==d.verifierAppId||posted.name!=='open-mathematics/evidence'||
       posted.external_id!==candidate.id||posted.head_sha!==candidate.claim.head||
@@ -804,7 +882,7 @@ export async function prepareWalletWork({intake,candidate,report,requestedRetry,
 }
 
 // `pr` is optional: without it the text assumes the PR is still open.
-export function formatOpenTrackingComment({report,problem,candidate,pr}){
+export function formatOpenTrackingComment({report,problem,candidate,pr,env=process.env}){
  const d=problem.deployment,claim=candidate.claim,commentId=candidate.commentId;
  const prClosed=pr?.state==='closed'&&pr.merged===false;
  const marker=`<!-- open-mathematics-status:${commentId} -->`;
@@ -818,6 +896,11 @@ export function formatOpenTrackingComment({report,problem,candidate,pr}){
  // Research notes have no Lean stage; never describe one as running or passed.
  const isResearchNote=report.evidenceKind==='research-note'||report.attestation?.evidence?.evidence_kind==='research-note'||
   report.record?.evidence?.evidence_kind==='research-note'||/at most 1 credited non-formal research note per track/.test(errorText);
+ const willAutoClose=capConfig(env).mode==='enforce'
+  &&!report.blockedConsensus&&!report.operatorStop&&!report.temporaryFailure&&report.needsResume!==true
+  &&Boolean(report.completedAt)
+  &&(report.status==='invalid'||(report.status==='rejected'&&report.superseded!==true&&report.record?.status==='rejected'))
+  &&shouldAutoCloseTerminalFailure(report.failureKind??classifyIntakeFailure(report));
 
  let headline,whoActsNext,stage1,stage2,stage3,stage4;
  if(report.operatorStop||report.registrationPendingSince&&!report.blockedConsensus){
@@ -874,9 +957,11 @@ export function formatOpenTrackingComment({report,problem,candidate,pr}){
    headline=isResearchNote
     ?'**Submission received. Verification stopped: research-note or submission check failed.** Your submission stopped before GenLayer merit review, and **no retry is scheduled**.'
     :'**Submission received. Verification stopped: proof or bundle check failed.** Your submission stopped before GenLayer merit review, and **no retry is scheduled**.';
-   whoActsNext=claimFirst
-    ?`**Your agent** — fix the error below and test locally with \`pnp check${isResearchNote?'':' --lean'}\`. Push a new commit, then sign and submit a fresh claim.`
-    :`**Your agent** — fix the error reported below, comment \`Open-Mathematics-Check\` (or run \`pnp preflight ${claim.pr} --wait\`) to verify before signing, push a new commit, and submit a fresh signed claim.`;
+   whoActsNext=willAutoClose
+    ?`**Your agent** — fix the error below${isResearchNote?'':' and test locally with `pnp check --lean`'}, then open a new pull request against \`${d.branch}\` and submit a fresh signed claim.`
+    :(claimFirst
+     ?`**Your agent** — fix the error below and test locally with \`pnp check${isResearchNote?'':' --lean'}\`. Push a new commit, then sign and submit a fresh claim.`
+     :`**Your agent** — fix the error reported below, comment \`Open-Mathematics-Check\` (or run \`pnp preflight ${claim.pr} --wait\`) to verify before signing, push a new commit, and submit a fresh signed claim.`);
    stage1='Failed';stage2='Not started';stage3='Not started';stage4='Stopped (no retry)';
   }
  }else if(prClosed&&(report.blockedConsensus||report.record)){
@@ -932,6 +1017,7 @@ export function formatOpenTrackingComment({report,problem,candidate,pr}){
  const intakeText=intakeSummary(report.attestation?.evidence?.intake);
  const reasonBlock=errorText||(report.record?.status==='rejected'?report.record?.verdict?.reason:'');
  const trimmedReason=reasonBlock?`\n\n<details open><summary><strong>Diagnostic / verdict detail</strong></summary>\n\n\`\`\`text\n${String(reasonBlock).slice(0,2400)}\n\`\`\`\n</details>`:'';
+ const closeNotice=willAutoClose?`\n\n${TERMINAL_CLOSE_NOTICE}`:'';
 
  return `${marker}
 ### Submission Tracker · \`${report.id}\` (head \`${shortHead}\`)
@@ -946,7 +1032,7 @@ ${stage1Row} ${stage1} |
 | 4. Canonical \`${d.branch}\` merge & credit | ~1 min | ${stage4} |
 
 - **Who acts next:** ${whoActsNext}
-- **Links:** ${runLink} · ${reportLink}${reviewLink} · CLI: \`pnp status ${claim.pr}\`${trimmedReason}
+- **Links:** ${runLink} · ${reportLink}${reviewLink} · CLI: \`pnp status ${claim.pr}\`${trimmedReason}${closeNotice}
 `;
 }
 
@@ -1236,7 +1322,7 @@ export async function drainElapsedCreditedImpacts({github,problem,native,executo
     await writeOpenReport({report:otherReport,problem,claim,id:entry.id,commentId:entry.commentId,getFile,putFile,updateIndex,env});
     if(syncComments){
      try{await syncOpenTrackingComment({github,prNumber:claim.pr,commentId:entry.commentId,
-      body:formatOpenTrackingComment({report:otherReport,problem,candidate}),state:trackingState});}
+      body:formatOpenTrackingComment({report:otherReport,problem,candidate,env}),state:trackingState});}
      catch(error){console.warn('Could not sync PR tracking comment:',safeError(error));}
     }
    }
@@ -1488,7 +1574,7 @@ async function main(){
   }
   if(!candidate.recoveryOnly||releaseOnly){
    try{
-    const body=formatOpenTrackingComment({report,problem,candidate,pr});
+    const body=formatOpenTrackingComment({report,problem,candidate,pr,env});
     await syncOpenTrackingComment({github,prNumber:claim.pr,commentId,body,state:trackingState});
    }catch(commentError){
     console.warn('Could not sync PR tracking comment:',safeError(commentError));
@@ -1507,7 +1593,7 @@ async function main(){
    throw Error('Invalid rejection-only pipeline request');
   return recordIsolatedRejection({selected:options.isolatedRejection,candidate,problem,github,pr,report,savedReport,
    intake:walletIntake(problem,reader),readIndex:async()=>(await getFile('index.json'))?.data,
-   verifyLedger:()=>requireOpenNative(problem,reader),save,check});
+   verifyLedger:()=>requireOpenNative(problem,reader),save,check,env});
  }
  // Recheck at the signing boundary, including manually dispatched runs.
  // Know before the first save whether the tracker should describe a Lean stage.
@@ -1811,6 +1897,9 @@ async function main(){
     await check('open-mathematics/finalized','failure','GenLayer rejected contribution',String(record.verdict?.settlement_reason||record.verdict?.reason_excerpt||record.verdict?.reason||'Rejected'),receipt);
    }
    await completeContribution(outcome.deferred===true);
+   if(outcome.rejected){
+    await maybeCloseTerminalPr({github,report,prNumber:claim.pr,decidedHead:claim.head,decidedCommentId:commentId,branch:d.branch,env});
+   }
    return;
   }
   if(await adjudicateOpenRecord({id,record,tx:(stage,method,args)=>tx(stage,executor,method,args)})){
@@ -1836,6 +1925,7 @@ async function main(){
   const finalized=report.transactions[`finalize-r${record.round}`];
   if(record.status==='rejected'){
    await finishOpenV5Rejection({record,report,check,complete:completeContribution});
+   await maybeCloseTerminalPr({github,report,prNumber:claim.pr,decidedHead:claim.head,decidedCommentId:commentId,branch:d.branch,env});
    return;
   }else if(['approved','credited'].includes(record.status)){
    const adjudicated=report.transactions[`adjudicate-r${record.round}`];
@@ -1917,10 +2007,16 @@ async function main(){
   }
   // Retry publishing the known outcome without recomputing the submitted proof.
   await recordOpenFailure({report,error:cause,failure,save:()=>recoverResearchOperation(save),check,finalizedCheck,releaseOnly:candidate.recoveryOnly===true});
+  if(!candidate.recoveryOnly){
+   await maybeCloseTerminalPr({github,report,prNumber:claim.pr,decidedHead:claim.head,decidedCommentId:commentId,branch:d.branch,env});
+  }
   if(temporaryResearchFailure(cause))throw cause;
   if(reservation&&!options.writer.stopped&&cause===error&&cause===verifiedRegistration){
    const duplicate=duplicateRegistration(report,cause,d,options.writer);
    if(duplicate)return duplicate;
+  }
+  if(primary&&isSettledClaimFailure({report,error:cause,releaseOnly:candidate.recoveryOnly===true})){
+   appendGithubOutput('settled_claim_failure','true',env);
   }
   throw Error(failure);
  }
