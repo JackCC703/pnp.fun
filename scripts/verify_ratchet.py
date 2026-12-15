@@ -63,7 +63,7 @@ def docker_command(directory, image, name):
     require(isinstance(image, str) and IMAGE.fullmatch(image) is not None, 'Pinned TRUSTED_RATCHET_IMAGE ([name@]sha256:...) required')
     return ['docker', 'run', '--rm', '--pull=never', '--platform=linux/amd64', '--name', name,
             '--network=none', '--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges',
-            '--cpus=2', '--memory=6g', '--memory-swap=6g', '--pids-limit=128',
+            '--cpus=2', '--memory=12g', '--memory-swap=12g', '--pids-limit=128',
             '--ulimit=nofile=1024:1024', '--ulimit=fsize=67108864:67108864', '--user=65534:65534',
             '--env=HOME=/tmp', '--env=PYTHONDONTWRITEBYTECODE=1', '--env=PYTHONHASHSEED=0',
             '--tmpfs=/tmp:rw,noexec,nosuid,size=256m',
