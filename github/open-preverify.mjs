@@ -400,7 +400,7 @@ function warmTimeLeft(env,now,reserveMs=0){
 // candidates. Retry the failed GET itself, never the sweep or an upload.
 export function preverifyGitHub({mode,env=process.env,wait=delay,now=Date.now,warn=console.warn,...options}){
  if(mode!=='--prepare'||!PREVERIFY_SWEEP_EVENTS.includes(env.GITHUB_EVENT_NAME)||env.COMMENT_ID||env.PREVERIFY_OFFSET)
-  return new GitHub(options);
+  return new GitHub({...options,maxRateLimitRetries:0});
  const backoffMs=2000;
  // Leave room for GitHub.request's full 15-second timeout on warm rounds.
  const timeLeft=extra=>env.PREVERIFY_WARM_NEXT===undefined||warmTimeLeft(env,now,extra+15_000);
@@ -421,7 +421,7 @@ export function preverifyGitHub({mode,env=process.env,wait=delay,now=Date.now,wa
    }
   }
  }
- return new SweepGitHub(options);
+ return new SweepGitHub({...options,maxRateLimitRetries:0});
 }
 
 // Hints from the first scan are never authority. Re-fetch the exact signed

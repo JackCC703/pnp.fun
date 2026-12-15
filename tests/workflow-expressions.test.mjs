@@ -345,3 +345,17 @@ test('research.yml primary rejection continues batch-drain while unhandled prima
   assert.deepEqual(evalSteps({success:false,cancelled:true,outcome:'failure'}),{drain:false,fail:false});
  }
 });
+
+test('research.yml process GITHUB_READ_TOKEN evaluates to empty when EXECUTOR_GITHUB_TOKEN is unset or empty',t=>{
+ for(const policy of policies){
+  const research=render(policy,t)['research.yml'];
+  const proc=research.slice(research.indexOf('\n  process:\n'));
+  const tokens=[...proc.matchAll(/GITHUB_READ_TOKEN: (\$\{\{[^\n]+\}\})/g)].map(m=>m[1]);
+  assert.equal(tokens.length,4,JSON.stringify(policy));
+  for(const expr of tokens){
+   assert.equal(evaluateExpression(expr,{secrets:{}}),'');
+   assert.equal(evaluateExpression(expr,{secrets:{EXECUTOR_GITHUB_TOKEN:''}}),'');
+   assert.equal(evaluateExpression(expr,{secrets:{EXECUTOR_GITHUB_TOKEN:'ghp_executor'}}),'ghp_executor');
+  }
+ }
+});

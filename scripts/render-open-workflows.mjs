@@ -163,7 +163,8 @@ ${checkouts}      - name: Select a valid signed claim
         timeout-minutes: ${v7?90:75}
         run: node github/open-select.mjs
         env:
-          GITHUB_TOKEN: \${{ github.token }}${studioKey}
+          GITHUB_TOKEN: \${{ github.token }}
+          GITHUB_READ_TOKEN: \${{ secrets.EXECUTOR_GITHUB_TOKEN || '' }}${studioKey}
           # The gate already waited for the wallet submission outside the lock.
           OPEN_SELECT_INTAKE_POLL: \${{ needs.gate.result == 'success' && '0' || '1' }}
 ${measureLeanDisk?'':freeDisk("steps.claim.outputs.comment_id != '' && steps.claim.outputs.needs_lean != 'false'")}      - name: Build pinned isolated Lean
@@ -180,6 +181,7 @@ ${ratchetBuild}      - name: Verify and implement GenLayer's final decision
           REVIEW_RETRY_HASH: \${{ steps.claim.outputs.retry_hash }}
           CLAIM_COMMENT_ID: \${{ steps.claim.outputs.comment_id }}${measureLeanDisk?'\n          OPEN_PRIMARY_REJECTION: ${{ steps.claim.outputs.isolated_rejection }}':''}
           GITHUB_TOKEN: \${{ github.token }}
+          GITHUB_READ_TOKEN: \${{ secrets.EXECUTOR_GITHUB_TOKEN || '' }}
           VERIFIER_SIGNING_KEY: \${{ secrets.VERIFIER_SIGNING_KEY }}
           EXECUTOR_SIGNING_KEY: \${{ secrets.EXECUTOR_SIGNING_KEY }}${studioKey}
       # A run that holds the lock drains the queue with or without its own claim.
@@ -191,6 +193,7 @@ ${ratchetBuild}      - name: Verify and implement GenLayer's final decision
         env:
           PRIMARY_COMMENT_ID: \${{ steps.claim.outputs.comment_id }}
           GITHUB_TOKEN: \${{ github.token }}
+          GITHUB_READ_TOKEN: \${{ secrets.EXECUTOR_GITHUB_TOKEN || '' }}
           VERIFIER_SIGNING_KEY: \${{ secrets.VERIFIER_SIGNING_KEY }}
           EXECUTOR_SIGNING_KEY: \${{ secrets.EXECUTOR_SIGNING_KEY }}${studioKey}
       - name: Fail if primary step hit an unhandled error
@@ -202,6 +205,7 @@ ${ratchetBuild}      - name: Verify and implement GenLayer's final decision
         run: node github/sync-accounts.mjs ../problem
         env:
           GITHUB_TOKEN: \${{ github.token }}
+          GITHUB_READ_TOKEN: \${{ secrets.EXECUTOR_GITHUB_TOKEN || '' }}
           EXECUTOR_SIGNING_KEY: \${{ secrets.EXECUTOR_SIGNING_KEY }}
 `;
 const federation=`name: Research federation

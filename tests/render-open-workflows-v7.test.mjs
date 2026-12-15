@@ -110,7 +110,7 @@ test('the gate job filters runs outside the executor queue and the process job d
   assert.match(steps.at(-3).body,/^        if: \$\{\{ success\(\) && steps\.claim\.outputs\.handoff != 'true' && \(steps\.primary\.outcome == 'success' \|\| steps\.primary\.outcome == 'skipped' \|\| steps\.primary\.outputs\.settled_claim_failure == 'true'\) \}\}\n        run: node github\/open-batch-drain\.mjs\n/);
   assert.match(steps.at(-2).body,/^        if: \$\{\{ !cancelled\(\) && steps\.primary\.outcome == 'failure' && steps\.primary\.outputs\.settled_claim_failure != 'true' \}\}\n        run: exit 1\n$/);
   assert.match(steps.at(-1).body,/^        if: \$\{\{ !cancelled\(\) && steps\.claim\.outputs\.handoff != 'true' \}\}\n/);
-  assert.match(steps.at(-1).body,/run: node github\/sync-accounts\.mjs \.\.\/problem\n        env:\n          GITHUB_TOKEN: \$\{\{ github\.token \}\}\n          EXECUTOR_SIGNING_KEY: \$\{\{ secrets\.EXECUTOR_SIGNING_KEY \}\}\n$/);
+  assert.match(steps.at(-1).body,/run: node github\/sync-accounts\.mjs \.\.\/problem\n        env:\n          GITHUB_TOKEN: \$\{\{ github\.token \}\}\n          GITHUB_READ_TOKEN: \$\{\{ secrets\.EXECUTOR_GITHUB_TOKEN \|\| '' \}\}\n          EXECUTOR_SIGNING_KEY: \$\{\{ secrets\.EXECUTOR_SIGNING_KEY \}\}\n$/);
  }
 });
 
@@ -330,5 +330,24 @@ test('intake-cap.yml enforces pull_request_target security invariants, per-autho
   assert.equal((read('research.yml').match(/OPEN_INTAKE_LOCKOUT_SINCE: \$\{\{ vars\.OPEN_INTAKE_LOCKOUT_SINCE \|\| '' \}\}/g)||[]).length,2,'research.yml passes OPEN_INTAKE_LOCKOUT_SINCE to both gate and process');
   // Never checks out contributor head, never passes service secrets, never builds Docker/Lean.
   assert.doesNotMatch(cap,/pull_request\.head|github\.head_ref|VERIFIER_SIGNING_KEY|EXECUTOR_SIGNING_KEY|STUDIO_API_KEY|docker|build-full-lean|build-ratchet/);
+ }
+});
+
+test('GITHUB_READ_TOKEN isolates only research.yml process steps while GITHUB_TOKEN stays on default github.token everywhere',t=>{
+ for(const policy of [{version:6},{version:7},{version:8},ratchetOnly]){
+  const {out,read}=renderPolicy(policy,t);
+  const research=read('research.yml');
+  const gate=research.slice(research.indexOf('\n  gate:\n'),research.indexOf('\n  process:\n'));
+  const proc=research.slice(research.indexOf('\n  process:\n'));
+  assert.doesNotMatch(gate,/EXECUTOR_GITHUB_TOKEN|GITHUB_READ_TOKEN/);
+  assert.deepEqual(gate.match(/GITHUB_TOKEN: [^\n]+/g),['GITHUB_TOKEN: ${{ github.token }}']);
+  assert.deepEqual(proc.match(/GITHUB_TOKEN: [^\n]+/g),Array(4).fill('GITHUB_TOKEN: ${{ github.token }}'));
+  assert.deepEqual(proc.match(/GITHUB_READ_TOKEN: [^\n]+/g),Array(4).fill("GITHUB_READ_TOKEN: ${{ secrets.EXECUTOR_GITHUB_TOKEN || '' }}"));
+  for(const file of out.files.filter(name=>name!=='research.yml')){
+   const text=read(file);
+   assert.doesNotMatch(text,/EXECUTOR_GITHUB_TOKEN|GITHUB_READ_TOKEN/,file+' must not use EXECUTOR_GITHUB_TOKEN or GITHUB_READ_TOKEN');
+   for(const line of text.match(/GITHUB_TOKEN: [^\n]+/g)||[])
+    assert.ok(['GITHUB_TOKEN: ${{ github.token }}','GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}'].includes(line),`${file}: ${line}`);
+  }
  }
 });

@@ -83,6 +83,41 @@ function classifySite(path,method){
   return 'other';
 }
 
+function parseRetryAfter(raw){
+  if(typeof raw!=='string')return null;
+  const trimmed=raw.trim();
+  if(!trimmed)return null;
+  if(/^\d+(?:\.\d+)?$/.test(trimmed)){
+    const seconds=Number(trimmed);
+    if(Number.isFinite(seconds))return Math.max(1,Math.ceil(seconds));
+  }
+  const at=Date.parse(trimmed);
+  if(Number.isFinite(at))return Math.max(1,Math.ceil((at-Date.now())/1000));
+  return null;
+}
+
+async function classifyGitHubError(r){
+  const err=Error(`GitHub ${r.status}`);
+  if(r.status!==403&&r.status!==429)return {err,secondary:false};
+  const retryAfterHeader=r.headers?.get?.('retry-after');
+  const remainingHeader=r.headers?.get?.('x-ratelimit-remaining');
+  const hasRetryAfter=typeof retryAfterHeader==='string'&&retryAfterHeader.trim()!=='';
+  const bodyText=typeof r.text==='function'?(await r.text().catch(()=>'')).slice(0,512):'';
+  const isRateLimit=r.status===429||remainingHeader==='0'||hasRetryAfter||/rate limit|abuse detection/i.test(bodyText);
+  if(!isRateLimit)return {err,secondary:false};
+  err.code='GITHUB_RATE_LIMIT';
+  const retryAfter=parseRetryAfter(retryAfterHeader);
+  if(retryAfter!==null){
+    err.retryAfterSeconds=retryAfter;
+  }else if(remainingHeader==='0'){
+    const reset=Number(r.headers?.get?.('x-ratelimit-reset'));
+    if(Number.isFinite(reset)&&reset>0)err.retryAfterSeconds=Math.max(1,Math.ceil(reset-Date.now()/1000));
+  }else{
+    err.retryAfterSeconds=60;
+  }
+  return {err,secondary:remainingHeader!=='0'};
+}
+
 export class GitHub {
   #objects=new GitObjectCache();
   #core=null;
@@ -95,7 +130,16 @@ export class GitHub {
   withScope(scope,fn){const label=typeof scope==='string'&&scope?scope:'unscoped';return this.#scope.run(label,fn);}
   siteCounts(){return Object.fromEntries([...this.#bySite.entries()].sort(([a],[b])=>a.localeCompare(b)));}
   scopeCounts(){return Object.fromEntries([...this.#byScope.entries()].sort(([a],[b])=>a.localeCompare(b)));}
-  constructor({repository,token,fetcher=fetch}){if(!/^[\w.-]+\/[\w.-]+$/.test(repository))throw Error('Repository enrollment required');this.repository=repository;this.token=token;this.fetcher=fetcher;this.requests=0;this.rate=null;}
+  constructor({repository,token,readToken,fetcher=fetch,retryWait,maxRateLimitRetries=2,maxRateLimitWaitMs=90_000}){
+    if(!/^[\w.-]+\/[\w.-]+$/.test(repository))throw Error('Repository enrollment required');
+    this.repository=repository;this.token=token;this.fetcher=fetcher;
+    const envReadToken=token&&typeof process!=='undefined'&&typeof process.env?.GITHUB_READ_TOKEN==='string'?process.env.GITHUB_READ_TOKEN.trim():'';
+    this.readToken=readToken===undefined?envReadToken:(typeof readToken==='string'?readToken.trim():'');
+    this.wait=typeof retryWait==='function'?retryWait:(ms=>new Promise(resolve=>setTimeout(resolve,ms)));
+    this.maxRateLimitRetries=Number.isSafeInteger(maxRateLimitRetries)&&maxRateLimitRetries>=0?maxRateLimitRetries:2;
+    this.maxRateLimitWaitMs=Number.isFinite(maxRateLimitWaitMs)&&maxRateLimitWaitMs>=0?maxRateLimitWaitMs:90_000;
+    this.requests=0;this.rate=null;
+  }
   // Keep the latest response for logging. For admission use the core budget
   // separately: other resources may have a different allowance and reset time.
   noteResponse(r){
@@ -120,60 +164,78 @@ export class GitHub {
       const cached=this.#objects.get(key);
       if(cached!==undefined){this.#totals.cached++;return cached;}
     }
-    const r=await this.fetcher(`https://api.github.com/repos/${this.repository}${path}`,{method,headers:{Accept:'application/vnd.github+json',...(this.token?{Authorization:`Bearer ${this.token}`}:{ }),'X-GitHub-Api-Version':'2022-11-28','Content-Type':'application/json'},body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(15000),...(maxResponseBytes===undefined?{}:{redirect:'error'})});
-    this.noteResponse(r);
-    // Fixed labels only. URLs and payloads may contain contributor data.
     const category=method!=='GET'?'write':path.startsWith('/contents/')?'evidence':
       path.startsWith('/actions/')?'actions':/^\/(?:git|compare)\//.test(path)?'git':
       /^\/(?:pulls|issues)\//.test(path)?'pulls':'other';
-    this.#totals[category]++;
     const site=classifySite(path,method);
-    this.#bySite.set(site,(this.#bySite.get(site)||0)+1);
     const scope=this.#scope.getStore();
-    if(scope)this.#byScope.set(scope,(this.#byScope.get(scope)||0)+1);
-    if(!r.ok){
-      const err=Error(`GitHub ${r.status}`);
-      if((r.status===403||r.status===429)&&r.headers?.get?.('x-ratelimit-remaining')==='0'){
-        err.code='GITHUB_RATE_LIMIT';
-        const reset=Number(r.headers.get('x-ratelimit-reset'));
-        if(Number.isFinite(reset)&&reset>0)err.retryAfterSeconds=Math.max(1,Math.ceil(reset-Date.now()/1000));
-      }
-      throw err;
-    }
-    const data=r.status===204?null:await (maxResponseBytes===undefined?r.json():boundedJSON(r,maxResponseBytes));
-    if(key&&r.status===200&&!r.redirected)this.#objects.put(key,path,data);
-    return data;
-  }
-  async graphql(query,variables={}){
-    if(!this.token)throw Error('GitHub token required for GraphQL');
-    this.#totals.graphql++;
-    const scope=this.#scope.getStore();
-    if(scope)this.#byScope.set(scope,(this.#byScope.get(scope)||0)+1);
-    const r=await this.fetcher('https://api.github.com/graphql',{method:'POST',headers:{Accept:'application/vnd.github+json',Authorization:`Bearer ${this.token}`,'X-GitHub-Api-Version':'2022-11-28','Content-Type':'application/json'},body:JSON.stringify({query,variables}),signal:AbortSignal.timeout(20000)});
-    if(!r.ok){
-      const err=Error(`GitHub ${r.status}`);
-      if((r.status===403||r.status===429)&&r.headers?.get?.('x-ratelimit-remaining')==='0'){
-        err.code='GITHUB_RATE_LIMIT';
-        const reset=Number(r.headers.get('x-ratelimit-reset'));
-        if(Number.isFinite(reset)&&reset>0)err.retryAfterSeconds=Math.max(1,Math.ceil(reset-Date.now()/1000));
-      }
-      throw err;
-    }
-    const payload=await r.json();
-    if(Array.isArray(payload?.errors)&&payload.errors.length){
-      if(payload.errors.some(e=>e?.type==='RATE_LIMITED')){
-        const err=Error('GitHub 429');err.code='GITHUB_RATE_LIMIT';
-        const reset=Number(r.headers?.get?.('x-ratelimit-reset'));
-        if(r.headers?.get?.('x-ratelimit-remaining')==='0'&&Number.isFinite(reset)&&reset>0)
-          err.retryAfterSeconds=Math.max(1,Math.ceil(reset-Date.now()/1000));
+    const authToken=method==='GET'?(this.readToken||this.token):this.token;
+    for(let attempt=0;;attempt++){
+      const r=await this.fetcher(`https://api.github.com/repos/${this.repository}${path}`,{method,headers:{Accept:'application/vnd.github+json',...(authToken?{Authorization:`Bearer ${authToken}`}:{ }),'X-GitHub-Api-Version':'2022-11-28','Content-Type':'application/json'},body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(15000),...(maxResponseBytes===undefined?{}:{redirect:'error'})});
+      this.noteResponse(r);
+      // Fixed labels only. URLs and payloads may contain contributor data.
+      this.#totals[category]++;
+      this.#bySite.set(site,(this.#bySite.get(site)||0)+1);
+      if(scope)this.#byScope.set(scope,(this.#byScope.get(scope)||0)+1);
+      if(!r.ok){
+        const {err,secondary}=await classifyGitHubError(r);
+        if(method==='GET'&&err.code==='GITHUB_RATE_LIMIT'&&secondary&&attempt<this.maxRateLimitRetries&&
+           Number.isFinite(err.retryAfterSeconds)&&err.retryAfterSeconds*1000<=this.maxRateLimitWaitMs){
+          await this.wait(Math.min(err.retryAfterSeconds*1000,this.maxRateLimitWaitMs));
+          continue;
+        }
         throw err;
       }
-      const err=Error(`GitHub GraphQL: ${payload.errors[0]?.message||'query failed'}`);
-      err.code='GITHUB_GRAPHQL_ERROR';
-      throw err;
+      const data=r.status===204?null:await (maxResponseBytes===undefined?r.json():boundedJSON(r,maxResponseBytes));
+      if(key&&r.status===200&&!r.redirected)this.#objects.put(key,path,data);
+      return data;
     }
-    if(!payload||typeof payload.data!=='object'||payload.data===null)throw Error('Malformed GitHub GraphQL response');
-    return payload.data;
+  }
+  async graphql(query,variables={}){
+    const authToken=this.readToken||this.token;
+    if(!authToken)throw Error('GitHub token required for GraphQL');
+    const scope=this.#scope.getStore();
+    for(let attempt=0;;attempt++){
+      this.#totals.graphql++;
+      if(scope)this.#byScope.set(scope,(this.#byScope.get(scope)||0)+1);
+      const r=await this.fetcher('https://api.github.com/graphql',{method:'POST',headers:{Accept:'application/vnd.github+json',Authorization:`Bearer ${authToken}`,'X-GitHub-Api-Version':'2022-11-28','Content-Type':'application/json'},body:JSON.stringify({query,variables}),signal:AbortSignal.timeout(20000)});
+      if(!r.ok){
+        const {err,secondary}=await classifyGitHubError(r);
+        if(err.code==='GITHUB_RATE_LIMIT'&&secondary&&attempt<this.maxRateLimitRetries&&
+           Number.isFinite(err.retryAfterSeconds)&&err.retryAfterSeconds*1000<=this.maxRateLimitWaitMs){
+          await this.wait(Math.min(err.retryAfterSeconds*1000,this.maxRateLimitWaitMs));
+          continue;
+        }
+        throw err;
+      }
+      const payload=await r.json();
+      if(Array.isArray(payload?.errors)&&payload.errors.length){
+        if(payload.errors.some(e=>e?.type==='RATE_LIMITED')){
+          const err=Error('GitHub 429');err.code='GITHUB_RATE_LIMIT';
+          const remainingHeader=r.headers?.get?.('x-ratelimit-remaining');
+          const retryAfter=parseRetryAfter(r.headers?.get?.('retry-after'));
+          if(retryAfter!==null){
+            err.retryAfterSeconds=retryAfter;
+          }else if(remainingHeader==='0'){
+            const reset=Number(r.headers?.get?.('x-ratelimit-reset'));
+            if(Number.isFinite(reset)&&reset>0)err.retryAfterSeconds=Math.max(1,Math.ceil(reset-Date.now()/1000));
+          }else{
+            err.retryAfterSeconds=60;
+          }
+          if(remainingHeader!=='0'&&attempt<this.maxRateLimitRetries&&
+             Number.isFinite(err.retryAfterSeconds)&&err.retryAfterSeconds*1000<=this.maxRateLimitWaitMs){
+            await this.wait(Math.min(err.retryAfterSeconds*1000,this.maxRateLimitWaitMs));
+            continue;
+          }
+          throw err;
+        }
+        const err=Error(`GitHub GraphQL: ${payload.errors[0]?.message||'query failed'}`);
+        err.code='GITHUB_GRAPHQL_ERROR';
+        throw err;
+      }
+      if(!payload||typeof payload.data!=='object'||payload.data===null)throw Error('Malformed GitHub GraphQL response');
+      return payload.data;
+    }
   }
   pr(n){if(!Number.isSafeInteger(n)||n<1)throw Error('Invalid PR');return this.request(`/pulls/${n}`);}
   async bindAuthor({claim,signature},{commentId,createdAt}={}){
