@@ -595,12 +595,65 @@ def _bitlevel_unflattened(ref_code, cand_code, tried, anvil, limits):
     return True
 
 
+def _spread_pass(ref_code, cand_code, limits):
+    """A first, proof-only pass with disjoint-copy constant MULs as Concat/Extract terms (S.s_spread_mul).
+
+    Byte broadcasts and lane copies such as `(x & 0xff) * 0x0101..01` leave a nonlinear `bvmul` that Z3 cannot
+    match against the equivalent shift/OR tree; as Concat/Extract terms the two sides become (near) identical.
+    The pass explores both programs with the rewrite on and accepts only if it fires and every observably-
+    different pair is UNSAT under a bounded QF_BV check (each rewrite is exact, so every UNSAT is a proof).
+    Anything else (wide arithmetic, sat, unknown) returns None and the unchanged route below decides from
+    scratch, so artifacts that route already proves keep their result. Returns ('proved', shared, ref, cand,
+    pairs); or ('plain', shared, ref, cand) when the rewrite never fired, an exploration identical to the main
+    route's (s_mul then behaved exactly as with the pass off), which the main route reuses instead of redoing.
+    """
+    S.SPREAD.update(on=True, hits=0)
+    try:
+        shared = S.Shared(S.Calldata())
+        ref = S.execute(ref_code, shared, 'reference', limits)
+        cand = S.execute(cand_code, shared, 'candidate', limits)
+    except RatchetError:
+        return None
+    finally:
+        S.SPREAD['on'] = False
+    if not S.SPREAD['hits']:
+        return 'plain', shared, ref, cand       # rewrite never fired: this IS the main route's exploration
+    axioms = shared.axioms()
+    pairs = {'bv': 0, 'int': 0, 'skipped': 0, 'refined': 0, 'spread': 0}
+    for r in ref:
+        for c in cand:
+            mm = mismatch(r, c)
+            if mm is None:
+                pairs['skipped'] += 1
+                continue
+            formulas = axioms + list(r.path) + list(c.path) + [mm]
+            if S.wide_arith(formulas):
+                return None
+            s = z3.SolverFor('QF_BV')
+            s.set('rlimit', EQ_BV_RLIMIT)
+            s.set('timeout', S.WALL_BACKSTOP_MS)
+            s.add(*formulas)
+            if s.check() != z3.unsat:
+                return None
+            pairs['spread'] += 1
+    return 'proved', shared, ref, cand, pairs
+
+
 def prove_equivalent(ref_code, cand_code, anvil=None, limits=None, *, target_id=None):
     """UNSAT for every observably-different path pair, or Counterexample / RatchetError."""
     t0 = time.monotonic()
-    shared = S.Shared(S.Calldata())
-    ref = S.execute(ref_code, shared, 'reference', limits)
-    cand = S.execute(cand_code, shared, 'candidate', limits)
+    spread = _spread_pass(ref_code, cand_code, limits)
+    if spread is not None and spread[0] == 'proved':
+        _, shared, ref, cand, pairs = spread
+        axioms = shared.axioms()
+        t1 = t2 = time.monotonic()
+        return _gas_report(ref_code, cand_code, ref, cand, axioms, shared, pairs, anvil, limits, t0, t1, t2)
+    if spread is not None:
+        _, shared, ref, cand = spread
+    else:
+        shared = S.Shared(S.Calldata())
+        ref = S.execute(ref_code, shared, 'reference', limits)
+        cand = S.execute(cand_code, shared, 'candidate', limits)
     t1 = time.monotonic()
     axioms = shared.axioms()
     pairs = {'bv': 0, 'int': 0, 'skipped': 0, 'refined': 0}
@@ -704,6 +757,10 @@ def prove_equivalent(ref_code, cand_code, anvil=None, limits=None, *, target_id=
     if failures:
         raise RatchetError(failures[0] + (' (+%d more)' % (len(failures) - 1) if len(failures) > 1 else ''))
     t2 = time.monotonic()
+    return _gas_report(ref_code, cand_code, ref, cand, axioms, shared, pairs, anvil, limits, t0, t1, t2)
+
+
+def _gas_report(ref_code, cand_code, ref, cand, axioms, shared, pairs, anvil, limits, t0, t1, t2):
     ref_worst = worst_case_gas(ref_code, ref, axioms, shared, 'reference', anvil, limits)
     cand_worst = worst_case_gas(cand_code, cand, axioms, shared, 'candidate', anvil, limits)
     t3 = time.monotonic()

@@ -5,7 +5,10 @@ opcode. Values are Python ints when concrete and Z3 256-bit terms otherwise.
 
 Fail-closed rules (raise RatchetError, never a pass):
   * memory offsets, copy/return/hash sizes, calldata offsets and jump targets
-    must be concrete or provably single-valued on the path;
+    must be concrete or provably single-valued on the path, except the offset of
+    MLOAD / MSTORE / MSTORE8, which may take a proven-complete set of at most
+    MAX_OFFSET_CASES values (bounded_offsets) whose memory expansion is the same:
+    the access becomes a per-byte If over the cases, on one path;
   * memory accesses beyond MAX_MEMORY, hashes over MAX_HASH bytes, symbolic
     exponents, and step/path budgets;
   * any internal inconsistency.
@@ -25,7 +28,7 @@ import contextlib
 import z3
 
 from . import evm_disasm as D
-from .bitcanon import Canon
+from .bitcanon import Canon, KnownBits
 from .common import RatchetError, require
 from .keccak_ref import keccak256
 
@@ -41,10 +44,13 @@ MAX_STACK = 1024
 MAX_STEPS_PATH = 200_000
 MAX_STEPS_TOTAL = 2_000_000
 MAX_PATHS = 1024
+# Most values a symbolic MLOAD / MSTORE / MSTORE8 offset may take on one path (bounded_offsets).
+MAX_OFFSET_CASES = 4
 # Per-target overrides (target.json `limits`, bound into that target's reference_hash) may only
 # raise these budgets, never above the hard caps below. Targets without `limits` use the defaults.
 LIMIT_CAPS = {'steps_path': 2_000_000, 'steps_total': 8_000_000, 'hash': 16384, 'memory': 1 << 22}
 BRANCH_RLIMIT = 2_000_000
+HASH_MATCH_RLIMIT = 20_000_000       # Shared.equal_on_path: one preimage equality per unmatched hash
 LIFTED_RLIMIT = 20_000_000
 # Verdicts are bounded by deterministic rlimits; this wall-clock backstop can only
 # turn a run into `unknown` (not judged), never into a pass.
@@ -182,8 +188,59 @@ def s_signextend(b, x):
     return out
 
 
+SPREAD_POPCOUNT = 8
+_SPREAD_KB = KnownBits()
+SPREAD = {'on': False, 'hits': 0}   # set only by evm_miter._spread_pass, around its own exploration
+
+
+def s_spread_mul(a, b):
+    """`x * C` as the OR of `x << i` (set bits i of C) when no two shifted copies can share a one.
+
+    Pairwise bit-disjoint addends never carry, so their sum modulo 2^256 is their bitwise OR,
+    and x * C = sum(x << i) modulo 2^256 for every x. Known-zero bits of x (bitcanon.KnownBits,
+    a sound over-approximation of the ones x can take) decide disjointness; otherwise None.
+    """
+    for c, x in ((a, b), (b, a)):
+        if not z3.is_bv_value(c) or z3.is_bv_value(x):
+            continue
+        k = c.as_long()
+        shifts = [i for i in range(256) if (k >> i) & 1]
+        if not 1 < len(shifts) <= SPREAD_POPCOUNT:
+            return None
+        zero, _ = _SPREAD_KB(x)
+        ones = MASK & ~zero
+        seen = 0
+        for i in shifts:
+            part = (ones << i) & MASK
+            if seen & part:
+                return None
+            seen |= part
+        # Disjoint copies: output bit p is bit p - i of x for the one shift i that can place a one
+        # there, else 0. Emit maximal runs of one shift as Extract(h, l, x) (zero runs as
+        # constants) in one Concat, the normal form an equivalent shift/mask tree simplifies to.
+        src = []
+        for p in range(256):
+            src.append(next((i for i in shifts if p >= i and (ones >> (p - i)) & 1), None))
+        pieces, p = [], 0
+        while p < 256:
+            q = p
+            while q + 1 < 256 and src[q + 1] == src[p]:
+                q += 1
+            i = src[p]
+            pieces.append(z3.BitVecVal(0, q - p + 1) if i is None else z3.Extract(q - i, p - i, x))
+            p = q + 1
+        return pieces[0] if len(pieces) == 1 else z3.Concat(*reversed(pieces))
+    return None
+
+
 def s_mul(a, b):
-    """Normalize the square of a word biased by a binary conditional constant."""
+    """Normalize the square of a word biased by a binary conditional constant (and, in the
+    spread pass only, disjoint-copy products by a sparse constant, see s_spread_mul)."""
+    if SPREAD['on']:
+        spread = s_spread_mul(a, b)
+        if spread is not None:
+            SPREAD['hits'] += 1
+            return spread
     if not a.eq(b) or a.decl().kind() != z3.Z3_OP_BADD or a.num_args() != 2:
         return a * b
     for x, term in (a.children(), a.children()[::-1]):
@@ -285,6 +342,13 @@ class Shared:
         self.canon = Canon()
         self.canon_simp = {}
 
+    def snapshot(self):
+        return list(self.sym_hashes), dict(self.sym_index), dict(self.const_hashes), list(self.sym_canon)
+
+    def restore(self, saved):
+        self.sym_hashes, self.sym_index, self.const_hashes, self.sym_canon = (list(saved[0]), dict(saved[1]),
+                                                                              dict(saved[2]), list(saved[3]))
+
     def canon_byte(self, entry, b):
         """An int or term equal to byte `b` (from memory `entry`) under every assignment, in a
         normal form shared by differently-built but equal bytes (bitcanon.Canon, then
@@ -303,7 +367,10 @@ class Shared:
             hit = self.canon_simp[c.get_id()] = (c, out.as_long() if z3.is_bv_value(out) else out)
         return hit[1]
 
-    def keccak(self, entries):
+    def keccak(self, entries, path=None):
+        """Digest of the memory `entries`. With `path` (only from a machine that accessed memory at a
+        multi-valued offset, see execute()), a preimage with no syntactic match may reuse
+        the digest of an earlier preimage that is provably equal on every execution of `path`."""
         byts = [byte_term(e) for e in entries]
         if all(isinstance(b, int) for b in byts):
             data = bytes(byts)
@@ -322,12 +389,56 @@ class Shared:
         hit = self.sym_index.get(key)
         if hit is not None:
             return hit
+        if path is not None:
+            hit = self.equal_on_path(byts, path)
+            if hit is not None:
+                return hit
         var = z3.BitVec('keccak_%d' % len(self.sym_hashes), 256)
         terms = tuple(z3.BitVecVal(b, 8) if isinstance(b, int) else b for b in byts)
         self.sym_hashes.append((len(byts), terms, var))
         self.sym_canon.append(tuple(canon))      # also keeps the key's ASTs alive (ids stay unique)
         self.sym_index[key] = var
         return var
+
+    def equal_on_path(self, byts, path):
+        """The digest variable of an earlier symbolic preimage equal to `byts` on every execution
+        of `path`, or None. Exact on that path: equal preimages have equal digests, and every
+        query about a term built on this path conjoins the path (which only grows). The variable
+        is not registered under this preimage's key, so no other path can reach it that way.
+        A path model filters the earlier preimages; a survivor is proved equal byte by byte."""
+        pool = [(terms, var) for size, terms, var in self.sym_hashes if size == len(byts)]
+        if not pool:
+            return None
+        s = z3.SolverFor('QF_BV')
+        s.set('rlimit', BRANCH_RLIMIT)
+        s.add(*path)
+        if s.check() != z3.sat:
+            return None
+        model = s.model()
+        mine = [z3.BitVecVal(b, 8) if isinstance(b, int) else b for b in byts]
+        value = lambda ts: model.eval(z3.Concat(ts) if len(ts) > 1 else ts[0], model_completion=True).as_long()
+        want = value(mine)
+        for terms, var in pool:
+            if value(list(terms)) != want:          # differs in a model of the path: not equal on it
+                continue
+            if self._bytes_equal(mine, terms, path):
+                return var
+        return None
+
+    @staticmethod
+    def _bytes_equal(mine, terms, path):
+        """True iff every differing byte pair is proved equal under `path`. One incremental QF_BV
+        solver (path and byte differences bit-blasted once), one check per byte under an
+        assumption literal: each check is small, where the disjunction of all can be hard."""
+        diffs = [a != b for a, b in zip(mine, terms) if not a.eq(b)]
+        if not diffs:
+            return True
+        s = z3.SolverFor('QF_BV')
+        s.set('rlimit', HASH_MATCH_RLIMIT)
+        s.add(*relevant(path, z3.Or(diffs)))
+        marks = [z3.Bool('hash_match_%d' % i) for i in range(len(diffs))]
+        s.add(*[z3.Implies(m, d) for m, d in zip(marks, diffs)])
+        return all(s.check(m) == z3.unsat for m in marks)
 
     @staticmethod
     def _premise(bytes_i, canon_i, other, canon_o):
@@ -505,6 +616,43 @@ def concretize(value, path, what):
     return v
 
 
+def bounded_offsets(value, path, what, limit=MAX_OFFSET_CASES):
+    """The values a memory offset can take on this path, as a sorted list, or fail closed.
+
+    One value is exactly `concretize`. Otherwise values are enumerated from models of
+    `path + [value not in found]` until that is unsat: unsat (from either exact encoding)
+    proves the list complete, so every execution of the path uses one listed value.
+    A listed value need not be reachable (KECCAK256 digests are free variables here);
+    that only adds an If branch that no execution takes. More than `limit` values, an
+    `unknown`, or a model from the Int lifting fails closed.
+    """
+    if isinstance(value, int):
+        return [value]
+    value = simp(value)
+    if isinstance(value, int):
+        return [value]
+    s = z3.SolverFor('QF_BV')
+    s.set('rlimit', BRANCH_RLIMIT)
+    s.add(*path)
+    require(s.check() == z3.sat, 'Unresolved symbolic ' + what + ' (path not decidable)')
+    found = [s.model().eval(value, model_completion=True).as_long()]
+    while True:
+        result, model, lifter = decide(list(path) + [value != v for v in found])
+        if result == z3.unsat:
+            return sorted(found)
+        require(result == z3.sat and lifter is None and len(found) < limit,
+                'Unresolved symbolic %s (not provably one of at most %d values on its path)' % (what, limit))
+        v = model.eval(value, model_completion=True).as_long()
+        require(v not in found, 'Internal: offset enumeration repeated a value')
+        found.append(v)
+
+
+def byte8(entry):
+    """Memory entry (int, (word, i) or 8-bit term) -> 8-bit term."""
+    b = byte_term(entry)
+    return z3.BitVecVal(b, 8) if isinstance(b, int) else b
+
+
 _VARS = {}
 
 
@@ -572,7 +720,7 @@ def resolve_limits(limits):
 
 
 class Machine:
-    def __init__(self, code, shared, label, limits=None):
+    def __init__(self, code, shared, label, limits=None, offset_cases=1):
         self.limits = resolve_limits(limits)
         self.max_memory, self.max_hash = self.limits['memory'], self.limits['hash']
         self.max_steps_path, self.max_steps_total = self.limits['steps_path'], self.limits['steps_total']
@@ -585,6 +733,14 @@ class Machine:
         # Optional (pc, visit): a path stops, as Outcome(reason='cut', state=...), on its visit-th
         # arrival at pc after taking at least one step. None (the default) never stops early.
         self.cut = None
+        # MLOAD / MSTORE / MSTORE8 executed at a multi-valued offset so far. execute() then explores
+        # the program again with match_hashes: its If-selected bytes are not built like a value
+        # select, so the syntactic canonical keys of later preimages miss.
+        self.case_accesses = 0
+        # Most values a memory offset may take (1: the single-value rule; execute() passes
+        # MAX_OFFSET_CASES), and whether KECCAK256 matches preimages on the path (execute()).
+        self.offset_cases = offset_cases
+        self.match_hashes = False
 
     # memory -----------------------------------------------------------------
     def expand(self, st, offset, size):
@@ -618,6 +774,40 @@ class Machine:
 
     def read_bytes(self, st, off, size):
         return [st.mem.get(off + i, 0) for i in range(size)]
+
+    # bounded symbolic offsets (see bounded_offsets) -------------------------
+    def offsets(self, off, path, what):
+        if self.offset_cases == 1:
+            return [concretize(off, path, what)]
+        return bounded_offsets(off, path, what, self.offset_cases)
+
+    def expand_cases(self, st, offsets, size, what):
+        """Memory expansion of an access at one of `offsets`; gas must not depend on which."""
+        after = {max(st.msize, words(off + size)) for off in offsets}
+        require(len(after) == 1, '%s: symbolic %s cases expand memory differently (gas would depend on the case)'
+                % (self.label, what))
+        self.expand(st, offsets[-1], size)
+
+    def mload_cases(self, st, off, offsets):
+        """MLOAD at `off`, known to be one of `offsets` (sorted, complete): an If over the cases."""
+        self.case_accesses += 1
+        values = [self.mload(st, v) for v in offsets]
+        out = bv(values[-1])                     # complete list: the last case needs no test
+        for v, w in zip(offsets[-2::-1], values[-2::-1]):
+            out = z3.If(bv(off) == v, bv(w), out)
+        return simp(out)
+
+    def write_cases(self, st, off, offsets, data):
+        """Write the entries `data` at `off`, known to be one of `offsets`: each byte any case
+        touches becomes If(off == v, data[a - v], previous) over the cases covering it."""
+        self.case_accesses += 1
+        offb = bv(off)
+        for a in sorted({v + i for v in offsets for i in range(len(data))}):
+            acc = byte8(st.mem.get(a, 0))
+            for v in reversed(offsets):
+                if v <= a < v + len(data):
+                    acc = z3.If(offb == v, byte8(data[a - v]), acc)
+            st.mem[a] = simp(acc)
 
     # main loop --------------------------------------------------------------
     def run(self, start=None):
@@ -707,7 +897,7 @@ class Machine:
                 off = concretize(off, st.path, 'KECCAK256 offset') if size else 0
                 st.gas += 30 + 6 * words(size)
                 self.expand(st, off, size)
-                self.push(st, shared.keccak(self.read_bytes(st, off, size)))
+                self.push(st, shared.keccak(self.read_bytes(st, off, size), st.path if self.match_hashes else None))
             elif op == 0x34:
                 self.push(st, 0)
             elif op == 0x35:
@@ -745,19 +935,27 @@ class Machine:
                 self.pop(st, 1)
             elif op == 0x51:
                 (off,) = self.pop(st, 1)
-                off = concretize(off, st.path, 'MLOAD offset')
-                self.expand(st, off, 32)
-                self.push(st, self.mload(st, off))
+                offsets = self.offsets(off, st.path, 'MLOAD offset')
+                self.expand_cases(st, offsets, 32, 'MLOAD offset')
+                self.push(st, self.mload(st, offsets[0]) if len(offsets) == 1 else self.mload_cases(st, off, offsets))
             elif op == 0x52:
                 off, value = self.pop(st, 2)
-                off = concretize(off, st.path, 'MSTORE offset')
-                self.expand(st, off, 32)
-                self.mstore(st, off, value)
+                offsets = self.offsets(off, st.path, 'MSTORE offset')
+                self.expand_cases(st, offsets, 32, 'MSTORE offset')
+                if len(offsets) == 1:
+                    self.mstore(st, offsets[0], value)
+                else:
+                    data = list(value.to_bytes(32, 'big')) if isinstance(value, int) else [(value, i) for i in range(32)]
+                    self.write_cases(st, off, offsets, data)
             elif op == 0x53:
                 off, value = self.pop(st, 2)
-                off = concretize(off, st.path, 'MSTORE8 offset')
-                self.expand(st, off, 1)
-                st.mem[off] = value & 0xff if isinstance(value, int) else _extract_byte(value, 31)
+                offsets = self.offsets(off, st.path, 'MSTORE8 offset')
+                self.expand_cases(st, offsets, 1, 'MSTORE8 offset')
+                low = value & 0xff if isinstance(value, int) else _extract_byte(value, 31)
+                if len(offsets) == 1:
+                    st.mem[offsets[0]] = low
+                else:
+                    self.write_cases(st, off, offsets, [low])
             elif op == 0x56:
                 (dest,) = self.pop(st, 1)
                 st.pc = self.jump(st, dest)
@@ -859,8 +1057,20 @@ class Machine:
 
 
 def execute(code, shared, label, limits=None):
+    """Explore every path of `code`. Memory offsets may take up to MAX_OFFSET_CASES values; a program
+    that used that is explored again from scratch, with the shared hash tables restored and
+    KECCAK256 matching preimages on the path (Shared.equal_on_path) from its first instruction."""
     _VARS.clear()          # a per-run performance cache only; keep a long-lived process bounded
-    return Machine(code, shared, label, limits).run()
+    saved = shared.snapshot()
+    machine = Machine(code, shared, label, limits, MAX_OFFSET_CASES)
+    outcomes = machine.run()
+    if machine.case_accesses:
+        shared.restore(saved)
+        _VARS.clear()
+        machine = Machine(code, shared, label, limits, MAX_OFFSET_CASES)
+        machine.match_hashes = True
+        outcomes = machine.run()
+    return outcomes
 
 
 def run_concrete(code, calldata, limits=None):
