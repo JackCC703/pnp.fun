@@ -26,6 +26,33 @@ export function shouldAutoCloseTerminalFailure(failureKind) {
  return typeof failureKind === 'string' && AUTO_CLOSE_FAILURE_KINDS.has(failureKind);
 }
 
+/**
+ * True iff `comment` is a newer claim or command comment that should block
+ * auto-closing a PR decided at `afterCommentId` / `decidedAtMs`. Fails closed
+ * on malformed comments or unparsable commands.
+ */
+export function isNewerClaimOrCommandComment(comment, { afterCommentId = 0, decidedAtMs = NaN } = {}) {
+ const id = comment?.id ?? comment?.databaseId ?? null;
+ if (!(typeof id === 'number' && Number.isSafeInteger(id) && id > 0)) return true;
+ if (id <= afterCommentId) return false;
+ const body = typeof comment?.body === 'string' ? comment.body.trimStart() : '';
+ if (/^Open-Mathematics-Claim:/.test(body)) return true;
+ if (/^Open-Mathematics-Process:/.test(body)) {
+  const m = body.trim().match(/^Open-Mathematics-Process:\s*([1-9][0-9]*)$/);
+  if (m && Number(m[1]) <= afterCommentId) return false;
+  return true;
+ }
+ if (/^Open-Mathematics-Retry:/.test(body)) {
+  const m = body.trim().match(/^Open-Mathematics-Retry:\s*([1-9][0-9]*)\b/);
+  if (m && Number(m[1]) <= afterCommentId && Number.isFinite(decidedAtMs)) {
+   const createdMs = Date.parse(comment?.created_at ?? comment?.createdAt ?? '');
+   if (Number.isFinite(createdMs) && createdMs < decidedAtMs) return false;
+  }
+  return true;
+ }
+ return false;
+}
+
 const DAY_MS = 86_400_000;
 const HOUR_MS = 3_600_000;
 const LOCKOUT_BASE_MS = 6 * HOUR_MS;

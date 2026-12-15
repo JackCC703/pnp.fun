@@ -13,6 +13,7 @@ import {
  formatCapCloseComment,
  formatPausedHeldCloseComment,
  formatTerminalBacklogCloseComment,
+ isNewerClaimOrCommandComment,
  isPostRolloutSubmission,
  isTier1Claim,
  shouldAutoCloseTerminalFailure,
@@ -25,14 +26,54 @@ export {isPostRolloutSubmission,isResearchSubmissionPr};
 const positiveId=value=>Number.isSafeInteger(value)&&value>0;
 const oneLine=err=>String(err?.message||err).replace(/[\r\n%]+/g,' ').slice(0,240);
 const CLAIM_PREFIX=/^Open-Mathematics-Claim: ([a-f0-9]{64})\r?\n```json\r?\n([\s\S]+?)\r?\n```\s*$/;
-const CLAIM_OR_COMMAND_PREFIX=/^(?:Open-Mathematics-Claim:|Open-Mathematics-Retry:|Open-Mathematics-Process:)/;
 const MAX_CLAIM_COMMENT_PAGES=3;
 const DAY_MS=24*60*60*1000;
 export const DEFAULT_SWEEP_MAX_CLOSE=50;
+export const DEFAULT_SWEEP_MAX_PROBES=120;
 export const MIN_GRAPHQL_RATE_LIMIT_REMAINING=500;
+export const MIN_REST_RATE_LIMIT_REMAINING=800;
 export const TERMINAL_BACKLOG_MIN_AGE_MS=3600_000;
 export const MAX_D3_CONTRACT_CHECKS_PER_SWEEP=10;
 const RATE_LIMIT_QUERY='query{rateLimit{remaining limit resetAt}}';
+
+export async function readRestRateLimit(github){
+ const core=typeof github?.coreQuota==='function'?github.coreQuota():null;
+ if(core&&Number.isSafeInteger(core.remaining)){
+  return {
+   remaining:core.remaining,
+   limit:Number.isSafeInteger(core.limit)?core.limit:null,
+   resetAt:Number.isSafeInteger(core.reset)?new Date(core.reset*1000).toISOString():null,
+  };
+ }
+ const fetcher=typeof github?.fetcher==='function'?github.fetcher:(github?.token&&typeof fetch==='function'?fetch:null);
+ if(fetcher&&github?.token){
+  try{
+   const r=await fetcher('https://api.github.com/rate_limit',{
+    method:'GET',
+    headers:{
+     Accept:'application/vnd.github+json',
+     Authorization:`Bearer ${github.token}`,
+     'X-GitHub-Api-Version':'2022-11-28',
+    },
+    signal:AbortSignal.timeout(15000),
+   });
+   if(r?.ok){
+    const data=await r.json();
+    const rl=data?.resources?.core;
+    if(rl&&Number.isSafeInteger(rl.remaining)){
+     return {
+      remaining:rl.remaining,
+      limit:Number.isSafeInteger(rl.limit)?rl.limit:null,
+      resetAt:Number.isSafeInteger(rl.reset)?new Date(rl.reset*1000).toISOString():null,
+     };
+    }
+   }
+  }catch{
+   // Best-effort budget check; fail open if unavailable.
+  }
+ }
+ return null;
+}
 
 export async function readGraphqlRateLimit(github){
  if(typeof github?.graphql==='function'&&github.token){
@@ -300,7 +341,7 @@ export async function hasVerifiedAuthorClaim(github,pr,{repository=null,maxPages
  * closed by returning `true` if truncated or malformed) and returns `true` if
  * any comment with `id > afterCommentId` starts with a claim or command prefix.
  */
-export async function hasNewerClaimOrCommand(github,pr,{afterCommentId=0,maxPages=MAX_CLAIM_COMMENT_PAGES}={}){
+export async function hasNewerClaimOrCommand(github,pr,{afterCommentId=0,decidedAtMs=NaN,maxPages=MAX_CLAIM_COMMENT_PAGES}={}){
  const prNumber=typeof pr==='number'?pr:pr?.number;
  if(!positiveId(prNumber))return true;
  const cutoff=Number.isSafeInteger(afterCommentId)&&afterCommentId>=0?afterCommentId:0;
@@ -312,8 +353,7 @@ export async function hasNewerClaimOrCommand(github,pr,{afterCommentId=0,maxPage
    const id=comment?.id??comment?.databaseId??null;
    if(!positiveId(id))return true;
    if(id<=cutoff)continue;
-   const body=typeof comment?.body==='string'?comment.body.trimStart():'';
-   if(CLAIM_OR_COMMAND_PREFIX.test(body))return true;
+   if(isNewerClaimOrCommandComment(comment,{afterCommentId:cutoff,decidedAtMs}))return true;
   }
   if(batch.length<100)return false;
  }
@@ -634,7 +674,10 @@ export async function runIntakeCapSweep({
  checkNewerClaimOrCommand,
  hasOnChainClaim=null,
  checkRateLimit,
+ checkRestRateLimit,
  maxClose=DEFAULT_SWEEP_MAX_CLOSE,
+ minRestRemaining=MIN_REST_RATE_LIMIT_REMAINING,
+ maxProbes=DEFAULT_SWEEP_MAX_PROBES,
  now=Date.now(),
  log=console,
 }){
@@ -643,6 +686,8 @@ export async function runIntakeCapSweep({
   return {action:'disabled'};
  }
  const limit=Number.isSafeInteger(maxClose)&&maxClose>=0?maxClose:DEFAULT_SWEEP_MAX_CLOSE;
+ const minRest=Number.isSafeInteger(minRestRemaining)&&minRestRemaining>=0?minRestRemaining:MIN_REST_RATE_LIMIT_REMAINING;
+ const probeLimit=Number.isSafeInteger(maxProbes)&&maxProbes>=0?maxProbes:DEFAULT_SWEEP_MAX_PROBES;
  const targetBranch=problem.descriptor.branch;
  const repository=problem.descriptor.repository;
  const [owner,repo]=repository.split('/');
@@ -654,12 +699,20 @@ export async function runIntakeCapSweep({
  const isClaimed=checkClaimed??(targetPr=>hasVerifiedAuthorClaim(github,targetPr,{repository}));
  const checkNewerCommand=checkNewerClaimOrCommand??((targetPr,opts)=>hasNewerClaimOrCommand(github,targetPr,opts));
  const fetchRateLimit=checkRateLimit??(()=>readGraphqlRateLimit(github));
+ const fetchRestRateLimit=checkRestRateLimit??(()=>readRestRateLimit(github));
 
  let rateLimit=await fetchRateLimit(github);
  if(rateLimit&&Number.isSafeInteger(rateLimit.remaining)&&rateLimit.remaining<MIN_GRAPHQL_RATE_LIMIT_REMAINING){
   log.warn(`::warning::Intake cap sweep skipped to protect worker GraphQL quota (remaining=${rateLimit.remaining}, min=${MIN_GRAPHQL_RATE_LIMIT_REMAINING})`);
   log.log(JSON.stringify({event:'intake-cap-sweep',action:'skip-rate-limit',rateLimit}));
   return {action:'skip-rate-limit',rateLimit};
+ }
+
+ const restRateLimit=await fetchRestRateLimit(github);
+ if(restRateLimit&&Number.isSafeInteger(restRateLimit.remaining)&&restRateLimit.remaining<minRest){
+  log.warn(`::warning::Intake cap sweep skipped to protect worker REST quota (remaining=${restRateLimit.remaining}, min=${minRest})`);
+  log.log(JSON.stringify({event:'intake-cap-sweep',action:'skip-rate-limit',restRateLimit,...(rateLimit?{rateLimit}:{})}));
+  return {action:'skip-rate-limit',restRateLimit,...(rateLimit?{rateLimit}:{})};
  }
 
  const [listedResult,indexData]=await Promise.all([fetchPrs(),fetchIndex()]);
@@ -703,11 +756,19 @@ export async function runIntakeCapSweep({
  let skippedStale=0;
  let skippedNonSubmission=0;
  let skippedByLimit=0;
+ let probedCount=0;
+ let skippedByProbeLimit=0;
+ let restBudgetStopped=false;
  let terminalCandidates=0;
  let terminalSkippedRace=0;
  const d3Budget={checks:0,skippedOnChain:0,skippedByCheckLimit:0};
  let d3SkippedRace=0;
  const reportCache=new Map();
+
+ const restQuotaExhausted=()=>{
+  const q=typeof github?.coreQuota==='function'?github.coreQuota():null;
+  return Boolean(q&&Number.isSafeInteger(q.remaining)&&q.remaining<minRest);
+ };
 
  const checkClaimWithDetails=async targetPr=>{
   if(checkClaimed){
@@ -718,113 +779,145 @@ export async function runIntakeCapSweep({
  };
 
  const allowPostRolloutTier2=Number.isFinite(config.lockoutSinceMs);
+ const postRolloutInFlight=[];
+ const preRolloutInFlight=[];
  for(const pr of inFlight){
-  const decision=decisionForPr(classification?.byPrNumber,pr.number);
-  // Hard invariant: never close Tier 1 (registered) and never close for uncredited-pool.
-  // Pre-rollout Tier 2 (signed claim) is grandfathered; post-rollout over-limit signed claims
-  // are evaluated when config.lockoutSinceMs is set and must pass all Tier-1 safety guards.
-  if(!decision||decision.tier===1)continue;
-  if(decision.tier===2&&!allowPostRolloutTier2)continue;
-  const isOverCap=Boolean(decision.overCapAtOpen)||
-   (decision.accountRank!=null&&decision.cap!=null&&decision.accountRank>decision.cap)||
-   (decision.walletRank!=null&&decision.cap!=null&&decision.walletRank>decision.cap);
-  if(!isOverCap)continue;
-  const reasons=(Array.isArray(decision.openCloseReasons)&&decision.openCloseReasons.length
-   ?decision.openCloseReasons
-   :[
-    ...(decision.lockedOut?['failure-lockout']:[]),
-    ...((decision.accountRank!=null&&decision.cap!=null&&decision.accountRank>decision.cap)||
-     (decision.walletRank!=null&&decision.cap!=null&&decision.walletRank>decision.cap)?['account-cap']:[]),
-   ]).filter(r=>r!=='uncredited-pool');
-  if(!reasons.length)continue;
-  const enforcedReasons=reasons.filter(isReasonEnforced);
-  const shouldEnforce=decision.enforcedOpenClose!==undefined
-   ?Boolean(decision.enforcedOpenClose)&&enforcedReasons.length>0
-   :enforcedReasons.length>0;
-
-  if(!shouldEnforce){
-   reported.push({pr:pr.number,reason:decision.openCloseReason??reasons[0]});
-   continue;
+  const createdMs=Date.parse(pr?.createdAt??pr?.created_at??'');
+  if(allowPostRolloutTier2&&Number.isFinite(createdMs)&&createdMs>=config.lockoutSinceMs){
+   postRolloutInFlight.push(pr);
+  }else{
+   preRolloutInFlight.push(pr);
   }
+ }
 
-  candidates++;
-  if(closed.length>=limit){
-   skippedByLimit++;
-   continue;
-  }
+ const processInFlightCapCandidates=async(list,{enforceProbeCap=false}={})=>{
+  for(const pr of list){
+   if(restQuotaExhausted()){
+    restBudgetStopped=true;
+    break;
+   }
+   if(closedSet.has(pr.number))continue;
+   const decision=decisionForPr(classification?.byPrNumber,pr.number);
+   // Hard invariant: never close Tier 1 (registered) and never close for uncredited-pool.
+   // Pre-rollout Tier 2 (signed claim) is grandfathered; post-rollout over-limit signed claims
+   // are evaluated when config.lockoutSinceMs is set and must pass all Tier-1 safety guards.
+   if(!decision||decision.tier===1)continue;
+   if(decision.tier===2&&!allowPostRolloutTier2)continue;
+   const isOverCap=Boolean(decision.overCapAtOpen)||
+    (decision.accountRank!=null&&decision.cap!=null&&decision.accountRank>decision.cap)||
+    (decision.walletRank!=null&&decision.cap!=null&&decision.walletRank>decision.cap);
+   if(!isOverCap)continue;
+   const reasons=(Array.isArray(decision.openCloseReasons)&&decision.openCloseReasons.length
+    ?decision.openCloseReasons
+    :[
+     ...(decision.lockedOut?['failure-lockout']:[]),
+     ...((decision.accountRank!=null&&decision.cap!=null&&decision.accountRank>decision.cap)||
+      (decision.walletRank!=null&&decision.cap!=null&&decision.walletRank>decision.cap)?['account-cap']:[]),
+    ]).filter(r=>r!=='uncredited-pool');
+   if(!reasons.length)continue;
+   const enforcedReasons=reasons.filter(isReasonEnforced);
+   const shouldEnforce=decision.enforcedOpenClose!==undefined
+    ?Boolean(decision.enforcedOpenClose)&&enforcedReasons.length>0
+    :enforcedReasons.length>0;
 
-  try{
-   const isSubmission=await verifySubmission(pr.number);
-   if(isSubmission!==true){
-    skippedNonSubmission++;
+   if(!shouldEnforce){
+    reported.push({pr:pr.number,reason:decision.openCloseReason??reasons[0]});
     continue;
    }
-   if(!await currentResearchHead(github,pr,targetBranch)){
-    skippedStale++;
+
+   candidates++;
+   if(closed.length>=limit){
+    skippedByLimit++;
     continue;
    }
-   const rawClaimInfo=await checkClaimWithDetails(pr);
-   const claimInfo=!rawClaimInfo.claimed&&decision.tier===2
-    ?{
-      claimed:true,
-      verified:true,
-      commentId:positiveId(pr.claimCommentId)?pr.claimCommentId:null,
-      commentCreatedAt:pr.claimCommentCreatedAt??null,
-      wallet:pr.signedWallet??decision.wallet??null,
-      claimDigest:pr.claimDigest??null,
-      claimId:pr.claimId??null,
-     }
-    :rawClaimInfo;
-   const claimGate=await canCloseClaimedPr({
-    pr,
-    decision,
-    claimInfo,
-    config,
-    scopedEntries,
-    fetchReport,
-    hasOnChainClaim,
-    problem,
-    reportCache,
-    d3Budget,
-   });
-   if(!claimGate.allow){
-    if(claimInfo.verified){
-     claimedPrNumbers.add(pr.number);
-     if(positiveId(claimInfo.commentId))claimedCommentIdByPr.set(pr.number,claimInfo.commentId);
+   if(enforceProbeCap&&probedCount>=probeLimit){
+    skippedByProbeLimit++;
+    continue;
+   }
+   if(enforceProbeCap)probedCount++;
+
+   try{
+    const isSubmission=await verifySubmission(pr.number);
+    if(isSubmission!==true){
+     skippedNonSubmission++;
+     continue;
     }
-    skippedClaimed++;
-    continue;
-   }
-   const reason=enforcedReasons[0]??decision.openCloseReason??reasons[0]??'account-cap';
-   const closeDecision=reason!==decision.openCloseReason?{...decision,openCloseReason:reason}:decision;
-   const comment=formatCapCloseComment({decision:closeDecision,config,repo:repository,claimed:claimGate.claimed});
-   await github.request(`/issues/${pr.number}/comments`,{method:'POST',body:{body:comment}});
-   if(!await currentResearchHead(github,pr,targetBranch)){
-    skippedStale++;
-    continue;
-   }
-   const postClaimInfo=await checkClaimWithDetails(pr);
-   if(postClaimInfo.claimed){
-    const sameVerifiedPostRolloutClaim=claimGate.claimed&&postClaimInfo.verified&&postClaimInfo.commentId===claimInfo.commentId;
-    if(!sameVerifiedPostRolloutClaim){
-     if(postClaimInfo.verified){
+    if(!await currentResearchHead(github,pr,targetBranch)){
+     skippedStale++;
+     continue;
+    }
+    const rawClaimInfo=await checkClaimWithDetails(pr);
+    const claimInfo=!rawClaimInfo.claimed&&decision.tier===2
+     ?{
+       claimed:true,
+       verified:true,
+       commentId:positiveId(pr.claimCommentId)?pr.claimCommentId:null,
+       commentCreatedAt:pr.claimCommentCreatedAt??null,
+       wallet:pr.signedWallet??decision.wallet??null,
+       claimDigest:pr.claimDigest??null,
+       claimId:pr.claimId??null,
+      }
+     :rawClaimInfo;
+    const claimGate=await canCloseClaimedPr({
+     pr,
+     decision,
+     claimInfo,
+     config,
+     scopedEntries,
+     fetchReport,
+     hasOnChainClaim,
+     problem,
+     reportCache,
+     d3Budget,
+    });
+    if(!claimGate.allow){
+     if(claimInfo.verified){
       claimedPrNumbers.add(pr.number);
-      if(positiveId(postClaimInfo.commentId))claimedCommentIdByPr.set(pr.number,postClaimInfo.commentId);
+      if(positiveId(claimInfo.commentId))claimedCommentIdByPr.set(pr.number,claimInfo.commentId);
      }
      skippedClaimed++;
      continue;
     }
+    const reason=enforcedReasons[0]??decision.openCloseReason??reasons[0]??'account-cap';
+    const closeDecision=reason!==decision.openCloseReason?{...decision,openCloseReason:reason}:decision;
+    const comment=formatCapCloseComment({decision:closeDecision,config,repo:repository,claimed:claimGate.claimed});
+    await github.request(`/issues/${pr.number}/comments`,{method:'POST',body:{body:comment}});
+    if(!await currentResearchHead(github,pr,targetBranch)){
+     skippedStale++;
+     continue;
+    }
+    const postClaimInfo=await checkClaimWithDetails(pr);
+    if(postClaimInfo.claimed){
+     const sameVerifiedPostRolloutClaim=claimGate.claimed&&postClaimInfo.verified&&postClaimInfo.commentId===claimInfo.commentId;
+     if(!sameVerifiedPostRolloutClaim){
+      if(postClaimInfo.verified){
+       claimedPrNumbers.add(pr.number);
+       if(positiveId(postClaimInfo.commentId))claimedCommentIdByPr.set(pr.number,postClaimInfo.commentId);
+      }
+      skippedClaimed++;
+      continue;
+     }
+    }
+    await github.request(`/pulls/${pr.number}`,{method:'PATCH',body:{state:'closed'}});
+    closed.push(pr.number);
+    closedSet.add(pr.number);
+    if(claimGate.claimed)closedPostRolloutClaimed++;
+   }catch(error){
+    errors.push({pr:pr.number,error:oneLine(error)});
+    if(error?.code==='GITHUB_RATE_LIMIT'){
+     restBudgetStopped=true;
+     break;
+    }
    }
-   await github.request(`/pulls/${pr.number}`,{method:'PATCH',body:{state:'closed'}});
-   closed.push(pr.number);
-   closedSet.add(pr.number);
-   if(claimGate.claimed)closedPostRolloutClaimed++;
-  }catch(error){
-   errors.push({pr:pr.number,error:oneLine(error)});
   }
+ };
+
+ // Stage 1: High-yield post-rollout over-cap PRs.
+ if(!restBudgetStopped){
+  await processInFlightCapCandidates(postRolloutInFlight,{enforceProbeCap:false});
  }
 
- // Terminal backlog flush: close open research submission PRs whose current head
+ // Stage 2: Terminal backlog flush — close open research submission PRs whose current head
  // already reached a qualifying terminal verdict at least 1 hour ago.
  // Track the latest entry of ANY status per (pr, head) so a newer expired,
  // superseded, checker-limit, state, or credited entry always overrides/clears
@@ -863,108 +956,132 @@ export async function runIntakeCapSweep({
   }
  }
 
- for(const pr of prs){
-  if(closedSet.has(pr.number))continue;
-  if(!positiveId(pr?.number)||typeof pr?.headSha!=='string'||!pr.headSha)continue;
-  const key=`${pr.number}:${pr.headSha}`;
-  if(protectedTerminalKeys.has(key))continue;
-  const match=latestByKey.get(key);
-  if(!match)continue;
-  const {entry,ts:decidedMs}=match;
-  if((entry.status!=='invalid'&&entry.status!=='rejected')||entry.needsResume===true||entry.superseded===true)continue;
-  if(!Number.isFinite(decidedMs)||now-decidedMs<TERMINAL_BACKLOG_MIN_AGE_MS)continue;
+ if(!restBudgetStopped){
+  for(const pr of prs){
+   if(restQuotaExhausted()){
+    restBudgetStopped=true;
+    break;
+   }
+   if(closedSet.has(pr.number))continue;
+   if(!positiveId(pr?.number)||typeof pr?.headSha!=='string'||!pr.headSha)continue;
+   const key=`${pr.number}:${pr.headSha}`;
+   if(protectedTerminalKeys.has(key))continue;
+   const match=latestByKey.get(key);
+   if(!match)continue;
+   const {entry,ts:decidedMs}=match;
+   if((entry.status!=='invalid'&&entry.status!=='rejected')||entry.needsResume===true||entry.superseded===true)continue;
+   if(!Number.isFinite(decidedMs)||now-decidedMs<TERMINAL_BACKLOG_MIN_AGE_MS)continue;
 
-  let failureKind=typeof entry.failureKind==='string'&&entry.failureKind.trim()?entry.failureKind.trim():null;
-  let report=null;
-  if(failureKind&&!shouldAutoCloseTerminalFailure(failureKind))continue;
-  if(!failureKind){
-   if(config.mode==='enforce'&&closed.length>=limit){
+   let failureKind=typeof entry.failureKind==='string'&&entry.failureKind.trim()?entry.failureKind.trim():null;
+   let report=null;
+   if(failureKind&&!shouldAutoCloseTerminalFailure(failureKind))continue;
+   if(!failureKind){
+    if(config.mode==='enforce'&&closed.length>=limit){
+     skippedByLimit++;
+     continue;
+    }
+    if(typeof entry.id!=='string'||!entry.id)continue;
+    if(reportCache.has(entry.id)){
+     report=reportCache.get(entry.id);
+    }else{
+     try{
+      report=await fetchReport(`reports/${entry.id}.json`);
+     }catch(error){
+      if(error?.code==='GITHUB_RATE_LIMIT'){
+       errors.push({pr:pr.number,stage:'terminal-backlog',error:oneLine(error)});
+       restBudgetStopped=true;
+       break;
+      }
+      report=null;
+     }
+     reportCache.set(entry.id,report);
+    }
+    if(!report)continue;
+    failureKind=classifyIntakeFailure(report);
+    if(!shouldAutoCloseTerminalFailure(failureKind))continue;
+   }
+
+   if(config.mode!=='enforce'){
+    terminalReported.push({
+     pr:pr.number,
+     headSha:pr.headSha,
+     entryId:entry.id??null,
+     failureKind,
+    });
+    log.log(JSON.stringify({
+     event:'intake-cap-sweep-terminal',
+     action:'report',
+     pr:pr.number,
+     headSha:pr.headSha,
+     entryId:entry.id??null,
+     failureKind,
+    }));
+    continue;
+   }
+
+   terminalCandidates++;
+   if(closed.length>=limit){
     skippedByLimit++;
     continue;
    }
-   if(typeof entry.id!=='string'||!entry.id)continue;
-   if(reportCache.has(entry.id)){
-    report=reportCache.get(entry.id);
-   }else{
-    try{
-     report=await fetchReport(`reports/${entry.id}.json`);
-    }catch{
-     report=null;
+
+   try{
+    const isSubmission=await verifySubmission(pr.number);
+    if(isSubmission!==true){
+     skippedNonSubmission++;
+     continue;
     }
-    reportCache.set(entry.id,report);
+    if(!await currentResearchHead(github,pr,targetBranch)){
+     skippedStale++;
+     continue;
+    }
+    const afterCommentId=Math.max(
+     positiveId(entry.commentId)?entry.commentId:0,
+     positiveId(report?.commentId)?report.commentId:0,
+     maxCommentIdByKey.get(key)??0
+    );
+    if(await checkNewerCommand(pr,{afterCommentId,decidedAtMs:decidedMs})){
+     terminalSkippedRace++;
+     continue;
+    }
+    const comment=formatTerminalBacklogCloseComment({failureKind,prNumber:pr.number});
+    await github.request(`/issues/${pr.number}/comments`,{method:'POST',body:{body:comment}});
+    if(!await currentResearchHead(github,pr,targetBranch)){
+     skippedStale++;
+     continue;
+    }
+    if(await checkNewerCommand(pr,{afterCommentId,decidedAtMs:decidedMs})){
+     terminalSkippedRace++;
+     continue;
+    }
+    await github.request(`/pulls/${pr.number}`,{method:'PATCH',body:{state:'closed'}});
+    closed.push(pr.number);
+    closedSet.add(pr.number);
+    terminalClosed.push(pr.number);
+   }catch(error){
+    errors.push({pr:pr.number,stage:'terminal-backlog',error:oneLine(error)});
+    if(error?.code==='GITHUB_RATE_LIMIT'){
+     restBudgetStopped=true;
+     break;
+    }
    }
-   if(!report)continue;
-   failureKind=classifyIntakeFailure(report);
-   if(!shouldAutoCloseTerminalFailure(failureKind))continue;
-  }
-
-  if(config.mode!=='enforce'){
-   terminalReported.push({
-    pr:pr.number,
-    headSha:pr.headSha,
-    entryId:entry.id??null,
-    failureKind,
-   });
-   log.log(JSON.stringify({
-    event:'intake-cap-sweep-terminal',
-    action:'report',
-    pr:pr.number,
-    headSha:pr.headSha,
-    entryId:entry.id??null,
-    failureKind,
-   }));
-   continue;
-  }
-
-  terminalCandidates++;
-  if(closed.length>=limit){
-   skippedByLimit++;
-   continue;
-  }
-
-  try{
-   const isSubmission=await verifySubmission(pr.number);
-   if(isSubmission!==true){
-    skippedNonSubmission++;
-    continue;
-   }
-   if(!await currentResearchHead(github,pr,targetBranch)){
-    skippedStale++;
-    continue;
-   }
-   const afterCommentId=Math.max(
-    positiveId(entry.commentId)?entry.commentId:0,
-    positiveId(report?.commentId)?report.commentId:0,
-    maxCommentIdByKey.get(key)??0
-   );
-   if(await checkNewerCommand(pr,{afterCommentId})){
-    terminalSkippedRace++;
-    continue;
-   }
-   const comment=formatTerminalBacklogCloseComment({failureKind,prNumber:pr.number});
-   await github.request(`/issues/${pr.number}/comments`,{method:'POST',body:{body:comment}});
-   if(!await currentResearchHead(github,pr,targetBranch)){
-    skippedStale++;
-    continue;
-   }
-   if(await checkNewerCommand(pr,{afterCommentId})){
-    terminalSkippedRace++;
-    continue;
-   }
-   await github.request(`/pulls/${pr.number}`,{method:'PATCH',body:{state:'closed'}});
-   closed.push(pr.number);
-   closedSet.add(pr.number);
-   terminalClosed.push(pr.number);
-  }catch(error){
-   errors.push({pr:pr.number,stage:'terminal-backlog',error:oneLine(error)});
   }
  }
 
- // Decision D3: close held signed-claim PRs belonging to paused accounts ONLY
+ // Stage 3: Pre-rollout over-cap PRs (capped at maxProbes to avoid burning REST quota on grandfathered claims).
+ if(!restBudgetStopped){
+  await processInFlightCapCandidates(preRolloutInFlight,{enforceProbeCap:true});
+ }
+
+ // Stage 4 (Decision D3): close held signed-claim PRs belonging to paused accounts ONLY
  // when lockoutMode === 'enforce' AND a live contract read confirms no claim is
  // registered on-chain for (pr.number, pr.headSha). Always fail closed.
- if(config.lockoutMode==='enforce'&&typeof hasOnChainClaim==='function'){
+ if(!restBudgetStopped&&config.lockoutMode==='enforce'&&typeof hasOnChainClaim==='function'){
   for(const pr of inFlight){
+   if(restQuotaExhausted()){
+    restBudgetStopped=true;
+    break;
+   }
    if(closedSet.has(pr.number))continue;
    const decision=decisionForPr(classification?.byPrNumber,pr.number);
    if(!decision||decision.tier===1)continue;
@@ -1033,6 +1150,10 @@ export async function runIntakeCapSweep({
     d3Closed.push(pr.number);
    }catch(error){
     errors.push({pr:pr.number,stage:'d3',error:oneLine(error)});
+    if(error?.code==='GITHUB_RATE_LIMIT'){
+     restBudgetStopped=true;
+     break;
+    }
    }
   }
  }
@@ -1060,6 +1181,9 @@ export async function runIntakeCapSweep({
   d3SkippedOnChain:d3Budget.skippedOnChain,
   d3SkippedByCheckLimit:d3Budget.skippedByCheckLimit,
   d3SkippedRace,
+  probedCount,
+  skippedByProbeLimit,
+  restBudgetStopped,
   skippedClaimed,
   skippedStale,
   skippedNonSubmission,
@@ -1069,6 +1193,7 @@ export async function runIntakeCapSweep({
   distinctUncreditedAccounts24h,
   truncated:Boolean(truncated),
   ...(rateLimit?{rateLimit}:{}),
+  ...(restRateLimit?{restRateLimit}:{}),
  };
  log.log(JSON.stringify(summary));
  return {
@@ -1084,6 +1209,9 @@ export async function runIntakeCapSweep({
   d3SkippedOnChain:d3Budget.skippedOnChain,
   d3SkippedByCheckLimit:d3Budget.skippedByCheckLimit,
   d3SkippedRace,
+  probedCount,
+  skippedByProbeLimit,
+  restBudgetStopped,
   skippedClaimed,
   skippedStale,
   skippedNonSubmission,
@@ -1092,6 +1220,7 @@ export async function runIntakeCapSweep({
   distinctUncreditedAccounts24h,
   truncated:Boolean(truncated),
   ...(rateLimit?{rateLimit}:{}),
+  ...(restRateLimit?{restRateLimit}:{}),
  };
 }
 
