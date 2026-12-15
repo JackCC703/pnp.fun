@@ -152,10 +152,20 @@ def test_cnf_problem_groups_models_and_budget():
 # ----------------------------------------------------------------------------- the fallback on Keccak rewrites
 
 
-@pytest.mark.parametrize('variant', [chi, lanecomp, rolmul, repl])
+@pytest.mark.parametrize('variant', [chi, lanecomp])
 def test_one_round_bitwise_rewrites_are_proved(variant, tmp_path):
     report = E.prove_equivalent(compile_sol(ref(1), tmp_path), compile_sol(variant(1), tmp_path))
     assert report['pairs'].get('bitlevel', 0) + report['pairs'].get('bitlevel_unflattened', 0) >= 1
+
+
+@pytest.mark.parametrize('variant', [rolmul, repl])
+def test_one_round_spread_mul_rewrites_are_proved_by_the_spread_pass(variant, tmp_path):
+    """`v * (2^64 + 1)` and the 4x lane replication are disjoint-copy MULs: the spread pass turns them into the
+    Concat/Extract terms the reference builds and proves every pair, so the fallback is never needed (the
+    three-round test below still drives these variants through the unflattened fallback directly)."""
+    report = E.prove_equivalent(compile_sol(ref(1), tmp_path), compile_sol(variant(1), tmp_path))
+    assert report['pairs']['spread'] >= 1
+    assert report['pairs'].get('bitlevel', 0) + report['pairs'].get('bitlevel_unflattened', 0) == 0
 
 
 @pytest.mark.parametrize('variant', [chi, lanecomp, rolmul, repl])

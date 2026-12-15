@@ -25,7 +25,7 @@ import contextlib
 import z3
 
 from . import evm_disasm as D
-from .bitcanon import Canon
+from .bitcanon import Canon, KnownBits
 from .common import RatchetError, require
 from .keccak_ref import keccak256
 
@@ -182,8 +182,59 @@ def s_signextend(b, x):
     return out
 
 
+SPREAD_POPCOUNT = 8
+_SPREAD_KB = KnownBits()
+SPREAD = {'on': False, 'hits': 0}   # set only by evm_miter._spread_pass, around its own exploration
+
+
+def s_spread_mul(a, b):
+    """`x * C` as the OR of `x << i` (set bits i of C) when no two shifted copies can share a one.
+
+    Pairwise bit-disjoint addends never carry, so their sum modulo 2^256 is their bitwise OR,
+    and x * C = sum(x << i) modulo 2^256 for every x. Known-zero bits of x (bitcanon.KnownBits,
+    a sound over-approximation of the ones x can take) decide disjointness; otherwise None.
+    """
+    for c, x in ((a, b), (b, a)):
+        if not z3.is_bv_value(c) or z3.is_bv_value(x):
+            continue
+        k = c.as_long()
+        shifts = [i for i in range(256) if (k >> i) & 1]
+        if not 1 < len(shifts) <= SPREAD_POPCOUNT:
+            return None
+        zero, _ = _SPREAD_KB(x)
+        ones = MASK & ~zero
+        seen = 0
+        for i in shifts:
+            part = (ones << i) & MASK
+            if seen & part:
+                return None
+            seen |= part
+        # Disjoint copies: output bit p is bit p - i of x for the one shift i that can place a one
+        # there, else 0. Emit maximal runs of one shift as Extract(h, l, x) (zero runs as
+        # constants) in one Concat, the normal form an equivalent shift/mask tree simplifies to.
+        src = []
+        for p in range(256):
+            src.append(next((i for i in shifts if p >= i and (ones >> (p - i)) & 1), None))
+        pieces, p = [], 0
+        while p < 256:
+            q = p
+            while q + 1 < 256 and src[q + 1] == src[p]:
+                q += 1
+            i = src[p]
+            pieces.append(z3.BitVecVal(0, q - p + 1) if i is None else z3.Extract(q - i, p - i, x))
+            p = q + 1
+        return pieces[0] if len(pieces) == 1 else z3.Concat(*reversed(pieces))
+    return None
+
+
 def s_mul(a, b):
-    """Normalize the square of a word biased by a binary conditional constant."""
+    """Normalize the square of a word biased by a binary conditional constant (and, in the
+    spread pass only, disjoint-copy products by a sparse constant, see s_spread_mul)."""
+    if SPREAD['on']:
+        spread = s_spread_mul(a, b)
+        if spread is not None:
+            SPREAD['hits'] += 1
+            return spread
     if not a.eq(b) or a.decl().kind() != z3.Z3_OP_BADD or a.num_args() != 2:
         return a * b
     for x, term in (a.children(), a.children()[::-1]):
