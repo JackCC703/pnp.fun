@@ -34,5 +34,10 @@ export async function collectContributionArchive(feeds, problems, readers, previ
       console.warn('Could not refresh earlier contributions for', id, error.message);
     }
   }
+  for (const [id, entry] of Object.entries(previous?.tracks ?? {})) {
+    if (!(id in tracks) && entry && Array.isArray(entry.rows) && entry.rows.length) {
+      tracks[id] = entry;
+    }
+  }
   return {version:1,tracks};
 }

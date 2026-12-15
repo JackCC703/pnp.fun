@@ -81,6 +81,9 @@ test('contribution archive does not retry Studio -32029 rate limits and avoids 3
  assert.equal(rawCalls,3);
  assert.deepEqual(waits,[]);
  assert.deepEqual(paced.tracks[id],previous.tracks[id]);
+ // A track omitted from feeds (e.g. transient track-feed failure) keeps its cached archive instead of being wiped.
+ const preserved=await collectContributionArchive({},{},{},previous,{wait});
+ assert.deepEqual(preserved.tracks[id],previous.tracks[id]);
 });
 
 function metricsFixture() {
