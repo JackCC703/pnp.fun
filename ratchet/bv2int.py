@@ -71,6 +71,7 @@ class Lifter:
                 neg, g = True, g.children()[0]
             if not z3.is_app(g) or g.num_args() != 2 or not all(z3.is_bv(c) for c in g.children()):
                 continue
+            self._slot_fact(g, neg)
             k = g.decl().kind()
             a, b = g.children()
             # Normalise to (term, relation, constant) with relation in <, <=, >, >=, ==.
@@ -116,6 +117,69 @@ class Lifter:
                 self.keep_alive.append(inner)
             if z3.is_app(term) and term.decl().kind() in (z3.Z3_OP_CONCAT, z3.Z3_OP_EXTRACT, z3.Z3_OP_ZERO_EXT):
                 self.pending_word_facts.append((term, lo, hi))   # keyed once all facts are known
+
+    def _slot_fact(self, g, neg):
+        """Interval fact from a carry-isolated SWAR range test (one bit of `K + X`).
+
+        Packed range checks test one bit per lane of `K + X` for a constant `K`:
+        `falcon_checkCompactRange` adds `2^16 - q` to every 16-bit lane held in a 32-bit slot and
+        requires bit 16 of each slot to stay clear. z3.simplify leaves the top-level conjunct
+        `Not(Extract(i, i, K + X) == 1)`, which says nothing to the interval analysis although it
+        bounds the lane exactly.
+
+        Take a byte boundary `j < i` below which no carry can enter: `(K mod 2^j) + (X mod 2^j)
+        < 2^j` for every value of X, checked on the possibly-one bits of X. With `Kw`, `Xw` the
+        bits `[j, i)` of K and X, bit `i` of K clear and bit `i` of X known zero, bit `i` of the
+        sum is the carry out of `Kw + Xw`: it is set iff `Xw >= 2^(i-j) - Kw`. The tested bit
+        therefore bounds `Extract(i - 1, j, X)` exactly, for every such `j`; the fact is recorded
+        for the `j` that spans the lane of X ending below bit `i` (and on its calldata word once
+        all facts are known), like a top-level unsigned comparison with a constant.
+        """
+        if g.decl().kind() != z3.Z3_OP_EQ:
+            return
+        a, b = g.children()
+        if z3.is_bv_value(a):
+            a, b = b, a
+        if not z3.is_bv_value(b) or a.size() != 1 or not z3.is_app_of(a, z3.Z3_OP_EXTRACT):
+            return
+        bit = b.as_long() ^ (1 if neg else 0)          # the value the conjunct gives the bit
+        i = a.params()[0]
+        t = a.arg(0)
+        if not z3.is_app_of(t, z3.Z3_OP_BADD):
+            return
+        w = t.size()
+        const, rest = 0, []
+        for c in t.children():
+            if z3.is_bv_value(c):
+                const = (const + c.as_long()) % (1 << w)
+            else:
+                rest.append(c)
+        if len(rest) != 1:
+            return
+        x = rest[0]
+        maybe = ((1 << w) - 1) & ~self.kb(x)[0]         # bits of X that may be one
+        if not i or (const >> i) & 1 or (maybe >> i) & 1:
+            return
+
+        def carry_free(j):                              # no carry can enter bit j of K + X
+            low = (1 << j) - 1
+            return (const & low) + (maybe & low) <= low
+
+        j = 8 * ((i - 1) // 8)
+        while not carry_free(j):                        # carry_free(0) holds
+            j -= 8
+        while j and (maybe >> (j - 8)) & 0xff and carry_free(j - 8):
+            j -= 8                                      # the whole lane of X, not only its top bytes
+        width = i - j
+        kw = (const >> j) & ((1 << width) - 1)
+        lo, hi = ((1 << width) - kw, (1 << width) - 1) if bit else (0, (1 << width) - 1 - kw)
+        if lo > hi:                                     # bit set with a zero bias: no model, no fact
+            return
+        term = z3.Extract(i - 1, j, x)
+        old = self.facts.get(term.get_id(), (0, (1 << width) - 1))
+        self.facts[term.get_id()] = (max(old[0], lo), min(old[1], hi))
+        self.keep_alive.append(term)
+        self.pending_word_facts.append((term, lo, hi))
 
     def _finish_facts(self):
         """Word facts need byte_parts, which may consult facts (_decided): key them after all facts."""
