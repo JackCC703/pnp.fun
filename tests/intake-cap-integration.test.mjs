@@ -544,7 +544,7 @@ test('MUST-FIX #1 & #2: explicit wallet overrides older inline wallet, missing P
  const heldPreverify=await resolvePreverifyCandidate({
   github:gh,problem,env,eventName:'issue_comment',
   event:{action:'created',issue:{number:1,pull_request:{}},comment:c1New.comment},
-  readEvidence,intake:{has:async()=>true},
+  readEvidence,intake:{has:async()=>true},sweep:{now:()=>NOW_MS},
  });
  assert.equal(heldPreverify,null,'resolvePreverifyCandidate re-classifies when triggering wallet differs from inline wallet');
 

@@ -350,11 +350,12 @@ test('evaluateOpenPrCap fails open on truncated listing when PR is not provably 
  assert.deepEqual(github.calls.map(c=>c.method),['GET','GET']);
 });
 
-test('loadIntakeCapProblem validates GITHUB_REF for PR-open (research) and sweep (main) modes',()=>{
+test('loadIntakeCapProblem validates GITHUB_REF for PR-open (main or research) and sweep (main) modes',()=>{
  assert.throws(()=>loadIntakeCapProblem({}),/OPEN_PROBLEM_DIR/);
  const loadProblem=()=>problem;
- assert.throws(()=>loadIntakeCapProblem({OPEN_PROBLEM_DIR:'/tmp/p',GITHUB_REF:'refs/heads/main'},{loadProblem}),/refs\/heads\/research/);
+ assert.throws(()=>loadIntakeCapProblem({OPEN_PROBLEM_DIR:'/tmp/p',GITHUB_REF:'refs/heads/other'},{loadProblem}),/refs\/heads\/main/);
  assert.throws(()=>loadIntakeCapProblem({OPEN_PROBLEM_DIR:'/tmp/p',GITHUB_REF:'refs/heads/research'},{sweep:true,loadProblem}),/refs\/heads\/main/);
+ assert.equal(loadIntakeCapProblem({OPEN_PROBLEM_DIR:'/tmp/p',GITHUB_REF:'refs/heads/main'},{loadProblem}).descriptor.branch,'research');
  assert.equal(loadIntakeCapProblem({OPEN_PROBLEM_DIR:'/tmp/p',GITHUB_REF:'refs/heads/research'},{loadProblem}).descriptor.branch,'research');
  assert.equal(loadIntakeCapProblem({OPEN_PROBLEM_DIR:'/tmp/p',GITHUB_REF:'refs/heads/main'},{sweep:true,loadProblem}).descriptor.branch,'research');
 });
