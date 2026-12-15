@@ -307,3 +307,41 @@ test('intake-cap.yml check and sweep jobs gate on event type and OPEN_INTAKE_CAP
   assert.equal(runsSweep({OPEN_INTAKE_CAP:'enforce'},{eventName:'pull_request_target'}),false);
  }
 });
+
+test('research.yml primary rejection continues batch-drain while unhandled primary errors skip drain and fail the job',t=>{
+ for(const policy of policies){
+  const research=render(policy,t)['research.yml'];
+  const drainIf=research.match(/- name: Batch-drain pre-verified claims\n        if: ([^\n]+)\n/)?.[1];
+  const failIf=research.match(/- name: Fail if primary step hit an unhandled error\n        if: ([^\n]+)\n/)?.[1];
+  assert.ok(drainIf&&failIf,JSON.stringify(policy));
+  const evalSteps=({success=true,cancelled=false,handoff='',outcome='success',settled}={})=>{
+   const ctx={
+    success:()=>success,
+    cancelled:()=>cancelled,
+    steps:{
+     claim:{outputs:{handoff}},
+     primary:{outcome,outputs:settled===undefined?{}:{settled_claim_failure:settled}},
+    },
+   };
+   return {
+    drain:expressionIsTrue(drainIf,ctx),
+    fail:expressionIsTrue(failIf,ctx),
+   };
+  };
+  // Primary succeeded or skipped (no primary claim): drain runs, fail step skipped.
+  assert.deepEqual(evalSteps({outcome:'success'}),{drain:true,fail:false});
+  assert.deepEqual(evalSteps({outcome:'skipped'}),{drain:true,fail:false});
+  // Settled contributor claim failure: drain STILL runs on the warm runner, fail step skipped.
+  assert.deepEqual(evalSteps({outcome:'failure',settled:'true'}),{drain:true,fail:false});
+  // Unhandled primary error (settled_claim_failure unset, empty, or false): drain skipped, fail step exits 1.
+  for(const settled of [undefined,'','false']){
+   assert.deepEqual(evalSteps({outcome:'failure',settled}),{drain:false,fail:true},String(settled));
+  }
+  // Handoff skips drain without triggering unhandled-error fail step.
+  assert.deepEqual(evalSteps({handoff:'true',outcome:'skipped'}),{drain:false,fail:false});
+  // Earlier step failed (e.g. npm ci / select / Lean build): drain skipped.
+  assert.deepEqual(evalSteps({success:false,outcome:'skipped'}),{drain:false,fail:false});
+  // Cancelled job: both drain and fail step skipped.
+  assert.deepEqual(evalSteps({success:false,cancelled:true,outcome:'failure'}),{drain:false,fail:false});
+ }
+});

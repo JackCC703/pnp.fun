@@ -50,8 +50,8 @@ const ratchetBuild=v8?`      - name: Build pinned isolated ratchet checker
         timeout-minutes: 90
         run: bash github/build-ratchet-v1.sh${ratchetEnv}
 `:'';
-// actions: read lets the worker fetch signed preverify artifacts on every policy.
-const researchPermissions=v7?`permissions:\n  contents: write\n  pull-requests: write\n  checks: write\n  actions: read\n  packages: read`:`permissions:\n  contents: write\n  pull-requests: write\n  checks: write\n  actions: read`;
+// actions: write lets the worker fetch signed preverify artifacts and dispatch a successor run on time-budget handoff.
+const researchPermissions=v7?`permissions:\n  contents: write\n  pull-requests: write\n  checks: write\n  actions: write\n  packages: read`:`permissions:\n  contents: write\n  pull-requests: write\n  checks: write\n  actions: write`;
 const checkouts=`      - name: Read this exact reviewed problem configuration
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -171,8 +171,10 @@ ${measureLeanDisk?'':freeDisk("steps.claim.outputs.comment_id != '' && steps.cla
         timeout-minutes: ${v7?90:75}
         run: bash ${hostedBuild}${buildEnv}
 ${ratchetBuild}      - name: Verify and implement GenLayer's final decision
+        id: primary
         if: steps.claim.outputs.comment_id != ''
         timeout-minutes: ${v7?90:75}
+        continue-on-error: true
         run: node github/open-worker.mjs
         env:
           REVIEW_RETRY_HASH: \${{ steps.claim.outputs.retry_hash }}
@@ -181,15 +183,19 @@ ${ratchetBuild}      - name: Verify and implement GenLayer's final decision
           VERIFIER_SIGNING_KEY: \${{ secrets.VERIFIER_SIGNING_KEY }}
           EXECUTOR_SIGNING_KEY: \${{ secrets.EXECUTOR_SIGNING_KEY }}${studioKey}
       # A run that holds the lock drains the queue with or without its own claim.
-      # A failed claim step still ends the run here, as before.
+      # A recorded contributor claim failure (settled_claim_failure=true) keeps the warm runner draining;
+      # an unhandled infra or fatal error skips the drain and fails the job below.
       - name: Batch-drain pre-verified claims
-        if: steps.claim.outputs.handoff != 'true'
+        if: \${{ success() && steps.claim.outputs.handoff != 'true' && (steps.primary.outcome == 'success' || steps.primary.outcome == 'skipped' || steps.primary.outputs.settled_claim_failure == 'true') }}
         run: node github/open-batch-drain.mjs
         env:
           PRIMARY_COMMENT_ID: \${{ steps.claim.outputs.comment_id }}
           GITHUB_TOKEN: \${{ github.token }}
           VERIFIER_SIGNING_KEY: \${{ secrets.VERIFIER_SIGNING_KEY }}
           EXECUTOR_SIGNING_KEY: \${{ secrets.EXECUTOR_SIGNING_KEY }}${studioKey}
+      - name: Fail if primary step hit an unhandled error
+        if: \${{ !cancelled() && steps.primary.outcome == 'failure' && steps.primary.outputs.settled_claim_failure != 'true' }}
+        run: exit 1
       # Same executor key as the worker, so it runs inside this job instead of re-entering the queue.
       - name: Reconcile native GitHub identity and points
         if: \${{ !cancelled() && steps.claim.outputs.handoff != 'true' }}

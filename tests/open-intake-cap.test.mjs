@@ -6,7 +6,18 @@ import path from 'node:path';
 import {privateKeyToAccount} from 'viem/accounts';
 import {digest,message} from '../src/security.mjs';
 import {capConfig} from '../src/intake-cap.mjs';
-import {evaluateOpenPrCap,isResearchSubmissionPr,loadIntakeCapProblem,MIN_GRAPHQL_RATE_LIMIT_REMAINING,runIntakeCapSweep} from '../github/open-intake-cap.mjs';
+import {currentResearchHead} from '../github/intake-submission.mjs';
+import {
+ evaluateOpenPrCap,
+ hasNewerClaimOrCommand,
+ isPostRolloutSubmission,
+ isResearchSubmissionPr,
+ loadIntakeCapProblem,
+ MAX_D3_CONTRACT_CHECKS_PER_SWEEP,
+ MIN_GRAPHQL_RATE_LIMIT_REMAINING,
+ runIntakeCapSweep,
+ TERMINAL_BACKLOG_MIN_AGE_MS,
+} from '../github/open-intake-cap.mjs';
 import {backfillCapIndexEntries,extractAuthorIdFromReport,lookupPrAuthorIdsGraphQL,writeBackfilledIndexWithCas} from '../scripts/backfill-cap-index.mjs';
 import {analyzeTrackBacklog,BACKLOG_PR_QUERY,executeBacklogCloses,fetchOpenPrsForBacklog,parseArgs,resolveLocalEvidenceIndex,WORK_CONSERVING_MIN_ELIGIBLE} from '../scripts/intake-cap-backlog.mjs';
 
@@ -1028,4 +1039,634 @@ test('runIntakeCapSweep logs only in report mode and skips on low GraphQL rate l
  assert.equal(lowRes.rateLimit.remaining,499);
  assert.equal(ghLow.calls.length,0);
  assert.ok(logLow.warns.some(w=>w.includes('remaining=499')));
+});
+
+test('hasNewerClaimOrCommand detects newer claim/retry/process comments and fails closed on truncation or malformed pages',async()=>{
+ const gh=makeMockGitHub({
+  commentsByPr:{
+   801:[
+    {id:100,body:'Open-Mathematics-Claim: old'},
+    {id:105,body:'Just a regular discussion comment'},
+   ],
+   802:[
+    {id:100,body:'Open-Mathematics-Claim: old'},
+    {id:101,body:'Open-Mathematics-Claim: new'},
+   ],
+   803:[
+    {id:100,body:'Open-Mathematics-Claim: old'},
+    {id:102,body:'Open-Mathematics-Retry: retry-payload'},
+   ],
+   804:[
+    {id:100,body:'Open-Mathematics-Claim: old'},
+    {id:103,body:'Open-Mathematics-Process: force'},
+   ],
+  },
+ });
+ assert.equal(await hasNewerClaimOrCommand(gh,{number:801},{afterCommentId:100}),false);
+ assert.equal(await hasNewerClaimOrCommand(gh,{number:802},{afterCommentId:100}),true);
+ assert.equal(await hasNewerClaimOrCommand(gh,{number:803},{afterCommentId:100}),true);
+ assert.equal(await hasNewerClaimOrCommand(gh,{number:804},{afterCommentId:100}),true);
+
+ // Truncated pagination (full 100-item pages up to maxPages) fails closed -> true.
+ const fullPage=Array.from({length:100},(_,i)=>({id:i+1,body:'plain comment'}));
+ const ghTruncated={
+  async request(){return fullPage;},
+ };
+ assert.equal(await hasNewerClaimOrCommand(ghTruncated,{number:805},{afterCommentId:50,maxPages:2}),true);
+
+ // Malformed response fails closed -> true.
+ const ghMalformed={
+  async request(){return {not:'an-array'};},
+ };
+ assert.equal(await hasNewerClaimOrCommand(ghMalformed,{number:806},{afterCommentId:50}),true);
+});
+
+test('runIntakeCapSweep terminal backlog flush closes >=1h qualifying failures, skips <1h / checker-limit / state, and logs only in report mode',async()=>{
+ const oldTime=new Date(NOW-TERMINAL_BACKLOG_MIN_AGE_MS-60_000).toISOString();
+ const recentTime=new Date(NOW-TERMINAL_BACKLOG_MIN_AGE_MS+60_000).toISOString();
+ const h1='1'.repeat(40),h2='2'.repeat(40),h3='3'.repeat(40),h4='4'.repeat(40),h5='5'.repeat(40),h6='6'.repeat(40);
+ const openPrs=[
+  {number:901,id:9010,createdAt:'2026-12-14T10:00:00Z',headSha:h1,authorId:9101,authorLogin:'u1',isDraft:false,isSubmission:true},
+  {number:902,id:9020,createdAt:'2026-12-14T10:01:00Z',headSha:h2,authorId:9102,authorLogin:'u2',isDraft:false,isSubmission:true},
+  {number:903,id:9030,createdAt:'2026-12-14T10:02:00Z',headSha:h3,authorId:9103,authorLogin:'u3',isDraft:false,isSubmission:true},
+  {number:904,id:9040,createdAt:'2026-12-14T10:03:00Z',headSha:h4,authorId:9104,authorLogin:'u4',isDraft:false,isSubmission:true},
+  {number:905,id:9050,createdAt:'2026-12-14T10:04:00Z',headSha:h5,authorId:9105,authorLogin:'u5',isDraft:false,isSubmission:true},
+  {number:906,id:9060,createdAt:'2026-12-14T10:05:00Z',headSha:h6,authorId:9106,authorLogin:'u6',isDraft:false,isSubmission:true},
+ ];
+ const indexEntries=[
+  {id:'pr-901-111111111111-aaaaaaaaaaaa',pr:901,head:h1,contract:CONTRACT,status:'invalid',failureKind:'proof-invalid',commentId:1001,decidedAt:oldTime},
+  {id:'pr-902-222222222222-bbbbbbbbbbbb',pr:902,head:h2,contract:CONTRACT,status:'rejected',failureKind:'jury-rejection',commentId:1002,decidedAt:oldTime},
+  {id:'pr-903-333333333333-cccccccccccc',pr:903,head:h3,contract:CONTRACT,status:'invalid',failureKind:'intake-target',commentId:1003,decidedAt:oldTime},
+  {id:'pr-904-444444444444-dddddddddddd',pr:904,head:h4,contract:CONTRACT,status:'invalid',failureKind:'proof-invalid',commentId:1004,decidedAt:recentTime},
+  {id:'pr-905-555555555555-eeeeeeeeeeee',pr:905,head:h5,contract:CONTRACT,status:'invalid',failureKind:'checker-limit',commentId:1005,decidedAt:oldTime},
+  {id:'pr-906-666666666666-ffffffffffff',pr:906,head:h6,contract:CONTRACT,status:'rejected',failureKind:'state',commentId:1006,decidedAt:oldTime},
+ ];
+
+ // Report mode: logs structured JSON, zero writes.
+ const ghReport=makeMockGitHub();
+ const logReport=makeLog();
+ const repRes=await runIntakeCapSweep({
+  github:ghReport,
+  problem,
+  config:capConfig({OPEN_INTAKE_CAP:'report'}),
+  listOpenPrs:async()=>({prs:openPrs,truncated:false}),
+  readIndex:async()=>({entries:indexEntries}),
+  now:NOW,
+  log:logReport,
+ });
+ assert.deepEqual(repRes.terminalClosed,[]);
+ assert.deepEqual(repRes.terminalReported.map(r=>r.pr),[901,902,903]);
+ assert.equal(ghReport.calls.length,0);
+ assert.ok(logReport.logs.some(line=>JSON.parse(line).event==='intake-cap-sweep-terminal'&&JSON.parse(line).pr===901));
+
+ // Enforce mode: closes #901, #902, #903; skips #904 (<1h), #905 (checker-limit), #906 (state).
+ const ghEnforce=makeMockGitHub({
+  pullsByPr:{
+   901:makeEventPr({number:901,headSha:h1}),
+   902:makeEventPr({number:902,headSha:h2}),
+   903:makeEventPr({number:903,headSha:h3}),
+  },
+  commentsByPr:{
+   901:[{id:1001,body:'Open-Mathematics-Claim: orig'}],
+   902:[{id:1002,body:'Open-Mathematics-Claim: orig'}],
+   903:[{id:1003,body:'Open-Mathematics-Claim: orig'}],
+  },
+ });
+ const enfRes=await runIntakeCapSweep({
+  github:ghEnforce,
+  problem,
+  config:capConfig({OPEN_INTAKE_CAP:'enforce'}),
+  listOpenPrs:async()=>({prs:openPrs,truncated:false}),
+  readIndex:async()=>({entries:indexEntries}),
+  now:NOW,
+  log:makeLog(),
+ });
+ assert.deepEqual(enfRes.terminalClosed,[901,902,903]);
+ assert.deepEqual(enfRes.closed,[901,902,903]);
+ const posts=ghEnforce.calls.filter(c=>c.method==='POST');
+ assert.equal(posts.length,3);
+ for(const post of posts){
+  assert.match(post.body.body,/open-mathematics-terminal-close/);
+  assert.match(post.body.body,/To submit a revised version, open a new pull request\./);
+ }
+ assert.deepEqual(ghEnforce.calls.filter(c=>c.method==='PATCH').map(c=>c.url),['/pulls/901','/pulls/902','/pulls/903']);
+});
+
+test('runIntakeCapSweep historical terminal row without failureKind reads report once, skips checker-limit (#950) & unreadable reports, closes proof-invalid',async()=>{
+ const oldTime=new Date(NOW-TERMINAL_BACKLOG_MIN_AGE_MS-120_000).toISOString();
+ const h950='a'.repeat(40),h951='b'.repeat(40),h952='c'.repeat(40);
+ const openPrs=[
+  {number:950,id:9500,createdAt:'2026-12-14T08:00:00Z',headSha:h950,authorId:9501,authorLogin:'alice',isDraft:false,isSubmission:true},
+  {number:951,id:9510,createdAt:'2026-12-14T08:01:00Z',headSha:h951,authorId:9502,authorLogin:'bob',isDraft:false,isSubmission:true},
+  {number:952,id:9520,createdAt:'2026-12-14T08:02:00Z',headSha:h952,authorId:9503,authorLogin:'carol',isDraft:false,isSubmission:true},
+ ];
+ const indexEntries=[
+  {id:'pr-950-aaaaaaaaaaaa-111111111111',pr:950,head:h950,contract:CONTRACT,status:'invalid',commentId:2001,decidedAt:oldTime},
+  {id:'pr-951-bbbbbbbbbbbb-222222222222',pr:951,head:h951,contract:CONTRACT,status:'invalid',commentId:2002,decidedAt:oldTime},
+  {id:'pr-952-cccccccccccc-333333333333',pr:952,head:h952,contract:CONTRACT,status:'invalid',commentId:2003,decidedAt:oldTime},
+ ];
+ const reportReads=[];
+ const reports={
+  'reports/pr-950-aaaaaaaaaaaa-111111111111.json':{status:'invalid',error:'Full verifier timed out after 1800s'},
+  'reports/pr-951-bbbbbbbbbbbb-222222222222.json':{status:'invalid',error:'Lean kernel type mismatch at theorem foo'},
+ };
+ const github=makeMockGitHub({
+  pullsByPr:{
+   950:makeEventPr({number:950,headSha:h950}),
+   951:makeEventPr({number:951,headSha:h951}),
+   952:makeEventPr({number:952,headSha:h952}),
+  },
+  commentsByPr:{
+   951:[{id:2002,body:'Open-Mathematics-Claim: orig'}],
+  },
+ });
+ const res=await runIntakeCapSweep({
+  github,
+  problem,
+  config:capConfig({OPEN_INTAKE_CAP:'enforce'}),
+  listOpenPrs:async()=>({prs:openPrs,truncated:false}),
+  readIndex:async()=>({entries:indexEntries}),
+  readReport:async file=>{
+   reportReads.push(file);
+   if(file.includes('pr-952'))throw Error('GitHub 404');
+   return reports[file]??null;
+  },
+  now:NOW,
+  log:makeLog(),
+ });
+ assert.deepEqual(res.terminalClosed,[951]);
+ assert.deepEqual(reportReads,[
+  'reports/pr-950-aaaaaaaaaaaa-111111111111.json',
+  'reports/pr-951-bbbbbbbbbbbb-222222222222.json',
+  'reports/pr-952-cccccccccccc-333333333333.json',
+ ]);
+ assert.deepEqual(github.calls.filter(c=>c.method==='PATCH').map(c=>c.url),['/pulls/951']);
+});
+
+test('runIntakeCapSweep terminal backlog race re-check aborts close on head change or newer claim/retry/process comment',async()=>{
+ const oldTime=new Date(NOW-TERMINAL_BACKLOG_MIN_AGE_MS-60_000).toISOString();
+ const h1='1'.repeat(40),h2='2'.repeat(40),h3='3'.repeat(40),h4='4'.repeat(40);
+ const openPrs=[
+  {number:961,id:9610,createdAt:'2026-12-14T09:00:00Z',headSha:h1,authorId:9601,authorLogin:'u1',isDraft:false,isSubmission:true},
+  {number:962,id:9620,createdAt:'2026-12-14T09:01:00Z',headSha:h2,authorId:9602,authorLogin:'u2',isDraft:false,isSubmission:true},
+  {number:963,id:9630,createdAt:'2026-12-14T09:02:00Z',headSha:h3,authorId:9603,authorLogin:'u3',isDraft:false,isSubmission:true},
+  {number:964,id:9640,createdAt:'2026-12-14T09:03:00Z',headSha:h4,authorId:9604,authorLogin:'u4',isDraft:false,isSubmission:true},
+ ];
+ const indexEntries=[
+  {id:'pr-961-111111111111-aaaaaaaaaaaa',pr:961,head:h1,contract:CONTRACT,status:'invalid',failureKind:'proof-invalid',commentId:3001,decidedAt:oldTime},
+  {id:'pr-962-222222222222-bbbbbbbbbbbb',pr:962,head:h2,contract:CONTRACT,status:'invalid',failureKind:'proof-invalid',commentId:3002,decidedAt:oldTime},
+  {id:'pr-963-333333333333-cccccccccccc',pr:963,head:h3,contract:CONTRACT,status:'rejected',failureKind:'jury-rejection',commentId:3003,decidedAt:oldTime},
+  {id:'pr-964-444444444444-dddddddddddd',pr:964,head:h4,contract:CONTRACT,status:'invalid',failureKind:'intake-static',commentId:3004,decidedAt:oldTime},
+ ];
+ const github=makeMockGitHub({
+  pullsByPr:{
+   // #961 force-pushed a new head commit.
+   961:makeEventPr({number:961,headSha:'f'.repeat(40)}),
+   962:makeEventPr({number:962,headSha:h2}),
+   963:makeEventPr({number:963,headSha:h3}),
+   964:makeEventPr({number:964,headSha:h4}),
+  },
+  commentsByPr:{
+   961:[{id:3001,body:'Open-Mathematics-Claim: orig'}],
+   962:[{id:3002,body:'Open-Mathematics-Claim: orig'},{id:3012,body:'Open-Mathematics-Claim: newer'}],
+   963:[{id:3003,body:'Open-Mathematics-Claim: orig'},{id:3013,body:'Open-Mathematics-Retry: newer'}],
+   964:[{id:3004,body:'Open-Mathematics-Claim: orig'},{id:3014,body:'Open-Mathematics-Process: newer'}],
+  },
+ });
+ const res=await runIntakeCapSweep({
+  github,
+  problem,
+  config:capConfig({OPEN_INTAKE_CAP:'enforce'}),
+  listOpenPrs:async()=>({prs:openPrs,truncated:false}),
+  readIndex:async()=>({entries:indexEntries}),
+  now:NOW,
+  log:makeLog(),
+ });
+ assert.deepEqual(res.terminalClosed,[]);
+ assert.equal(res.skippedStale,1);
+ assert.equal(res.terminalSkippedRace,3);
+ assert.equal(github.calls.filter(c=>c.method!=='GET').length,0);
+});
+
+test('Decision D3 paused-account held-claim close runs only in lockoutMode=enforce, paces checks, fails closed on true/throw, and closes un-registered claims',async()=>{
+ const pausedAuthorId=9901;
+ const pausedWallet='0x9999999999999999999999999999999999999999';
+ const failingEntries=[1,2,3].map(i=>({
+  id:`pr-${i}-${'a'.repeat(12)}-${'b'.repeat(12)}`,
+  pr:i,
+  contract:CONTRACT,
+  status:'rejected',
+  failureKind:'jury-rejection',
+  githubAuthorId:pausedAuthorId,
+  wallet:pausedWallet,
+  decidedAt:`2026-12-14T17:0${i}:00Z`,
+ }));
+
+ // Build 12 Tier 2 held signed PRs for the paused account to verify MAX_D3_CONTRACT_CHECKS_PER_SWEEP (10) pacing.
+ const totalPrs=MAX_D3_CONTRACT_CHECKS_PER_SWEEP+2;
+ const openPrs=Array.from({length:totalPrs},(_,i)=>({
+  number:1200+i,
+  id:(1200+i)*10,
+  createdAt:`2026-12-14T16:${String(i).padStart(2,'0')}:00Z`,
+  headSha:String(i+1).padStart(40,'e'),
+  authorId:pausedAuthorId,
+  authorLogin:'paused-user',
+  isDraft:false,
+  isSubmission:true,
+  hasSignedClaim:true,
+  signedWallet:pausedWallet,
+ }));
+ const pullsByPr=Object.fromEntries(openPrs.map(p=>[p.number,makeEventPr({number:p.number,authorId:pausedAuthorId,headSha:p.headSha})]));
+
+ // 1) lockoutMode=report: D3 must NOT run or call hasOnChainClaim.
+ let reportCalls=0;
+ const ghReport=makeMockGitHub({pullsByPr});
+ const reportRes=await runIntakeCapSweep({
+  github:ghReport,
+  problem,
+  config:capConfig({OPEN_INTAKE_CAP:'enforce',OPEN_INTAKE_FAILURE_LOCKOUT:'report'}),
+  listOpenPrs:async()=>({prs:openPrs,truncated:false}),
+  readIndex:async()=>({entries:failingEntries}),
+  hasOnChainClaim:async()=>{reportCalls++;return false;},
+  now:NOW,
+  log:makeLog(),
+ });
+ assert.equal(reportCalls,0);
+ assert.deepEqual(reportRes.d3Closed,[]);
+ assert.equal(ghReport.calls.filter(c=>c.method!=='GET').length,0);
+
+ // 2) lockoutMode=enforce WITHOUT hasOnChainClaim callback: fail closed, zero writes.
+ const ghNoCb=makeMockGitHub({pullsByPr});
+ const noCbRes=await runIntakeCapSweep({
+  github:ghNoCb,
+  problem,
+  config:capConfig({OPEN_INTAKE_CAP:'enforce',OPEN_INTAKE_FAILURE_LOCKOUT:'enforce'}),
+  listOpenPrs:async()=>({prs:openPrs,truncated:false}),
+  readIndex:async()=>({entries:failingEntries}),
+  now:NOW,
+  log:makeLog(),
+ });
+ assert.deepEqual(noCbRes.d3Closed,[]);
+ assert.equal(ghNoCb.calls.filter(c=>c.method!=='GET').length,0);
+
+ // 3) lockoutMode=enforce WITH hasOnChainClaim:
+ //    - PR #1200 returns true (on-chain) -> skipped (fail closed)
+ //    - PR #1201 throws -> skipped (fail closed)
+ //    - PRs #1202..#1209 return false -> closed (8 closed)
+ //    - PRs #1210..#1211 -> skipped by MAX_D3_CONTRACT_CHECKS_PER_SWEEP (10)
+ const checkedPrs=[];
+ const ghEnforce=makeMockGitHub({pullsByPr});
+ const enfRes=await runIntakeCapSweep({
+  github:ghEnforce,
+  problem,
+  config:capConfig({OPEN_INTAKE_CAP:'enforce',OPEN_INTAKE_FAILURE_LOCKOUT:'enforce'}),
+  listOpenPrs:async()=>({prs:openPrs,truncated:false}),
+  readIndex:async()=>({entries:failingEntries}),
+  hasOnChainClaim:async({pr})=>{
+   checkedPrs.push(pr.number);
+   if(pr.number===1200)return true;
+   if(pr.number===1201)throw Error('Studio RPC 429');
+   return false;
+  },
+  maxClose:50,
+  now:NOW,
+  log:makeLog(),
+ });
+ assert.equal(enfRes.d3Checks,MAX_D3_CONTRACT_CHECKS_PER_SWEEP);
+ assert.equal(checkedPrs.length,MAX_D3_CONTRACT_CHECKS_PER_SWEEP);
+ assert.equal(enfRes.d3SkippedOnChain,2);
+ assert.equal(enfRes.d3SkippedByCheckLimit,2);
+ assert.deepEqual(enfRes.d3Closed,[1202,1203,1204,1205,1206,1207,1208,1209]);
+ assert.deepEqual(enfRes.closed,[1202,1203,1204,1205,1206,1207,1208,1209]);
+ const posts=ghEnforce.calls.filter(c=>c.method==='POST');
+ assert.equal(posts.length,8);
+ assert.match(posts[0].body.body,/open-mathematics-cap-close/);
+ assert.match(posts[0].body.body,/a signed claim on a closed pull request cannot be reused/);
+ assert.deepEqual(ghEnforce.calls.filter(c=>c.method==='PATCH').map(c=>c.url),enfRes.d3Closed.map(n=>`/pulls/${n}`));
+});
+
+test('Decision D3 fails closed on undefined/null hasOnChainClaim and aborts on newer command before check or between POST and PATCH',async()=>{
+ const pausedAuthorId=9911;
+ const pausedWallet='0x8888888888888888888888888888888888888888';
+ const failingEntries=[1,2,3].map(i=>({
+  id:`pr-${i}-${'a'.repeat(12)}-${'b'.repeat(12)}`,
+  pr:i,
+  contract:CONTRACT,
+  status:'rejected',
+  failureKind:'jury-rejection',
+  githubAuthorId:pausedAuthorId,
+  wallet:pausedWallet,
+  decidedAt:`2026-12-14T17:0${i}:00Z`,
+ }));
+ const h1='1'.repeat(40),h2='2'.repeat(40),h3='3'.repeat(40),h4='4'.repeat(40);
+ const openPrs=[
+  {number:1301,id:13010,createdAt:'2026-12-14T16:00:00Z',headSha:h1,authorId:pausedAuthorId,authorLogin:'p',isDraft:false,isSubmission:true,hasSignedClaim:true,signedWallet:pausedWallet,claimCommentId:4001},
+  {number:1302,id:13020,createdAt:'2026-12-14T16:01:00Z',headSha:h2,authorId:pausedAuthorId,authorLogin:'p',isDraft:false,isSubmission:true,hasSignedClaim:true,signedWallet:pausedWallet,claimCommentId:4002},
+  {number:1303,id:13030,createdAt:'2026-12-14T16:02:00Z',headSha:h3,authorId:pausedAuthorId,authorLogin:'p',isDraft:false,isSubmission:true,hasSignedClaim:true,signedWallet:pausedWallet,claimCommentId:4003},
+  {number:1304,id:13040,createdAt:'2026-12-14T16:03:00Z',headSha:h4,authorId:pausedAuthorId,authorLogin:'p',isDraft:false,isSubmission:true,hasSignedClaim:true,signedWallet:pausedWallet,claimCommentId:4004},
+ ];
+ const commentsByPr={
+  1301:[{id:4001,body:'Open-Mathematics-Claim: orig'}],
+  1302:[{id:4002,body:'Open-Mathematics-Claim: orig'}],
+  // #1303 already has a newer retry command before hasOnChainClaim runs.
+  1303:[{id:4003,body:'Open-Mathematics-Claim: orig'},{id:4013,body:'Open-Mathematics-Retry: newer'}],
+  // #1304 receives a newer claim command right after POST comment (before PATCH).
+  1304:[{id:4004,body:'Open-Mathematics-Claim: orig'}],
+ };
+ const pullsByPr={
+  1301:makeEventPr({number:1301,authorId:pausedAuthorId,headSha:h1}),
+  1302:makeEventPr({number:1302,authorId:pausedAuthorId,headSha:h2}),
+  1303:makeEventPr({number:1303,authorId:pausedAuthorId,headSha:h3}),
+  1304:makeEventPr({number:1304,authorId:pausedAuthorId,headSha:h4}),
+ };
+ const baseGh=makeMockGitHub({pullsByPr,commentsByPr});
+ const github={
+  repository:REPO,
+  calls:baseGh.calls,
+  async request(url,opts={}){
+   const res=await baseGh.request(url,opts);
+   if(opts.method==='POST'&&url==='/issues/1304/comments'){
+    commentsByPr[1304].push({id:4099,body:'Open-Mathematics-Claim: race-after-post'});
+   }
+   return res;
+  },
+ };
+ const checkedPrs=[];
+ const res=await runIntakeCapSweep({
+  github,
+  problem,
+  config:capConfig({OPEN_INTAKE_CAP:'enforce',OPEN_INTAKE_FAILURE_LOCKOUT:'enforce'}),
+  listOpenPrs:async()=>({prs:openPrs,truncated:false}),
+  readIndex:async()=>({entries:failingEntries}),
+  hasOnChainClaim:async({pr})=>{
+   checkedPrs.push(pr.number);
+   if(pr.number===1301)return undefined;
+   if(pr.number===1302)return null;
+   return false;
+  },
+  now:NOW,
+  log:makeLog(),
+ });
+ // #1303 skipped BEFORE hasOnChainClaim; #1301 (undefined) & #1302 (null) fail closed; #1304 aborted after POST before PATCH.
+ assert.deepEqual(checkedPrs,[1301,1302,1304]);
+ assert.deepEqual(res.d3Closed,[]);
+ assert.equal(res.d3SkippedOnChain,2);
+ assert.equal(res.d3SkippedRace,2);
+ assert.equal(github.calls.filter(c=>c.method==='PATCH').length,0);
+});
+
+test('runIntakeCapSweep terminal backlog flush skips PATCH when a newer command arrives between POST and PATCH',async()=>{
+ const oldTime=new Date(NOW-TERMINAL_BACKLOG_MIN_AGE_MS-60_000).toISOString();
+ const h1='a'.repeat(40);
+ const openPrs=[
+  {number:1401,id:14010,createdAt:'2026-12-14T09:00:00Z',headSha:h1,authorId:1401,authorLogin:'u1',isDraft:false,isSubmission:true},
+ ];
+ const indexEntries=[
+  {id:'pr-1401-aaaaaaaaaaaa-111111111111',pr:1401,head:h1,contract:CONTRACT,status:'invalid',failureKind:'proof-invalid',commentId:5001,decidedAt:oldTime},
+ ];
+ const commentsByPr={
+  1401:[{id:5001,body:'Open-Mathematics-Claim: orig'}],
+ };
+ const baseGh=makeMockGitHub({
+  pullsByPr:{1401:makeEventPr({number:1401,headSha:h1})},
+  commentsByPr,
+ });
+ const github={
+  repository:REPO,
+  calls:baseGh.calls,
+  async request(url,opts={}){
+   const res=await baseGh.request(url,opts);
+   if(opts.method==='POST'&&url==='/issues/1401/comments'){
+    commentsByPr[1401].push({id:5099,body:'Open-Mathematics-Retry: arrived-mid-close'});
+   }
+   return res;
+  },
+ };
+ const res=await runIntakeCapSweep({
+  github,
+  problem,
+  config:capConfig({OPEN_INTAKE_CAP:'enforce'}),
+  listOpenPrs:async()=>({prs:openPrs,truncated:false}),
+  readIndex:async()=>({entries:indexEntries}),
+  now:NOW,
+  log:makeLog(),
+ });
+ assert.deepEqual(res.terminalClosed,[]);
+ assert.equal(res.terminalSkippedRace,1);
+ assert.equal(github.calls.filter(c=>c.method==='POST').length,1);
+ assert.equal(github.calls.filter(c=>c.method==='PATCH').length,0);
+});
+
+test('currentResearchHead rejects merged PRs even if state is reported open',async()=>{
+ const h='c'.repeat(40);
+ const gh=makeMockGitHub({
+  pullsByPr:{
+   1501:{...makeEventPr({number:1501,headSha:h}),merged:true},
+   1502:{...makeEventPr({number:1502,headSha:h}),merged:false},
+  },
+ });
+ assert.equal(await currentResearchHead(gh,{number:1501,headSha:h},'research'),false);
+ assert.equal(await currentResearchHead(gh,{number:1502,headSha:h},'research'),true);
+});
+
+test('runIntakeCapSweep terminal backlog map overrides older proof-invalid with newer expired or superseded entry on same (pr, head)',async()=>{
+ const olderTime=new Date(NOW-TERMINAL_BACKLOG_MIN_AGE_MS-180_000).toISOString();
+ const newerTime=new Date(NOW-TERMINAL_BACKLOG_MIN_AGE_MS-60_000).toISOString();
+ const h1='1'.repeat(40),h2='2'.repeat(40),h3='3'.repeat(40);
+ const openPrs=[
+  {number:1601,id:16010,createdAt:'2026-12-14T08:00:00Z',headSha:h1,authorId:1601,authorLogin:'u1',isDraft:false,isSubmission:true},
+  {number:1602,id:16020,createdAt:'2026-12-14T08:01:00Z',headSha:h2,authorId:1602,authorLogin:'u2',isDraft:false,isSubmission:true},
+  {number:1603,id:16030,createdAt:'2026-12-14T08:02:00Z',headSha:h3,authorId:1603,authorLogin:'u3',isDraft:false,isSubmission:true},
+ ];
+ const indexEntries=[
+  // #1601: older proof-invalid overridden by newer expired entry -> must NOT close
+  {id:'pr-1601-111111111111-aaaaaaaaaaaa',pr:1601,head:h1,contract:CONTRACT,status:'invalid',failureKind:'proof-invalid',commentId:6001,decidedAt:olderTime},
+  {id:'pr-1601-111111111111-bbbbbbbbbbbb',pr:1601,head:h1,contract:CONTRACT,status:'expired',commentId:6011,decidedAt:newerTime},
+  // #1602: older proof-invalid overridden by newer superseded entry -> must NOT close
+  {id:'pr-1602-222222222222-aaaaaaaaaaaa',pr:1602,head:h2,contract:CONTRACT,status:'invalid',failureKind:'proof-invalid',commentId:6002,decidedAt:olderTime},
+  {id:'pr-1602-222222222222-bbbbbbbbbbbb',pr:1602,head:h2,contract:CONTRACT,status:'rejected',superseded:true,commentId:6012,decidedAt:newerTime},
+  // #1603: older proof-invalid overridden by newer checker-limit entry -> must NOT close
+  {id:'pr-1603-333333333333-aaaaaaaaaaaa',pr:1603,head:h3,contract:CONTRACT,status:'invalid',failureKind:'proof-invalid',commentId:6003,decidedAt:olderTime},
+  {id:'pr-1603-333333333333-bbbbbbbbbbbb',pr:1603,head:h3,contract:CONTRACT,status:'invalid',failureKind:'checker-limit',commentId:6013,decidedAt:newerTime},
+ ];
+ const github=makeMockGitHub({
+  pullsByPr:{
+   1601:makeEventPr({number:1601,headSha:h1}),
+   1602:makeEventPr({number:1602,headSha:h2}),
+   1603:makeEventPr({number:1603,headSha:h3}),
+  },
+ });
+ const res=await runIntakeCapSweep({
+  github,
+  problem,
+  config:capConfig({OPEN_INTAKE_CAP:'enforce'}),
+  listOpenPrs:async()=>({prs:openPrs,truncated:false}),
+  readIndex:async()=>({entries:indexEntries}),
+  now:NOW,
+  log:makeLog(),
+ });
+ assert.deepEqual(res.terminalClosed,[]);
+ assert.equal(github.calls.filter(c=>c.method!=='GET').length,0);
+});
+
+test('Part D: isPostRolloutSubmission grandfathers unset cutoff, missing timestamps, and strictly pre-rollout PR+claim',()=>{
+ const cutoff=Date.parse('2026-12-14T23:28:30Z');
+ assert.equal(isPostRolloutSubmission({pr:{createdAt:'2026-12-15T00:00:00Z'},claimInfo:{commentCreatedAt:'2026-12-15T00:00:30Z'},cutoffMs:null}),false);
+ assert.equal(isPostRolloutSubmission({pr:{},claimInfo:{},cutoffMs:cutoff}),false);
+ assert.equal(isPostRolloutSubmission({pr:{createdAt:'2026-12-14T23:28:29Z'},claimInfo:{commentCreatedAt:'2026-12-14T23:28:29Z'},cutoffMs:cutoff}),false);
+ assert.equal(isPostRolloutSubmission({pr:{createdAt:'2026-12-14T23:28:30Z'},claimInfo:{commentCreatedAt:'2026-12-14T23:20:00Z'},cutoffMs:cutoff}),true);
+ assert.equal(isPostRolloutSubmission({pr:{createdAt:'2026-12-14T20:00:00Z'},claimInfo:{commentCreatedAt:'2026-12-14T23:28:30Z'},cutoffMs:cutoff}),true);
+});
+
+test('Part D: evaluateOpenPrCap closes post-rollout over-cap PR even after 25s signed claim, while grandfathering pre-rollout and unset cutoff',async()=>{
+ const cutoffIso='2026-12-14T23:28:30Z';
+ const postNow=Date.parse('2026-12-15T00:10:00Z');
+ const headSha='a'.repeat(40);
+ const validBody2050=await makeSignedClaimBody({pr:2050,head:headSha});
+ const validBody2051=await makeSignedClaimBody({pr:2051,head:headSha});
+
+ // 1) Post-rollout PR (#2050) posts signed claim 25s after opening -> IS CLOSED!
+ const ghPost=makeMockGitHub({
+  pullsByPr:{2050:makeEventPr({number:2050,authorId:20501,headSha,createdAt:'2026-12-15T00:00:00Z'})},
+  commentsByPr:{2050:[{id:91001,body:validBody2050,created_at:'2026-12-15T00:00:25Z',user:{id:20501}}]},
+ });
+ const postRes=await evaluateOpenPrCap({
+  github:ghPost,
+  problem,
+  pr:makeEventPr({number:2050,authorId:20501,headSha,createdAt:'2026-12-15T00:00:00Z'}),
+  config:capConfig({OPEN_INTAKE_CAP:'enforce',OPEN_INTAKE_LOCKOUT_SINCE:cutoffIso}),
+  listOpenPrs:async()=>({
+   prs:[{number:2049,id:20490,createdAt:'2026-12-14T20:00:00Z',headSha:'b'.repeat(40),authorId:20501,authorLogin:'bot',isDraft:false,isSubmission:true}],
+   truncated:false,
+  }),
+  readIndex:async()=>({entries:[]}),
+  readReport:async()=>null,
+  now:postNow,
+  log:makeLog(),
+ });
+ assert.equal(postRes.action,'closed');
+ assert.equal(postRes.claimed,true);
+ assert.doesNotMatch(postRes.comment,/reopen/i);
+ assert.match(postRes.comment,/open a new pull request \(a signed claim on a closed pull request cannot be reused\)/);
+ assert.equal(ghPost.calls.filter(c=>c.method==='PATCH').length,1);
+
+ // 2) Pre-rollout PR (#2051) with pre-rollout signed claim -> grandfathered, NOT closed.
+ const ghPre=makeMockGitHub({
+  pullsByPr:{2051:makeEventPr({number:2051,authorId:20501,headSha,createdAt:'2026-12-14T22:00:00Z'})},
+  commentsByPr:{2051:[{id:91002,body:validBody2051,created_at:'2026-12-14T22:01:00Z',user:{id:20501}}]},
+ });
+ const preRes=await evaluateOpenPrCap({
+  github:ghPre,
+  problem,
+  pr:makeEventPr({number:2051,authorId:20501,headSha,createdAt:'2026-12-14T22:00:00Z'}),
+  config:capConfig({OPEN_INTAKE_CAP:'enforce',OPEN_INTAKE_LOCKOUT_SINCE:cutoffIso}),
+  listOpenPrs:async()=>({
+   prs:[{number:2049,id:20490,createdAt:'2026-12-14T20:00:00Z',headSha:'b'.repeat(40),authorId:20501,authorLogin:'bot',isDraft:false,isSubmission:true}],
+   truncated:false,
+  }),
+  readIndex:async()=>({entries:[]}),
+  readReport:async()=>null,
+  now:postNow,
+  log:makeLog(),
+ });
+ assert.equal(preRes.action,'skip-claimed');
+ assert.equal(preRes.skipReason,'pre-rollout-grandfathered');
+ assert.equal(ghPre.calls.filter(c=>c.method!=='GET').length,0);
+
+ // 3) OPEN_INTAKE_LOCKOUT_SINCE unset -> backward-compatible: signed claim NOT closed.
+ const ghUnset=makeMockGitHub({
+  pullsByPr:{2050:makeEventPr({number:2050,authorId:20501,headSha,createdAt:'2026-12-15T00:00:00Z'})},
+  commentsByPr:{2050:[{id:91001,body:validBody2050,created_at:'2026-12-15T00:00:25Z',user:{id:20501}}]},
+ });
+ const unsetRes=await evaluateOpenPrCap({
+  github:ghUnset,
+  problem,
+  pr:makeEventPr({number:2050,authorId:20501,headSha,createdAt:'2026-12-15T00:00:00Z'}),
+  config:capConfig({OPEN_INTAKE_CAP:'enforce'}),
+  listOpenPrs:async()=>({
+   prs:[{number:2049,id:20490,createdAt:'2026-12-14T20:00:00Z',headSha:'b'.repeat(40),authorId:20501,authorLogin:'bot',isDraft:false,isSubmission:true}],
+   truncated:false,
+  }),
+  readIndex:async()=>({entries:[]}),
+  readReport:async()=>null,
+  now:postNow,
+  log:makeLog(),
+ });
+ assert.equal(unsetRes.action,'skip-claimed');
+ assert.equal(ghUnset.calls.filter(c=>c.method!=='GET').length,0);
+});
+
+test('Part D: runIntakeCapSweep closes pre-rollout PR with post-rollout signed claim and fails closed on Tier-1 index, saved journal, on-chain check, or 300+ truncated comments',async()=>{
+ const cutoffIso='2026-12-14T23:28:30Z';
+ const postNow=Date.parse('2026-12-15T00:20:00Z');
+ const h1='1'.repeat(40),h2='2'.repeat(40),h3='3'.repeat(40),h4='4'.repeat(40),h5='5'.repeat(40),h6='6'.repeat(40),h7='7'.repeat(40);
+ const claim2=await makeSignedClaimBody({pr:2102,head:h2});
+ const claim3=await makeSignedClaimBody({pr:2103,head:h3});
+ const claim4=await makeSignedClaimBody({pr:2104,head:h4});
+ const claim5=await makeSignedClaimBody({pr:2105,head:h5});
+ const claim6=await makeSignedClaimBody({pr:2106,head:h6});
+ const claimDigest5=claim5.match(/^Open-Mathematics-Claim: ([a-f0-9]{64})/)[1];
+
+ const openPrs=[
+  // #2101 uses the account's 1 slot
+  {number:2101,id:21010,createdAt:'2026-12-14T18:00:00Z',headSha:h1,authorId:21001,authorLogin:'bot',isDraft:false,isSubmission:true},
+  // #2102: pre-rollout PR with pre-rollout claim -> grandfathered, NOT closed
+  {number:2102,id:21020,createdAt:'2026-12-14T19:00:00Z',headSha:h2,authorId:21001,authorLogin:'bot',isDraft:false,isSubmission:true},
+  // #2103: pre-rollout PR that got a NEW post-rollout signed claim -> CLOSED!
+  {number:2103,id:21030,createdAt:'2026-12-14T19:30:00Z',headSha:h3,authorId:21001,authorLogin:'bot',isDraft:false,isSubmission:true},
+  // #2104: post-rollout PR with Tier-1 index entry -> PROTECTED, NOT closed
+  {number:2104,id:21040,createdAt:'2026-12-15T00:01:00Z',headSha:h4,authorId:21001,authorLogin:'bot',isDraft:false,isSubmission:true},
+  // #2105: post-rollout PR with saved reports/<claimDigest>.json journal -> PROTECTED, NOT closed
+  {number:2105,id:21050,createdAt:'2026-12-15T00:02:00Z',headSha:h5,authorId:21001,authorLogin:'bot',isDraft:false,isSubmission:true},
+  // #2106: post-rollout PR where hasOnChainClaim returns true -> PROTECTED, NOT closed
+  {number:2106,id:21060,createdAt:'2026-12-15T00:03:00Z',headSha:h6,authorId:21001,authorLogin:'bot',isDraft:false,isSubmission:true},
+  // #2107: post-rollout PR with 300+ truncated comments -> PROTECTED (fail closed), NOT closed
+  {number:2107,id:21070,createdAt:'2026-12-15T00:04:00Z',headSha:h7,authorId:21001,authorLogin:'bot',isDraft:false,isSubmission:true},
+ ];
+ const fullCommentPage=Array.from({length:100},(_,i)=>({id:70000+i,body:'plain comment',user:{id:21001}}));
+ const baseGh=makeMockGitHub({
+  pullsByPr:Object.fromEntries(openPrs.map(p=>[p.number,makeEventPr({number:p.number,authorId:21001,headSha:p.headSha,createdAt:p.createdAt})])),
+  commentsByPr:{
+   2102:[{id:80002,body:claim2,created_at:'2026-12-14T20:00:00Z',user:{id:21001}}],
+   2103:[{id:80003,body:claim3,created_at:'2026-12-15T00:05:00Z',user:{id:21001}}],
+   2104:[{id:80004,body:claim4,created_at:'2026-12-15T00:06:00Z',user:{id:21001}}],
+   2105:[{id:80005,body:claim5,created_at:'2026-12-15T00:07:00Z',user:{id:21001}}],
+   2106:[{id:80006,body:claim6,created_at:'2026-12-15T00:08:00Z',user:{id:21001}}],
+  },
+ });
+ const github={
+  repository:REPO,
+  calls:baseGh.calls,
+  async request(url,opts={}){
+   if((!opts.method||opts.method==='GET')&&url.startsWith('/issues/2107/comments'))return fullCommentPage;
+   return baseGh.request(url,opts);
+  },
+ };
+ const res=await runIntakeCapSweep({
+  github,
+  problem,
+  config:capConfig({OPEN_INTAKE_CAP:'enforce',OPEN_INTAKE_LOCKOUT_SINCE:cutoffIso}),
+  listOpenPrs:async()=>({prs:openPrs,truncated:false}),
+  readIndex:async()=>({
+   entries:[
+    {id:`pr-2104-${h4.slice(0,12)}-aaaaaaaaaaaa`,pr:2104,head:h4,contract:CONTRACT,status:'submitted',githubAuthorId:21001,updatedAt:'2026-12-15T00:07:00Z'},
+   ],
+  }),
+  readReport:async file=>{
+   if(file===`reports/${claimDigest5}.json`)return {status:'verifying',pr:2105};
+   return null;
+  },
+  hasOnChainClaim:async({pr})=>pr.number===2106?true:false,
+  now:postNow,
+  log:makeLog(),
+ });
+ assert.deepEqual(res.closed,[2103]);
+ assert.equal(res.closedPostRolloutClaimed,1);
+ assert.equal(res.skippedClaimed,4); // #2102 grandfathered, #2105 saved journal, #2106 on-chain, #2107 truncated comments (#2104 is Tier 1 so skipped before loop)
+ const posts=github.calls.filter(c=>c.method==='POST');
+ assert.equal(posts.length,1);
+ assert.equal(posts[0].url,'/issues/2103/comments');
+ assert.doesNotMatch(posts[0].body.body,/reopen/i);
+ assert.match(posts[0].body.body,/a signed claim on a closed pull request cannot be reused/);
+ assert.deepEqual(github.calls.filter(c=>c.method==='PATCH').map(c=>c.url),['/pulls/2103']);
 });

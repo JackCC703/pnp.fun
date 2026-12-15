@@ -83,7 +83,7 @@ export function evaluateExpression(source,context={}){
   if(token.value==='true')return true;
   if(token.value==='false')return false;
   if(peek()==='('){
-   const fn=functions[token.value];
+   const fn=functions[token.value]??(typeof context[token.value]==='function'?context[token.value]:null);
    if(!fn)throw Error('Unsupported function '+token.value);
    at++;
    const args=[];
