@@ -1,5 +1,5 @@
 import {intakeEnvironment,intakeSummary,probeEnabled} from '../src/formal-intake.mjs';
-import {capConfig,classifyIntakeFailure,shouldAutoCloseTerminalFailure,TERMINAL_CLOSE_NOTICE} from '../src/intake-cap.mjs';
+import {capConfig,classifyIntakeFailure,isNewerClaimOrCommandComment,shouldAutoCloseTerminalFailure,TERMINAL_CLOSE_NOTICE} from '../src/intake-cap.mjs';
 import {creditedIntakeRow,indexCreditedStatement} from './intake-index.mjs';
 // Execute the reviewed open research protocol for one selected signed claim. All
 // transaction stages use the same exact-call journal as the historical pilot.
@@ -274,7 +274,6 @@ export function openClaimFailureOutcome(report,error){
  return claimFailureOutcome(report,error);
 }
 
-const TERMINAL_CLOSE_COMMAND_RE=/^(?:Open-Mathematics-Claim:|Open-Mathematics-Retry:|Open-Mathematics-Process:)/;
 const MAX_TERMINAL_CLOSE_COMMENT_PAGES=3;
 const FATAL_WORKER_ERROR_RE=/Wrong enrolled operator|Wrong enrolled verifier|Reviewed problem |Reviewed open research deployment required|Wrong native chain|Malformed evidence index|Malformed PR queue|Malformed comment queue|Repository enrollment required|configuration.*mismatch|differs from the reviewed|cold upgrader|live upgrader|refresh tools to the pinned protocol commit|untracked files in trusted protocol checkout|Pinned Lean image ID required|Pinned TRUSTED_RATCHET_IMAGE required|Proof verifier used a different Lean image|Invalid trusted legacy adapter manifest|GitHub PR merge status is missing|Cannot connect to the Docker daemon|No such image|isolated verification did not finish|proof check did not finish/;
 
@@ -752,7 +751,7 @@ export function isSettledClaimFailure({report,error,releaseOnly=false}={}){
  return true;
 }
 
-export async function canSafelyCloseTerminalPr({github,prNumber,decidedHead,decidedCommentId,branch}){
+export async function canSafelyCloseTerminalPr({github,prNumber,decidedHead,decidedCommentId,branch,decidedAtMs=NaN}){
  if(!positiveId(prNumber)||!/^[a-f0-9]{40}$/.test(decidedHead||'')||typeof branch!=='string'||!branch||!positiveId(decidedCommentId)){
   return {ok:false,reason:'missing-args'};
  }
@@ -771,9 +770,8 @@ export async function canSafelyCloseTerminalPr({github,prNumber,decidedHead,deci
   if(!Array.isArray(batch))return {ok:false,reason:'comments-malformed'};
   for(const comment of batch){
    if(!comment||typeof comment!=='object'||!positiveId(comment.id))return {ok:false,reason:'comments-malformed'};
-   if(comment.id>decidedCommentId){
-    const body=typeof comment.body==='string'?comment.body.trimStart():'';
-    if(TERMINAL_CLOSE_COMMAND_RE.test(body))return {ok:false,reason:'newer-claim-or-command'};
+   if(isNewerClaimOrCommandComment(comment,{afterCommentId:decidedCommentId,decidedAtMs})){
+    return {ok:false,reason:'newer-claim-or-command'};
    }
   }
   if(batch.length<100)return {ok:true};
@@ -792,7 +790,7 @@ export async function maybeCloseTerminalPr({github,report,prNumber,decidedHead,d
  if(!isTerminalCandidate)return {closed:false,reason:'not-terminal',failureKind:null};
  const failureKind=report?.failureKind??classifyIntakeFailure(report);
  if(!shouldAutoCloseTerminalFailure(failureKind))return {closed:false,reason:'excluded-failure-kind',failureKind};
- const check=await canSafelyCloseTerminalPr({github,prNumber,decidedHead,decidedCommentId,branch});
+ const check=await canSafelyCloseTerminalPr({github,prNumber,decidedHead,decidedCommentId,branch,decidedAtMs:Date.parse(report?.completedAt??'')});
  if(!check.ok)return {closed:false,reason:check.reason,failureKind};
  try{
   await github.request('/pulls/'+prNumber,{method:'PATCH',body:{state:'closed'}});

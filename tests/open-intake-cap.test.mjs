@@ -8,6 +8,7 @@ import {digest,message} from '../src/security.mjs';
 import {capConfig} from '../src/intake-cap.mjs';
 import {currentResearchHead} from '../github/intake-submission.mjs';
 import {
+ DEFAULT_SWEEP_MAX_PROBES,
  evaluateOpenPrCap,
  hasNewerClaimOrCommand,
  isPostRolloutSubmission,
@@ -15,6 +16,8 @@ import {
  loadIntakeCapProblem,
  MAX_D3_CONTRACT_CHECKS_PER_SWEEP,
  MIN_GRAPHQL_RATE_LIMIT_REMAINING,
+ MIN_REST_RATE_LIMIT_REMAINING,
+ readRestRateLimit,
  runIntakeCapSweep,
  TERMINAL_BACKLOG_MIN_AGE_MS,
 } from '../github/open-intake-cap.mjs';
@@ -1669,4 +1672,236 @@ test('Part D: runIntakeCapSweep closes pre-rollout PR with post-rollout signed c
  assert.doesNotMatch(posts[0].body.body,/reopen/i);
  assert.match(posts[0].body.body,/a signed claim on a closed pull request cannot be reused/);
  assert.deepEqual(github.calls.filter(c=>c.method==='PATCH').map(c=>c.url),['/pulls/2103']);
+});
+
+test('Bug 1 (sweep): terminal backlog flush closes PRs with Open-Mathematics-Process: <C> and pre-verdict Retry, but skips Process: <C+1> or newer Claim',async()=>{
+ const decidedIso=new Date(NOW-TERMINAL_BACKLOG_MIN_AGE_MS-60_000).toISOString();
+ const preVerdictIso=new Date(NOW-TERMINAL_BACKLOG_MIN_AGE_MS-120_000).toISOString();
+ const h1='1'.repeat(40),h2='2'.repeat(40),h3='3'.repeat(40);
+ const openPrs=[
+  {number:2201,id:22010,createdAt:'2026-12-14T08:00:00Z',headSha:h1,authorId:22001,authorLogin:'u1',isDraft:false,isSubmission:true},
+  {number:2202,id:22020,createdAt:'2026-12-14T08:01:00Z',headSha:h2,authorId:22002,authorLogin:'u2',isDraft:false,isSubmission:true},
+  {number:2203,id:22030,createdAt:'2026-12-14T08:02:00Z',headSha:h3,authorId:22003,authorLogin:'u3',isDraft:false,isSubmission:true},
+ ];
+ const indexEntries=[
+  {id:'pr-2201-111111111111-aaaaaaaaaaaa',pr:2201,head:h1,contract:CONTRACT,status:'invalid',failureKind:'proof-invalid',commentId:5000,decidedAt:decidedIso},
+  {id:'pr-2202-222222222222-bbbbbbbbbbbb',pr:2202,head:h2,contract:CONTRACT,status:'invalid',failureKind:'proof-invalid',commentId:5100,decidedAt:decidedIso},
+  {id:'pr-2203-333333333333-cccccccccccc',pr:2203,head:h3,contract:CONTRACT,status:'invalid',failureKind:'proof-invalid',commentId:5200,decidedAt:decidedIso},
+ ];
+ const github=makeMockGitHub({
+  pullsByPr:{
+   2201:makeEventPr({number:2201,headSha:h1}),
+   2202:makeEventPr({number:2202,headSha:h2}),
+   2203:makeEventPr({number:2203,headSha:h3}),
+  },
+  commentsByPr:{
+   // #2201: has Open-Mathematics-Process: 5000 (target <= afterCommentId) and pre-verdict Retry -> SHOULD CLOSE!
+   2201:[
+    {id:5000,body:'Open-Mathematics-Claim: orig',created_at:preVerdictIso},
+    {id:5001,body:'Open-Mathematics-Process: 5000',created_at:preVerdictIso},
+    {id:5002,body:'Open-Mathematics-Retry: 5000 0x'+('a'.repeat(64)),created_at:preVerdictIso},
+   ],
+   // #2202: has Open-Mathematics-Process: 5101 (target > afterCommentId) -> MUST SKIP!
+   2202:[
+    {id:5100,body:'Open-Mathematics-Claim: orig',created_at:preVerdictIso},
+    {id:5105,body:'Open-Mathematics-Process: 5101',created_at:decidedIso},
+   ],
+   // #2203: has newer Open-Mathematics-Claim -> MUST SKIP!
+   2203:[
+    {id:5200,body:'Open-Mathematics-Claim: orig',created_at:preVerdictIso},
+    {id:5205,body:'Open-Mathematics-Claim: newer',created_at:decidedIso},
+   ],
+  },
+ });
+ const res=await runIntakeCapSweep({
+  github,
+  problem,
+  config:capConfig({OPEN_INTAKE_CAP:'enforce'}),
+  listOpenPrs:async()=>({prs:openPrs,truncated:false}),
+  readIndex:async()=>({entries:indexEntries}),
+  now:NOW,
+  log:makeLog(),
+ });
+ assert.deepEqual(res.terminalClosed,[2201]);
+ assert.equal(res.terminalSkippedRace,2);
+ assert.deepEqual(github.calls.filter(c=>c.method==='PATCH').map(c=>c.url),['/pulls/2201']);
+});
+
+test('Bug 2 (sweep): breaks immediately on GITHUB_RATE_LIMIT instead of hammering remaining PRs',async()=>{
+ const openPrs=Array.from({length:6},(_,i)=>({
+  number:2300+i,
+  id:(2300+i)*10,
+  createdAt:`2026-12-14T16:0${i}:00Z`,
+  headSha:String(i+1).padStart(40,'a'),
+  authorId:23001,
+  authorLogin:'spammer',
+  isDraft:false,
+  isSubmission:true,
+ }));
+ let requestCount=0;
+ const github={
+  repository:REPO,
+  async request(url){
+   requestCount++;
+   if(url.startsWith('/pulls/2301/files')){
+    const err=Error('GitHub 403 rate limit');
+    err.code='GITHUB_RATE_LIMIT';
+    throw err;
+   }
+   return [];
+  },
+ };
+ const res=await runIntakeCapSweep({
+  github,
+  problem,
+  config:capConfig({OPEN_INTAKE_CAP:'enforce'}),
+  listOpenPrs:async()=>({prs:openPrs,truncated:false}),
+  readIndex:async()=>({entries:[]}),
+  now:NOW,
+  log:makeLog(),
+ });
+ assert.equal(res.restBudgetStopped,true);
+ assert.equal(res.errors.length,1);
+ assert.equal(res.errors[0].pr,2301);
+ assert.equal(requestCount,1);
+ assert.deepEqual(res.closed,[]);
+});
+
+test('Bug 2 (sweep): skips sweep at startup on low REST quota and stops mid-sweep when coreQuota drops below minRestRemaining',async()=>{
+ assert.equal(MIN_REST_RATE_LIMIT_REMAINING,800);
+ assert.equal(DEFAULT_SWEEP_MAX_PROBES,120);
+
+ // 1) Startup REST rate-limit check via /rate_limit fetcher skips before listing PRs.
+ const ghLowStart={
+  repository:REPO,
+  token:'test-token',
+  fetcher:async()=>({
+   ok:true,
+   async json(){return {resources:{core:{remaining:MIN_REST_RATE_LIMIT_REMAINING-1,limit:5000,reset:1797300000}}};},
+  }),
+ };
+ const rl=await readRestRateLimit(ghLowStart);
+ assert.equal(rl.remaining,MIN_REST_RATE_LIMIT_REMAINING-1);
+ const startRes=await runIntakeCapSweep({
+  github:ghLowStart,
+  problem,
+  config:capConfig({OPEN_INTAKE_CAP:'enforce'}),
+  listOpenPrs:async()=>{throw Error('should not list PRs when REST quota is low');},
+  readIndex:async()=>{throw Error('should not read index when REST quota is low');},
+  now:NOW,
+  log:makeLog(),
+ });
+ assert.equal(startRes.action,'skip-rate-limit');
+ assert.equal(startRes.restRateLimit.remaining,799);
+
+ // 2) Mid-sweep stop when github.coreQuota().remaining drops below minRestRemaining.
+ const openPrs=Array.from({length:5},(_,i)=>({
+  number:2400+i,
+  id:(2400+i)*10,
+  createdAt:`2026-12-14T16:0${i}:00Z`,
+  headSha:String(i+1).padStart(40,'b'),
+  authorId:24001,
+  authorLogin:'u',
+  isDraft:false,
+  isSubmission:true,
+ }));
+ let remaining=805;
+ const baseGh=makeMockGitHub({
+  pullsByPr:Object.fromEntries(openPrs.map(p=>[p.number,makeEventPr({number:p.number,authorId:24001,headSha:p.headSha})])),
+ });
+ const ghMid={
+  repository:REPO,
+  calls:baseGh.calls,
+  coreQuota(){return {remaining,limit:5000,reset:1797300000};},
+  async request(url,opts={}){
+   remaining-=3; // After closing 1 PR (multiple REST calls), remaining drops below 800.
+   return baseGh.request(url,opts);
+  },
+ };
+ const midRes=await runIntakeCapSweep({
+  github:ghMid,
+  problem,
+  config:capConfig({OPEN_INTAKE_CAP:'enforce'}),
+  listOpenPrs:async()=>({prs:openPrs,truncated:false}),
+  readIndex:async()=>({entries:[]}),
+  minRestRemaining:800,
+  now:NOW,
+  log:makeLog(),
+ });
+ assert.equal(midRes.restBudgetStopped,true);
+ assert.deepEqual(midRes.closed,[2401]);
+});
+
+test('Bug 2 (sweep): prioritizes postRolloutInFlight and terminal backlog ahead of preRolloutInFlight and caps pre-rollout probes at maxProbes',async()=>{
+ const cutoffIso='2026-12-14T23:28:30Z';
+ const postNow=Date.parse('2026-12-15T02:00:00Z');
+ const oldTerminalIso=new Date(postNow-TERMINAL_BACKLOG_MIN_AGE_MS-60_000).toISOString();
+ const hPost='a'.repeat(40),hTerm='b'.repeat(40);
+ const prePrs=Array.from({length:4},(_,i)=>({
+  number:2501+i,
+  id:(2501+i)*10,
+  createdAt:`2026-12-14T19:0${i}:00Z`,
+  headSha:String(i+1).padStart(40,'c'),
+  authorId:25001,
+  authorLogin:'bot',
+  isDraft:false,
+  isSubmission:true,
+ }));
+ const postPr={
+  number:2510,
+  id:25100,
+  createdAt:'2026-12-15T00:10:00Z',
+  headSha:hPost,
+  authorId:25001,
+  authorLogin:'bot',
+  isDraft:false,
+  isSubmission:true,
+ };
+ const termPr={
+  number:2520,
+  id:25200,
+  createdAt:'2026-12-14T18:00:00Z',
+  headSha:hTerm,
+  authorId:25002,
+  authorLogin:'other',
+  isDraft:false,
+  isSubmission:true,
+ };
+ const openPrs=[...prePrs,postPr,termPr];
+ const preClaim2502=await makeSignedClaimBody({pr:2502,head:prePrs[1].headSha});
+ const preClaim2503=await makeSignedClaimBody({pr:2503,head:prePrs[2].headSha});
+ const preClaim2504=await makeSignedClaimBody({pr:2504,head:prePrs[3].headSha});
+ const github=makeMockGitHub({
+  pullsByPr:Object.fromEntries(openPrs.map(p=>[p.number,makeEventPr({number:p.number,authorId:p.authorId,headSha:p.headSha,createdAt:p.createdAt})])),
+  commentsByPr:{
+   2502:[{id:9001,body:preClaim2502,created_at:'2026-12-14T19:10:00Z',user:{id:25001}}],
+   2503:[{id:9002,body:preClaim2503,created_at:'2026-12-14T19:11:00Z',user:{id:25001}}],
+   2504:[{id:9003,body:preClaim2504,created_at:'2026-12-14T19:12:00Z',user:{id:25001}}],
+   2510:[],
+   2520:[{id:9020,body:'Open-Mathematics-Claim: orig',created_at:oldTerminalIso}],
+  },
+ });
+ const res=await runIntakeCapSweep({
+  github,
+  problem,
+  config:capConfig({OPEN_INTAKE_CAP:'enforce',OPEN_INTAKE_LOCKOUT_SINCE:cutoffIso}),
+  listOpenPrs:async()=>({prs:openPrs,truncated:false}),
+  readIndex:async()=>({
+   entries:[
+    {id:`pr-2520-${hTerm.slice(0,12)}-aaaaaaaaaaaa`,pr:2520,head:hTerm,contract:CONTRACT,status:'invalid',failureKind:'proof-invalid',commentId:9020,decidedAt:oldTerminalIso},
+   ],
+  }),
+  maxProbes:1,
+  now:postNow,
+  log:makeLog(),
+ });
+ // Stage 1 closes #2510 (post-rollout), Stage 2 closes #2520 (terminal backlog),
+ // Stage 3 probes only 1 pre-rollout PR (#2502 -> grandfathered) and skips #2503 & #2504 by maxProbes=1!
+ assert.deepEqual(res.closed,[2510,2520]);
+ assert.deepEqual(res.terminalClosed,[2520]);
+ assert.equal(res.probedCount,1);
+ assert.equal(res.skippedByProbeLimit,2);
+ assert.equal(res.skippedClaimed,1);
+ // Verify #2503 and #2504 incurred ZERO REST calls.
+ assert.equal(github.calls.some(c=>c.url.includes('/2503')||c.url.includes('/2504')),false);
 });

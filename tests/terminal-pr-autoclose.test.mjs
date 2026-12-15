@@ -4,6 +4,7 @@ import {
  AUTO_CLOSE_FAILURE_KINDS,
  TERMINAL_CLOSE_NOTICE,
  classifyIntakeFailure,
+ isNewerClaimOrCommandComment,
  shouldAutoCloseTerminalFailure,
  formatTerminalBacklogCloseComment,
  formatPausedHeldCloseComment,
@@ -469,4 +470,151 @@ test('recordOpenFailure sets completedAt on settled invalid verdicts and leaves 
   });
   assert.equal(infra.completedAt, undefined, `expected no completedAt for fatal infra error: ${msg}`);
  }
+});
+
+test('isNewerClaimOrCommandComment and terminal auto-close allow Process/pre-verdict Retry for the decided claim while blocking newer/malformed commands', async () => {
+ const decidedAt = '2026-12-14T18:00:00.000Z';
+ const decidedAtMs = Date.parse(decidedAt);
+ const beforeDecided = '2026-12-14T17:55:00.000Z';
+ const afterDecided = '2026-12-14T18:05:00.000Z';
+ const txHash = '0x' + 'a'.repeat(64);
+
+ // 1. Claim C -> Process C (id = C+1): does NOT block close
+ assert.equal(
+  isNewerClaimOrCommandComment(
+   { id: COMMENT_ID + 1, body: `Open-Mathematics-Process: ${COMMENT_ID}` },
+   { afterCommentId: COMMENT_ID, decidedAtMs }
+  ),
+  false
+ );
+ // GraphQL databaseId shape also works
+ assert.equal(
+  isNewerClaimOrCommandComment(
+   { databaseId: COMMENT_ID + 1, body: `Open-Mathematics-Process: ${COMMENT_ID}` },
+   { afterCommentId: COMMENT_ID, decidedAtMs }
+  ),
+  false
+ );
+
+ // 2. Process targeting a newer claim (> C) or malformed Process: blocks close (fails closed)
+ assert.equal(
+  isNewerClaimOrCommandComment(
+   { id: COMMENT_ID + 1, body: `Open-Mathematics-Process: ${COMMENT_ID + 5}` },
+   { afterCommentId: COMMENT_ID, decidedAtMs }
+  ),
+  true
+ );
+ assert.equal(
+  isNewerClaimOrCommandComment(
+   { id: COMMENT_ID + 1, body: 'Open-Mathematics-Process: abc' },
+   { afterCommentId: COMMENT_ID, decidedAtMs }
+  ),
+  true
+ );
+
+ // 3. Claim with id > C: always blocks close
+ assert.equal(
+  isNewerClaimOrCommandComment(
+   { id: COMMENT_ID + 1, body: 'Open-Mathematics-Claim: deadbeef' },
+   { afterCommentId: COMMENT_ID, decidedAtMs }
+  ),
+  true
+ );
+ // Claim with id <= C: does not block
+ assert.equal(
+  isNewerClaimOrCommandComment(
+   { id: COMMENT_ID, body: 'Open-Mathematics-Claim: deadbeef' },
+   { afterCommentId: COMMENT_ID, decidedAtMs }
+  ),
+  false
+ );
+
+ // 4. Retry C <txHash> created BEFORE decidedAtMs: does NOT block close
+ assert.equal(
+  isNewerClaimOrCommandComment(
+   { id: COMMENT_ID + 2, body: `Open-Mathematics-Retry: ${COMMENT_ID} ${txHash}`, created_at: beforeDecided },
+   { afterCommentId: COMMENT_ID, decidedAtMs }
+  ),
+  false
+ );
+ // Retry C <txHash> created AFTER decidedAtMs or with missing decidedAtMs: blocks close
+ assert.equal(
+  isNewerClaimOrCommandComment(
+   { id: COMMENT_ID + 2, body: `Open-Mathematics-Retry: ${COMMENT_ID} ${txHash}`, created_at: afterDecided },
+   { afterCommentId: COMMENT_ID, decidedAtMs }
+  ),
+  true
+ );
+ assert.equal(
+  isNewerClaimOrCommandComment(
+   { id: COMMENT_ID + 2, body: `Open-Mathematics-Retry: ${COMMENT_ID} ${txHash}`, created_at: beforeDecided },
+   { afterCommentId: COMMENT_ID }
+  ),
+  true
+ );
+ // Retry targeting newer claim (> C) even if created before decidedAtMs: blocks close
+ assert.equal(
+  isNewerClaimOrCommandComment(
+   { id: COMMENT_ID + 2, body: `Open-Mathematics-Retry: ${COMMENT_ID + 1} ${txHash}`, created_at: beforeDecided },
+   { afterCommentId: COMMENT_ID, decidedAtMs }
+  ),
+  true
+ );
+
+ // 5. Malformed comment (missing/invalid id): fails closed
+ assert.equal(isNewerClaimOrCommandComment({ body: 'hello' }, { afterCommentId: COMMENT_ID, decidedAtMs }), true);
+ assert.equal(isNewerClaimOrCommandComment(null, { afterCommentId: COMMENT_ID, decidedAtMs }), true);
+
+ // 6. End-to-end: Claim C -> Process C (id = C+1) -> terminal verdict CLOSES the PR
+ const processWakeGh = makeGithub({
+  commentPages: {
+   1: [
+    { id: COMMENT_ID, body: 'Open-Mathematics-Claim: deadbeef', created_at: '2026-12-14T17:50:00.000Z' },
+    { id: COMMENT_ID + 1, body: `Open-Mathematics-Process: ${COMMENT_ID}`, created_at: '2026-12-14T17:51:00.000Z' },
+    { id: COMMENT_ID + 2, body: `Open-Mathematics-Retry: ${COMMENT_ID} ${txHash}`, created_at: beforeDecided },
+   ],
+  },
+ });
+ const safeRes = await canSafelyCloseTerminalPr({
+  github: processWakeGh,
+  prNumber: PR_NUM,
+  decidedHead: HEAD_A,
+  decidedCommentId: COMMENT_ID,
+  branch: BRANCH,
+  decidedAtMs,
+ });
+ assert.deepEqual(safeRes, { ok: true });
+
+ const closeRes = await maybeCloseTerminalPr({
+  github: processWakeGh,
+  report: { status: 'invalid', completedAt: decidedAt, error: 'Proof verifier rejected: type mismatch in Lean proof' },
+  prNumber: PR_NUM,
+  decidedHead: HEAD_A,
+  decidedCommentId: COMMENT_ID,
+  branch: BRANCH,
+  env: { OPEN_INTAKE_CAP: 'enforce' },
+ });
+ assert.deepEqual(closeRes, { closed: true, failureKind: 'proof-invalid' });
+ assert.ok(processWakeGh.calls.some(c => c.method === 'PATCH' && c.endpoint === `/pulls/${PR_NUM}`));
+
+ // 7. End-to-end: Retry created AFTER completedAt blocks close
+ const postVerdictRetryGh = makeGithub({
+  commentPages: {
+   1: [
+    { id: COMMENT_ID, body: 'Open-Mathematics-Claim: deadbeef', created_at: '2026-12-14T17:50:00.000Z' },
+    { id: COMMENT_ID + 2, body: `Open-Mathematics-Retry: ${COMMENT_ID} ${txHash}`, created_at: afterDecided },
+   ],
+  },
+ });
+ const blockedRes = await maybeCloseTerminalPr({
+  github: postVerdictRetryGh,
+  report: { status: 'invalid', completedAt: decidedAt, error: 'Proof verifier rejected: type mismatch in Lean proof' },
+  prNumber: PR_NUM,
+  decidedHead: HEAD_A,
+  decidedCommentId: COMMENT_ID,
+  branch: BRANCH,
+  env: { OPEN_INTAKE_CAP: 'enforce' },
+ });
+ assert.deepEqual(blockedRes, { closed: false, reason: 'newer-claim-or-command', failureKind: 'proof-invalid' });
+ assert.equal(postVerdictRetryGh.calls.some(c => c.method === 'PATCH'), false);
 });
