@@ -117,7 +117,7 @@ test('the gate command lets every non-comment trigger queue without selecting, a
  }finally{fs.rmSync(dir,{recursive:true,force:true});}
 });
 
-test('only covered ordinary claims under quota pressure can stop before selection',()=>{
+test('covered ordinary claims always stop before selection regardless of quota headers',()=>{
  const script=fileURLToPath(new URL('../github/open-select.mjs',import.meta.url));
  const repo='org/track',dir=fs.mkdtempSync(path.join(os.tmpdir(),'open-gate-'));
  try{
@@ -126,19 +126,30 @@ test('only covered ordinary claims under quota pressure can stop before selectio
    console.log(url);
    if(process.env.UNREADABLE)throw Error('offline');
    const headers=process.env.MISSING?{}:{'x-ratelimit-resource':process.env.RESOURCE||'core',
-    'x-ratelimit-limit':'5000','x-ratelimit-remaining':process.env.LEFT||'3000',
+    'x-ratelimit-limit':'5000','x-ratelimit-remaining':process.env.LEFT||'5000',
     'x-ratelimit-reset':String(Math.floor(Date.now()/1000)+(process.env.STALE?-1:process.env.FUTURE?3700:300))};
-   const runs=process.env.EMPTY?[]:[{created_at:new Date().toISOString()}];
+   const status=new URL(url).searchParams.get('status');
+   const runs=process.env.EMPTY?[]:
+    process.env.ONLY_WAITING?(status==='waiting'?[{id:42,created_at:new Date().toISOString()}]:[]):
+    process.env.ONLY_SELF?(status==='pending'?[{id:777,created_at:new Date().toISOString()}]:[]):
+    [{id:42,created_at:new Date().toISOString()}];
    return Response.json({total_count:runs.length,workflow_runs:runs},{headers});
   };`);
   const body=['Open-Mathematics-Claim: '+'a'.repeat(64),'```json','{}','```'].join('\n');
-  for(const [text,extra,reads,covered] of [
-   [body,{},1,true],[body,{LEFT:'0'},1,true],[body,{LEFT:'3001'},1,false],[body,{RESOURCE:'graphql'},1,false],
-   [body,{EMPTY:'1'},1,false],[body,{MISSING:'1'},1,false],[body,{STALE:'1'},1,false],[body,{FUTURE:'1'},1,false],
-   [body,{UNREADABLE:'1'},1,false],[body,{OPEN_GATE_MAX_WAITING:'off'},0,false],
-   [body,{GITHUB_REPOSITORY:'other/track'},0,false],[body,{GITHUB_REF:'refs/heads/research'},0,false],
-   [body.replaceAll('\n','\r\n'),{},0,false],['Open-Mathematics-Claim: stale',{},0,false],
-   ['Open-Mathematics-Process: 5',{},0,false],['Open-Mathematics-Retry: 5 0x'+'b'.repeat(64),{},0,false],
+  const pendingUrl=(n=1)=>`https://api.github.com/repos/org/track/actions/workflows/research.yml/runs?status=pending&per_page=${n}`;
+  const waitingUrl=(n=1)=>`https://api.github.com/repos/org/track/actions/workflows/research.yml/runs?status=waiting&per_page=${n}`;
+  const queuedUrl=(n=1)=>`https://api.github.com/repos/org/track/actions/workflows/research.yml/runs?status=queued&per_page=${n}`;
+  for(const [text,extra,urls,covered] of [
+   [body,{},[pendingUrl()],true],[body,{LEFT:'0'},[pendingUrl()],true],[body,{LEFT:'3001'},[pendingUrl()],true],
+   [body,{LEFT:'5000'},[pendingUrl()],true],[body,{RESOURCE:'graphql'},[pendingUrl()],true],
+   [body,{MISSING:'1'},[pendingUrl()],true],[body,{STALE:'1'},[pendingUrl()],true],[body,{FUTURE:'1'},[pendingUrl()],true],
+   [body,{ONLY_WAITING:'1'},[pendingUrl(),waitingUrl()],true],
+   [body,{ONLY_SELF:'1',GITHUB_RUN_ID:'777'},[pendingUrl(2),waitingUrl(2),queuedUrl(2)],false],
+   [body,{EMPTY:'1'},[pendingUrl(),waitingUrl(),queuedUrl()],false],
+   [body,{UNREADABLE:'1'},[pendingUrl()],false],[body,{OPEN_GATE_MAX_WAITING:'off'},[],false],
+   [body,{GITHUB_REPOSITORY:'other/track'},[],false],[body,{GITHUB_REF:'refs/heads/research'},[],false],
+   [body.replaceAll('\n','\r\n'),{},[],false],['Open-Mathematics-Claim: stale',{},[],false],
+   ['Open-Mathematics-Process: 5',{},[],false],['Open-Mathematics-Retry: 5 0x'+'b'.repeat(64),{},[],false],
   ]){
    fs.writeFileSync(pathEvent,JSON.stringify({action:'created',repository:{full_name:repo},issue:{number:1,pull_request:{}},
     comment:{id:123,body:text}}));
@@ -149,8 +160,7 @@ test('only covered ordinary claims under quota pressure can stop before selectio
      GITHUB_EVENT_PATH:pathEvent,GITHUB_REPOSITORY:repo,GITHUB_TOKEN:'test',OPEN_GATE_MAX_WAITING:'1',...extra}});
    assert.equal(run.status===0,covered,'every other case needs the missing problem checkout');
    assert.equal(fs.readFileSync(output,'utf8'),covered?'work=false\n':'');
-   assert.deepEqual(run.stdout.split('\n').filter(l=>l.startsWith('https:')),reads?
-    ['https://api.github.com/repos/org/track/actions/workflows/research.yml/runs?status=pending&per_page=1']:[]);
+   assert.deepEqual(run.stdout.split('\n').filter(l=>l.startsWith('https:')),urls);
   }
  }finally{fs.rmSync(dir,{recursive:true,force:true});}
 });
@@ -217,19 +227,86 @@ test('the limit comes from a repository variable: empty keeps the default, 0/off
  assert.equal(gateWaitingLimit(' 2 ',4),2);
 });
 
-test('the count is one request for the newest runs that wait on the lock, and never throws',async()=>{
+test('the count queries pending first in one request, falls back to waiting/queued only below limit, excludes currentRunId, and never throws',async()=>{
  const NOW=Date.parse('2026-12-12T12:00:00Z');
- const paths=[];
- const github=answer=>({request:async path=>{paths.push(path);if(answer instanceof Error)throw answer;return answer;}});
- const waiting=(...hoursAgo)=>hoursAgo.map(h=>({created_at:new Date(NOW-h*3_600_000).toISOString()}));
- const count=(answer,limit)=>countWaitingWorkerRuns(github(answer),{limit,now:()=>NOW});
- assert.equal(await count({total_count:37,workflow_runs:waiting(0.1,0.5,1,2)},4),37);
- assert.deepEqual(paths,['/actions/workflows/research.yml/runs?status=pending&per_page=4']);
- assert.equal(await count({total_count:0,workflow_runs:[]},4),0);
- assert.equal(await count({total_count:2,workflow_runs:waiting(1,2)},4),2);
+ const mkRun=(hoursAgo,id)=>({...(id!==undefined?{id}:{}),created_at:new Date(NOW-hoursAgo*3_600_000).toISOString()});
+ const waiting=(...hoursAgo)=>hoursAgo.map(h=>mkRun(h));
+ const byStatus=map=>{
+  const paths=[];
+  return {
+   paths,
+   github:{request:async url=>{
+    paths.push(url);
+    const status=new URL('https://x'+url).searchParams.get('status');
+    const answer=Object.hasOwn(map,status)?map[status]:{total_count:0,workflow_runs:[]};
+    if(answer instanceof Error)throw answer;
+    return answer;
+   }},
+  };
+ };
+ // Pending alone meets limit: single request, returns total_count.
+ {
+  const {paths,github}=byStatus({pending:{total_count:37,workflow_runs:waiting(0.1,0.5,1,2)}});
+  assert.equal(await countWaitingWorkerRuns(github,{limit:4,now:()=>NOW}),37);
+  assert.deepEqual(paths,['/actions/workflows/research.yml/runs?status=pending&per_page=4']);
+ }
+ // Empty across all three statuses.
+ {
+  const {paths,github}=byStatus({});
+  assert.equal(await countWaitingWorkerRuns(github,{limit:4,now:()=>NOW}),0);
+  assert.deepEqual(paths,[
+   '/actions/workflows/research.yml/runs?status=pending&per_page=4',
+   '/actions/workflows/research.yml/runs?status=waiting&per_page=4',
+   '/actions/workflows/research.yml/runs?status=queued&per_page=4',
+  ]);
+ }
+ // Below limit in pending, met in waiting: stops before querying queued.
+ {
+  const {paths,github}=byStatus({
+   pending:{total_count:1,workflow_runs:[mkRun(1,101)]},
+   waiting:{total_count:3,workflow_runs:[mkRun(0.5,102),mkRun(1,103),mkRun(2,104)]},
+   queued:{total_count:5,workflow_runs:[mkRun(0.1,105)]},
+  });
+  assert.equal(await countWaitingWorkerRuns(github,{limit:4,now:()=>NOW}),4);
+  assert.deepEqual(paths,[
+   '/actions/workflows/research.yml/runs?status=pending&per_page=4',
+   '/actions/workflows/research.yml/runs?status=waiting&per_page=4',
+  ]);
+ }
+ // Deduplicates a run that transitions between statuses across calls.
+ {
+  const {github}=byStatus({
+   pending:{total_count:1,workflow_runs:[mkRun(1,101)]},
+   waiting:{total_count:2,workflow_runs:[mkRun(1,101),mkRun(1,102)]},
+   queued:{total_count:1,workflow_runs:[mkRun(1,103)]},
+  });
+  assert.equal(await countWaitingWorkerRuns(github,{limit:4,now:()=>NOW}),3);
+ }
+ // Excludes currentRunId from both workflow_runs and total_count, requesting size+1.
+ {
+  const {paths,github}=byStatus({
+   pending:{total_count:5,workflow_runs:[mkRun(0.1,999),mkRun(0.2,101),mkRun(0.3,102),mkRun(0.4,103),mkRun(0.5,104)]},
+  });
+  assert.equal(await countWaitingWorkerRuns(github,{limit:4,now:()=>NOW,currentRunId:'999'}),4);
+  assert.deepEqual(paths,['/actions/workflows/research.yml/runs?status=pending&per_page=5']);
+ }
+ {
+  const {github}=byStatus({
+   pending:{total_count:1,workflow_runs:[mkRun(0.1,999)]},
+  });
+  assert.equal(await countWaitingWorkerRuns(github,{limit:1,now:()=>NOW,currentRunId:999}),0);
+ }
  // Runs that have waited more than a day are no sign that the queue moves: they do not count.
- assert.equal(await count({total_count:100,workflow_runs:waiting(1,2,25,30)},4),2);
- assert.equal(await count({total_count:100,workflow_runs:waiting(25,26,27,28)},4),0);
- for(const bad of [Error('GitHub 502'),null,{},{total_count:'37'},{total_count:-1},[],{total_count:3}])
-  assert.equal(await count(bad,4),null);
+ {
+  const {github}=byStatus({pending:{total_count:100,workflow_runs:waiting(1,2,25,30)}});
+  assert.equal(await countWaitingWorkerRuns(github,{limit:4,now:()=>NOW}),2);
+ }
+ {
+  const {github}=byStatus({pending:{total_count:100,workflow_runs:waiting(25,26,27,28)}});
+  assert.equal(await countWaitingWorkerRuns(github,{limit:4,now:()=>NOW}),0);
+ }
+ for(const bad of [Error('GitHub 502'),null,{},{total_count:'37'},{total_count:-1},[],{total_count:3}]){
+  const {github}=byStatus({pending:bad});
+  assert.equal(await countWaitingWorkerRuns(github,{limit:4,now:()=>NOW}),null);
+ }
 });
