@@ -664,6 +664,11 @@ def prove_equivalent(ref_code, cand_code, anvil=None, limits=None, *, target_id=
         from ratchet.partition_unpackz import prove_partitioned_outputs
     else:
         prove_partitioned_outputs = None
+    if (target_id == 'leanpcs-gf128-mulfield-coset8-evm' and not shared.sym_hashes
+            and sum(x.ok for x in ref) == sum(x.ok for x in cand) == 1):
+        from .gf2_fold import prove_fold_outputs
+    else:
+        prove_fold_outputs = None
     for r in ref:
         for c in cand:
             mm = mismatch(r, c)
@@ -672,6 +677,10 @@ def prove_equivalent(ref_code, cand_code, anvil=None, limits=None, *, target_id=
                 continue
             if (prove_partitioned_outputs is not None and r.ok and c.ok
                     and prove_partitioned_outputs(r, c)):
+                pairs['bv'] += 1
+                continue
+            if (prove_fold_outputs is not None and r.ok and c.ok
+                    and prove_fold_outputs(r, c, shared.calldata)):
                 pairs['bv'] += 1
                 continue
             paths = axioms + list(r.path) + list(c.path)
