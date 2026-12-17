@@ -12,7 +12,7 @@ import {execFileSync} from 'node:child_process';
 import {privateKeyToAccount} from 'viem/accounts';
 import {abi} from 'genlayer-js';
 import {canonical,digest,message} from '../src/security.mjs';
-import {FULL_LEAN,V7_LIBRARIES,validateFullLeanBundle} from '../src/full-lean.mjs';
+import {FULL_LEAN,PRIOR_V7_LIBRARIES,V7_LIBRARIES,validateFullLeanBundle} from '../src/full-lean.mjs';
 import {sha256,openMigrationHash,validateOpenClaim,openNativeConfiguration} from '../src/open-research.mjs';
 import {verifyFinalizedOutcome} from '../src/studio.mjs';
 import {readOpenClaimComment,requireClaimAuthor,exactOpenReport,eligibleOpenClaim,selectOpenClaim,readOpenRecoveryClaim} from '../github/open-select.mjs';
@@ -558,15 +558,15 @@ test('full Lean evidence binds source, semantic statement, pins and every kernel
  f.problem.policyHash=sha256(json(f.problem.policy));f.claim.policy=f.problem.policyHash;
  const result={...f.result,policy:f.problem.policyHash,toolchain:FULL_LEAN.toolchain,bundle_hash:bundleHash,artifact_hash:bundleHash,proof_hash:sha256(b.source),theorem:`B_${bundleHash}.Contribution.result`,formal_statement:'forall (n : Int), Eq Int n n',canonical_semantics,statement_hash:sha256(canonical_semantics),proposition_hash:sha256('forall (n : Int), Eq Int n n'),legacy_adapters:{},full_kernel:{version:1,lean_commit:FULL_LEAN.leanCommit,mathlib_commit:FULL_LEAN.mathlibCommit,export_hash:hash('a'),baseline_hash:hash('b'),checker_set:['leanchecker','leanchecker-paranoid','lean4lean','nanoda','con-leche','con-ron']}};
  // Exercise both the Actions artifact reader and the contract evidence projection.
- // The byte fixtures come from de68e36 with the same deterministic test signer.
+ // The byte fixtures come from de68e36 (EthLib@7e6e4b91 / PRIOR_V7_LIBRARIES) with the same deterministic test signer.
  for(const version of [6,7]){
-  const policy={...f.problem.policy,version,...(version===7?{libraries:V7_LIBRARIES}:{})};
+  const policy={...f.problem.policy,version,...(version===7?{libraries:PRIOR_V7_LIBRARIES}:{})};
   const policyHash=sha256(json(policy));
   const problem={...f.problem,policy,policyHash,deployment:{...f.problem.deployment,policyHash}};
   const claim={...f.claim,policy:policyHash};
   const candidate=await readOpenClaimComment({comment:await signedComment(claim),problem,commentId:COMMENT});
   const base={...f.attestation.evidence,...result,policy:policyHash,claim_digest:digest(claim),proof:artifactText,
-   ...(version===7?{full_kernel:{...result.full_kernel,libraries:V7_LIBRARIES},export_closure_hash:hash('e'),
+   ...(version===7?{full_kernel:{...result.full_kernel,libraries:PRIOR_V7_LIBRARIES},export_closure_hash:hash('e'),
     dependency_statement_hashes:{},dependency_export_closure_hashes:{}}:{})};
   const historic=await signedAttestation(base,claim);
   const vars=Object.fromEntries(intakeChecks.map(k=>['OPEN_INTAKE_'+k.toUpperCase(),'off']));

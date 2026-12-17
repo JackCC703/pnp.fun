@@ -376,7 +376,7 @@ test('pnp export-ethlib exports clean upstream-ready .lean source + Co-Authored-
  assert.equal(summary.upstream.repository,'ethereum/EthLib');
  assert.equal(summary.upstream.base,'pq');
  assert.equal(summary.upstream.commit,ETHLIB_PQ_UPSTREAM.commit);
- assert.equal(summary.upstream.pin,'EthLib@7e6e4b9152463e04e21d1597bcfcd17cd3ca823c');
+ assert.equal(summary.upstream.pin,'EthLib@102cfcdca98a8fd0979a0ca5d354147007f1ec96');
  assert.equal(summary.upstream.pin_verified,true);
  assert.equal(summary.attribution.wallet,wallet);
  assert.equal(summary.attribution.github,'alice-pq');

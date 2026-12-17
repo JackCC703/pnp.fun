@@ -15,8 +15,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / 'lean'), str(ROOT / 'scripts')]
 from problem_check import sha, stable_json
 from full_lean.bundle import (
-    parse_bundle, load_closure, assemble, theorem, ALLOWED_AXIOMS, MATHLIB_COMMIT, LEGACY_ETHLIB_COMMIT,
-    V7_LIBRARIES, LEGACY_V7_LIBRARIES, V7_MANIFEST_PINS, LEGACY_V7_MANIFEST_PINS, V7_EXTRA_REPO_PINS,
+    parse_bundle, load_closure, assemble, theorem, ALLOWED_AXIOMS, MATHLIB_COMMIT, PRIOR_ETHLIB_COMMIT, LEGACY_ETHLIB_COMMIT,
+    V7_LIBRARIES, PRIOR_V7_LIBRARIES, LEGACY_V7_LIBRARIES, V7_MANIFEST_PINS, PRIOR_V7_MANIFEST_PINS, LEGACY_V7_MANIFEST_PINS,
+    V7_EXTRA_REPO_PINS, PRIOR_V7_EXTRA_REPO_PINS,
     lint_ethlib_source, require_ethlib_contributing, strip_lean_comments_and_strings,
 )
 from full_lean.export import (Export, MAX_EXPORT, MAX_NODES, V7_MAX_EXPORT, V7_MAX_NODES,
@@ -954,14 +955,74 @@ class FullLeanDataTests(unittest.TestCase):
             self.assertNotIn('libraries', res_v6['full_kernel'])
             self.assertNotIn('export_closure_hash', res_v6)
 
-            # Reviewed legacy 4-library v7 policy remains valid while tampered commits still fail closed.
-            legacy_policy = copy.deepcopy(policy)
-            legacy_policy['libraries'] = copy.deepcopy(LEGACY_V7_LIBRARIES)
-            legacy_file = root_dir / 'legacy-v7-policy.json'
-            legacy_file.write_text(json.dumps(legacy_policy, indent=2) + '\n')
-            legacy_args = copy.copy(args); legacy_args.policy = str(legacy_file); legacy_args.policy_hash = sha(legacy_file.read_bytes())
-            _, parsed_legacy = verifier.policy_input(legacy_args)
-            self.assertEqual(parsed_legacy['libraries'], LEGACY_V7_LIBRARIES)
+            # Reviewed prior Dec 7 8-library (EthLib@7e6e4b91) and legacy 4-library (EthLib@212d502f)
+            # v7 policies remain valid while tampered commits still fail closed.
+            for expected_libs, fname in ((PRIOR_V7_LIBRARIES, 'prior-v7-policy.json'), (LEGACY_V7_LIBRARIES, 'legacy-v7-policy.json')):
+                alt_policy = copy.deepcopy(policy)
+                alt_policy['libraries'] = copy.deepcopy(expected_libs)
+                alt_file = root_dir / fname
+                alt_file.write_text(json.dumps(alt_policy, indent=2) + '\n')
+                alt_args = copy.copy(args); alt_args.policy = str(alt_file); alt_args.policy_hash = sha(alt_file.read_bytes())
+                _, parsed_alt = verifier.policy_input(alt_args)
+                self.assertEqual(parsed_alt['libraries'], expected_libs)
+
+            # Prior Dec 7 8-library tracks (EthLib@7e6e4b91 / leanVM@b813e679) verify against
+            # PRIOR_V7_MANIFEST_PINS / PRIOR_V7_EXTRA_REPO_PINS without requiring leansphincs.
+            prior_file = root_dir / 'prior-v7-policy.json'
+            prior_args = copy.copy(args)
+            prior_args.policy = str(prior_file)
+            prior_args.policy_hash = sha(prior_file.read_bytes())
+            prior_args.syntax_only = False
+            prior_baseline_cmds = []
+            orig_export, orig_run, orig_env = verifier.export_candidate, verifier.run_container, os.environ.get('TRUSTED_LEAN_IMAGE')
+            os.environ['TRUSTED_LEAN_IMAGE'] = pinned_image
+            try:
+                def fake_prior_export(items, image, stage_dir, deadline, maximum=None, policy_version=6, check_kernels=True):
+                    stage_dir.mkdir(parents=True, exist_ok=True)
+                    out = stage_dir / 'proof.ndjson'; out.write_bytes(b'{"meta":{}}\n')
+                    src, imps = assemble(items, policy_version=policy_version)
+                    return out, src, imps
+                def fake_prior_run(directory, image, command, output, deadline, maximum=verifier.MAX_LOG, writable=False, trusted_code=False, policy_version=6):
+                    if output.name == 'modules.frames':
+                        script = (directory / 'run.sh').read_text()
+                        with open(output, 'wb') as out:
+                            for line in script.splitlines():
+                                if line.startswith('emit '):
+                                    data = b'{"meta":{}}\n' if line.split()[1].endswith('.ndjson') else b'olean'
+                                    out.write(line.split()[1].encode() + b' ' + str(len(data)).encode() + b'\n' + data)
+                    elif output.name == 'baseline.ndjson':
+                        prior_baseline_cmds.append(command[-1])
+                        output.write_bytes(b'{}')
+                    elif output.name == 'audit.json':
+                        output.write_text(json.dumps({
+                            'formal_statement': 'theorem : True',
+                            'statement_hash': '1' * 64,
+                            'definition_closure_hash': '2' * 64,
+                            'canonical_semantics': {'version': 1, 'type': '3' * 64, 'definitions': [], 'levelParams': []},
+                            'axioms': [],
+                            'proof_body_uses': ['dep-0'],
+                            'declaration_axioms': {},
+                            'export_closure_hash': '4' * 64,
+                            'dependency_statement_hashes': {'dep-0': '5' * 64},
+                            'dependency_export_closure_hashes': {'dep-0': '6' * 64},
+                        }))
+                verifier.export_candidate = fake_prior_export
+                verifier.run_container = fake_prior_run
+                prior_res = verifier.verify(prior_args)
+            finally:
+                verifier.export_candidate = orig_export
+                verifier.run_container = orig_run
+                if orig_env is None: os.environ.pop('TRUSTED_LEAN_IMAGE', None)
+                else: os.environ['TRUSTED_LEAN_IMAGE'] = orig_env
+            self.assertEqual(prior_res['full_kernel']['libraries'], PRIOR_V7_LIBRARIES)
+            self.assertEqual(len(prior_baseline_cmds), 1)
+            self.assertIn(PRIOR_ETHLIB_COMMIT, prior_baseline_cmds[0])
+            self.assertNotIn(verifier.ETHLIB_COMMIT, prior_baseline_cmds[0])
+            self.assertNotIn('leansphincs', prior_baseline_cmds[0])
+            for pkg, rev in PRIOR_V7_MANIFEST_PINS:
+                self.assertIn(f'.lake/packages/{pkg} rev-parse HEAD)" = {rev}', prior_baseline_cmds[0])
+            for repo_dir, rev in PRIOR_V7_EXTRA_REPO_PINS:
+                self.assertIn(f'git -C {repo_dir} rev-parse HEAD)" = {rev}', prior_baseline_cmds[0])
 
     def test_no_self_defs_in_statement_rejects_candidate_type_defs_and_allows_proof_helpers_and_deps(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -1697,7 +1758,11 @@ class FullLeanV7DockerTests(unittest.TestCase):
             text=True,
         ).strip()
         cls.is_legacy = (ethlib_head == LEGACY_ETHLIB_COMMIT)
-        cls.libraries = LEGACY_V7_LIBRARIES if cls.is_legacy else V7_LIBRARIES
+        cls.libraries = (
+            LEGACY_V7_LIBRARIES if cls.is_legacy
+            else PRIOR_V7_LIBRARIES if ethlib_head == PRIOR_ETHLIB_COMMIT
+            else V7_LIBRARIES
+        )
         cls.xmss_import = 'EthLib.Cryptography.Xmss.Constants' if cls.is_legacy else 'EthLib.Cryptography.Xmss.Types'
         cls.xmss_prop = (
             'EthLib.Cryptography.Xmss.Constants.LOG_LIFETIME = 32'
