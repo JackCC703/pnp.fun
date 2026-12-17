@@ -13,7 +13,7 @@ from full_lean.legacy_adapters import compilation_bundle
 MODULE = re.compile(r'Mathlib(?:\.[A-Za-z][A-Za-z0-9_]*)+')
 V6_PREFIXES = ('Mathlib',)
 V7_PREFIXES = (
-    'Mathlib', 'EthLib', 'VCVio', 'QuantumFoundations', 'PolyFun',
+    'Mathlib', 'EthLib', 'VCVio', 'ArkLib', 'QuantumFoundations', 'PolyFun',
     'CompPoly', 'FastFields', 'Statement', 'Common', 'LeanXmss', 'XmssSecurity',
     'Sphincs', 'FORS', 'LeanDa', 'PqDas', 'LeanVM', 'OptimalOTS', 'RiscvZkvm',
     'PnpTrunk',
@@ -101,6 +101,25 @@ V7_EXTRA_REPO_PINS = (
     ('/opt/leanvm', LEANVM_COMMIT),
     ('/opt/ots-golf', OPTIMAL_OTS_COMMIT),
     ('/opt/riscv-zkvm', RISCV_ZKVM_COMMIT),
+)
+# Dedicated pq-theory Wave 2 baseline: ArkLib@08dd9464aa25 + VCVio@27feb655 + #1547@60ceac56.
+ARKLIB_COMMIT = '08dd9464aa25b80202f3877103676d59f24aa013'
+PQ_THEORY_VCVIO_COMMIT = '27feb655b193341c6405d05ec4b0028284b44779'
+PQ_THEORY_VCVIO_PR1547_COMMIT = '60ceac56e0d3e113d52c9f7182ab42102f337bf6'
+PQ_THEORY_POLYFUN_COMMIT = 'ecbda703308f84f08f5c3532abe8d136f025a652'
+PQ_THEORY_COMPPOLY_COMMIT = 'ab99722d732540d50314d07589c202266ed0b845'
+PQ_THEORY_V7_LIBRARIES = [
+    {'prefix': 'ArkLib', 'repository': 'Verified-zkEVM/ArkLib', 'commit': ARKLIB_COMMIT},
+    {'prefix': 'VCVio', 'repository': 'Verified-zkEVM/VCVio', 'commit': PQ_THEORY_VCVIO_COMMIT},
+    {'prefix': 'QuantumFoundations', 'repository': 'lean-crypto-foundations/QuantumFoundations', 'commit': QUANTUM_FOUNDATIONS_COMMIT},
+    {'prefix': 'PolyFun', 'repository': 'Verified-zkEVM/PolyFun', 'commit': PQ_THEORY_POLYFUN_COMMIT},
+    {'prefix': 'CompPoly', 'repository': 'Verified-zkEVM/CompPoly', 'commit': PQ_THEORY_COMPPOLY_COMMIT},
+]
+PQ_THEORY_V7_MANIFEST_PINS = (
+    ('mathlib', MATHLIB_COMMIT),
+    ('QuantumFoundations', QUANTUM_FOUNDATIONS_COMMIT),
+    ('PolyFun', PQ_THEORY_POLYFUN_COMMIT),
+    ('CompPoly', PQ_THEORY_COMPPOLY_COMMIT),
 )
 ALLOWED_AXIOMS = ['propext', 'Classical.choice', 'Quot.sound']
 

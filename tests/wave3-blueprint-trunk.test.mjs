@@ -79,6 +79,7 @@ test('seeded Wave 3 Blueprint DAG manifests validate and compute multi-layer par
     'Mathlib.',
     'EthLib.',
     'VCVio.',
+    'ArkLib.',
     'QuantumFoundations.',
     'PolyFun.',
     'CompPoly.',
