@@ -971,7 +971,11 @@ h3 > .track-new { vertical-align: .22em; margin-left: .2rem; }
 .size-row b { font-weight: 500; color: var(--cream); font-variant-numeric: tabular-nums; }
 .size-figure svg { display: block; width: 100%; height: auto; margin-bottom: 1.05rem; }
 .size-figure .bytes-now { color: var(--cream); }
-.size-figure .bytes-hash { color: var(--gold); margin-bottom: .75rem; }
+.size-figure .bytes-hash-box { margin-bottom: .75rem; }
+.size-figure .bytes-hash { color: var(--gold); margin-bottom: .45rem; }
+.size-figure .bytes-ethpq { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; font-size: .8125rem; line-height: 1.3; color: var(--muted); }
+.size-figure .bytes-ethpq-val { order: 2; font-weight: 500; color: var(--cream); font-variant-numeric: tabular-nums; }
+.size-figure .bytes-ethpq-tag { order: 1; }
 .size-figure figcaption { font-size: .8125rem; line-height: 1.45; color: var(--muted); }
 .size-figure a { color: inherit; text-decoration-color: currentColor; text-underline-offset: 3px; }
 .size-figure a:hover { color: var(--cream); }
@@ -2855,21 +2859,27 @@ h3 > .track-new { vertical-align: .22em; margin-left: .2rem; }
 @media (prefers-reduced-motion: reduce) { .theme-ethpq .map-arcs path { transition: none; } .theme-ethpq .map-arcs path.flow { animation: none; } }
 
 /* The argument, as drawn in Figma (frame Argument). The two signatures are squares whose areas are
-   in proportion: 65 bytes to 3,704, so the sides are 1 to 7.55. The build still writes the rows of
-   dots; here each drawing's own box is the square and its dots are hidden, and so is the caption,
-   which describes the dots. */
+   in proportion: 65 bytes to 3,704 (sides 1 to 7.55), with ethpq's checked 3,096-byte PORS+FP
+   construction nested bottom-left inside the 3,704-byte square (side sqrt(3096/3704) ≈ 91.43%) so
+   the shaved-off −16% L-shaped margin is visible. The build still writes the rows of dots for the
+   fallback view; here each drawing's own box is the square and its dots are hidden. */
 .theme-ethpq .initiative-page .initiative-why > h2 { font-size: clamp(2.4rem,3.9vw,4rem); line-height: .96; letter-spacing: -.02em; text-wrap: balance; }
 .theme-ethpq .size-figure { --big: clamp(9rem,16.4vw,18.9rem); display: grid; grid-template-columns: auto auto; justify-content: start; align-items: end; gap: .75rem clamp(1.25rem,2.1vw,2.5rem); max-width: none; margin: clamp(1.75rem,4vw,2.5rem) 0 0; }
 .theme-ethpq .size-figure svg { grid-row: 1; margin: 0; }
 .theme-ethpq .size-figure svg > * { display: none; }
 .theme-ethpq .size-figure .bytes-now { grid-column: 1; width: calc(var(--big) * .1325); height: calc(var(--big) * .1325); background: var(--p-ink); }
-.theme-ethpq .size-figure .bytes-hash { grid-column: 2; width: var(--big); height: var(--big); background: var(--p-blue); }
+.theme-ethpq .size-figure .bytes-hash-box { grid-column: 2; grid-row: 1; position: relative; width: var(--big); height: var(--big); margin: 0; background: var(--p-blue); overflow: hidden; }
+.theme-ethpq .size-figure .bytes-hash { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; background: none; }
+.theme-ethpq .size-figure .bytes-ethpq { position: absolute; left: 0; bottom: 0; box-sizing: border-box; width: var(--ethpq-side, 91.43%); height: var(--ethpq-side, 91.43%); display: flex; flex-direction: column; justify-content: flex-end; align-items: flex-start; gap: .2rem; padding: clamp(.55rem, 1vw, .95rem); background: rgba(236, 230, 216, .18); border-top: 1.5px dashed rgba(22, 21, 19, .55); border-right: 1.5px dashed rgba(22, 21, 19, .55); border-top-right-radius: calc(var(--corner, 12px) * .5); color: var(--p-ink); }
+.theme-ethpq .size-figure .bytes-ethpq-val { order: 0; font: 700 clamp(.95rem, 1.35vw, 1.35rem)/1.05 var(--ts-num, var(--label)); letter-spacing: -.015em; color: var(--p-ink); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.theme-ethpq .size-figure .bytes-ethpq-tag { order: 0; font: 600 clamp(.6875rem, .85vw, .8125rem)/1.2 var(--ts-label, var(--label)); letter-spacing: .04em; color: rgba(22, 21, 19, .82); white-space: nowrap; }
 .theme-ethpq .size-figure .size-row { grid-row: 2; display: flex; flex-direction: column-reverse; align-items: flex-start; align-self: start; gap: .75rem; margin: 0; color: var(--p-ink); }
 .theme-ethpq .size-figure .size-row:nth-of-type(1) { grid-column: 1; }
 .theme-ethpq .size-figure .size-row:nth-of-type(2) { grid-column: 2; }
 .theme-ethpq .size-figure .size-row b { font: 700 clamp(1.6rem,2.2vw,2.5rem)/1 var(--label); letter-spacing: -.02em; white-space: nowrap; color: var(--p-ink); }
 .theme-ethpq .size-figure .size-row span { font: 500 .8125rem/1.5 var(--label); letter-spacing: .08em; text-transform: uppercase; white-space: nowrap; }
-.theme-ethpq .size-figure figcaption { display: none; }
+.theme-ethpq .size-figure figcaption { grid-column: 1 / -1; grid-row: 3; width: 0; min-width: 100%; margin-top: .25rem; font: 400 .8125rem/1.45 var(--ts-sans, var(--serif)); color: var(--quiet); text-wrap: pretty; }
+.theme-ethpq .size-figure figcaption a { color: var(--p-cream); }
 @media (min-width: 900px) { .theme-ethpq .size-figure { margin-top: 0; justify-content: end; } }
 .theme-ethpq .why-points { display: grid; gap: 0 1.5rem; max-width: none; margin-top: clamp(2rem,5vw,3rem); }
 .theme-ethpq .why-points > li { display: block; padding: 1.5rem 0; border-top: 2px solid var(--p-ink); }
@@ -3086,7 +3096,7 @@ h3 > .track-new { vertical-align: .22em; margin-left: .2rem; }
 .theme-ethpq .initiative-agent .agent-card, .theme-ethpq .agent-card .open-in-app, .theme-ethpq .agent-card select, .theme-ethpq .agent-card pre, .theme-ethpq .agent-card textarea,
 .theme-ethpq aside.initiative-leaders, .theme-ethpq .initiative-next .next-label, .theme-ethpq .helps-counts a,
 .theme-ethpq .map-play, .theme-ethpq .map-all, .theme-ethpq .map-view,
-.theme-ethpq .size-figure .bytes-hash { border-radius: var(--corner); }
+.theme-ethpq .size-figure .bytes-hash-box { border-radius: var(--corner); }
 .theme-ethpq .size-figure .bytes-now { border-radius: calc(var(--corner) * .1325); }
 .theme-ethpq :is(.initiative-page + footer, .ethpq-foot) { border-radius: var(--corner) var(--corner) 0 0; }
 .theme-ethpq .initiative-map .map-label rect { rx: var(--corner); }
@@ -3098,7 +3108,7 @@ h3 > .track-new { vertical-align: .22em; margin-left: .2rem; }
    Browsers without scroll timelines, and readers who ask for less motion, get the finished page. */
 @media (prefers-reduced-motion: no-preference) {
   @supports (animation-timeline: view()) {
-    .theme-ethpq .size-figure .bytes-hash { transform-origin: 0 100%; animation: pq-grow linear both; animation-timeline: view(); animation-range: entry 0% cover 42%; }
+    .theme-ethpq .size-figure .bytes-hash-box { transform-origin: 0 100%; animation: pq-grow linear both; animation-timeline: view(); animation-range: entry 0% cover 42%; }
     .theme-ethpq :is(.initiative-page + footer, .ethpq-foot) { animation: pq-foot linear both; animation-timeline: view(); animation-range: entry 0% entry 100%; }
     .theme-ethpq .initiative-page > .motto-band::before { bottom: -16rem; }
     .theme-ethpq .foot-mark { overflow: clip; }
