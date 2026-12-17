@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { sha256, stringToBytes } from 'viem';
 import { busyRead, studioRead } from './studio-overload.mjs';
 import { boundedJSON } from '../src/bounded-json.mjs';
 
@@ -8,7 +8,7 @@ const hashPattern = /^0x[0-9a-f]{64}$/i;
 const pageBytes = 32 * 1024 * 1024;
 const maxScanCalldataBytes = 512 * 1024 * 1024;
 const calldataFingerprint = value => typeof value === 'string'
-  ? `s:${value.length}:${createHash('sha256').update(value).digest('hex')}`
+  ? `s:${value.length}:${sha256(stringToBytes(value)).slice(2)}`
   : value;
 
 // These filters intersect an exact address with the other full address. Studio's
