@@ -1,4 +1,12 @@
 import {activityMarkup, collectInitiativeActivity, publishedActivity} from './initiative-activity.mjs';
+import {
+  ETHLIB_SOUNDNESS_RAW,
+  LEANVM_LIMITATIONS_RAW,
+  bughuntSurfaceInnerMarkup,
+  normalizeUpstreamSurface,
+  parseEthlibSoundness,
+  parseLeanVmLimitations,
+} from './upstream-surface.mjs';
 
 // Whether a reading taken at `checkedAt` may replace the one on screen, dated `shownAt`.
 export const supersedes = (checkedAt, shownAt) => {
@@ -7,8 +15,47 @@ export const supersedes = (checkedAt, shownAt) => {
 };
 import {siteUrl, siteLinks} from './initiative-origin.mjs';
 
+async function hydrateBughuntSurface() {
+  const figure = document.querySelector('[data-bughunt-surface]');
+  if (!figure) return;
+  let current = normalizeUpstreamSurface({
+    checkedAt: figure.dataset.checkedAt,
+    ethlib: {fork: 'pq', touched: Number(figure.dataset.touched), characterized: Number(figure.dataset.characterized)},
+    leanvm: {commits7d: Number(figure.dataset.commits7d), openLimitations: Number(figure.dataset.limitations)},
+  });
+  const apply = next => {
+    current = normalizeUpstreamSurface(next, current);
+    figure.dataset.checkedAt = current.checkedAt;
+    figure.dataset.touched = String(current.ethlib.touched);
+    figure.dataset.characterized = String(current.ethlib.characterized);
+    figure.dataset.commits7d = String(current.leanvm.commits7d);
+    figure.dataset.limitations = String(current.leanvm.openLimitations);
+    figure.innerHTML = bughuntSurfaceInnerMarkup(current);
+  };
+  const fetchText = url => fetch(url).then(r => (r.ok ? r.text() : null)).catch(() => null);
+  const fetchJson = url => fetch(url).then(r => (r.ok ? r.json() : null)).catch(() => null);
+  const [publishedSurface, soundnessMd, limitationsMd] = await Promise.all([
+    fetchJson(siteUrl('/ethereum-pq/upstream-surface.json')),
+    fetchText(ETHLIB_SOUNDNESS_RAW),
+    fetchText(LEANVM_LIMITATIONS_RAW),
+  ]);
+  if (publishedSurface && supersedes(publishedSurface.checkedAt, current.checkedAt)) {
+    apply(publishedSurface);
+  }
+  const ethlib = parseEthlibSoundness(soundnessMd);
+  const openLimitations = parseLeanVmLimitations(limitationsMd);
+  if (ethlib || openLimitations !== null) {
+    apply({
+      checkedAt: new Date().toISOString(),
+      ethlib: ethlib ?? current.ethlib,
+      leanvm: {...current.leanvm, ...(openLimitations !== null ? {openLimitations} : {})},
+    });
+  }
+}
+
 export function followInitiativeActivity(readers) {
   const panel = document.querySelector('[data-initiative-activity]');
+  void hydrateBughuntSurface();
   if (!panel) return;
   let previous, running = false, inView = false, lastAttempt = 0;
   // The page, the published file and the ledger are read at different moments and cached apart, so

@@ -1,6 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {
+  DEFAULT_UPSTREAM_SURFACE,
+  ETHLIB_SOUNDNESS_RAW,
+  LEANVM_LIMITATIONS_RAW,
+  normalizeUpstreamSurface,
+  parseEthlibSoundness,
+  parseLeanVmLimitations,
+} from '../public/open/upstream-surface.mjs';
 
 export const AUTHOR = 'MuncleUscles';
 
@@ -231,6 +239,70 @@ export function countChangedUpstream(goalsData) {
   return settledChanged + portedChanged;
 }
 
+export async function fetchUpstreamSurface({
+  token = '',
+  fetchImpl = globalThis.fetch,
+  fallback = DEFAULT_UPSTREAM_SURFACE,
+  now = new Date(),
+  maxCommitPages = 3,
+  timeoutMs = 15000,
+} = {}) {
+  const base = normalizeUpstreamSurface(fallback);
+  const warnings = [];
+  let ethlib = {...base.ethlib};
+  let leanvm = {...base.leanvm};
+  let updated = false;
+
+  try {
+    const res = await fetchImpl(ETHLIB_SOUNDNESS_RAW, {signal: AbortSignal.timeout(timeoutMs)});
+    if (res.ok) {
+      const parsed = parseEthlibSoundness(await res.text());
+      if (parsed) { ethlib = parsed; updated = true; }
+      else warnings.push('sync-upstreams: could not parse pq row in EthLib SOUNDNESS.md');
+    } else {
+      warnings.push(`sync-upstreams: EthLib SOUNDNESS.md HTTP ${res.status}`);
+    }
+  } catch (error) {
+    warnings.push(`sync-upstreams: EthLib SOUNDNESS.md fetch failed (${error?.message ?? String(error)})`);
+  }
+
+  try {
+    const res = await fetchImpl(LEANVM_LIMITATIONS_RAW, {signal: AbortSignal.timeout(timeoutMs)});
+    if (res.ok) {
+      const openLimitations = parseLeanVmLimitations(await res.text());
+      if (openLimitations !== null) { leanvm.openLimitations = openLimitations; updated = true; }
+      else warnings.push('sync-upstreams: could not parse open limitations in leanVM formal/LIMITATIONS.md');
+    } else {
+      warnings.push(`sync-upstreams: leanVM LIMITATIONS.md HTTP ${res.status}`);
+    }
+  } catch (error) {
+    warnings.push(`sync-upstreams: leanVM LIMITATIONS.md fetch failed (${error?.message ?? String(error)})`);
+  }
+
+  try {
+    const headers = githubHeaders(token);
+    const since = new Date(now.getTime() - 7 * 86400 * 1000).toISOString();
+    let total = 0;
+    for (let page = 1; page <= maxCommitPages; page++) {
+      const url = `https://api.github.com/repos/leanEthereum/leanVM/commits?sha=main&since=${encodeURIComponent(since)}&per_page=100&page=${page}`;
+      const items = await fetchJson(url, {fetchImpl, headers, timeoutMs});
+      if (!Array.isArray(items)) break;
+      total += items.length;
+      if (items.length < 100) break;
+    }
+    leanvm.commits7d = total;
+    updated = true;
+  } catch (error) {
+    warnings.push(`sync-upstreams: leanVM 7d commit count fetch failed (${error?.message ?? String(error)})`);
+  }
+
+  return {
+    upstreamSurface: normalizeUpstreamSurface({checkedAt: now.toISOString(), ethlib, leanvm}, base),
+    updated,
+    warnings,
+  };
+}
+
 export async function syncUpstreams({
   goalsPath = DEFAULT_GOALS_PATH,
   dryRun = false,
@@ -239,6 +311,7 @@ export async function syncUpstreams({
   repos = UPSTREAM_REPOS,
   author = AUTHOR,
   logger = console,
+  includeSurface = true,
 } = {}) {
   const raw = fs.readFileSync(goalsPath, 'utf8');
   const goalsData = JSON.parse(raw);
@@ -259,7 +332,28 @@ export async function syncUpstreams({
   }
 
   const {data, promoted, added} = applyUpstreamPrs(goalsData, allPrs);
-  const changed = promoted > 0 || added > 0;
+  let surfaceChanged = false;
+  if (includeSurface) {
+    const surfaceResult = await fetchUpstreamSurface({
+      token,
+      fetchImpl,
+      fallback: goalsData.upstreamSurface ?? DEFAULT_UPSTREAM_SURFACE,
+    });
+    for (const msg of surfaceResult.warnings) {
+      warnings.push(msg);
+      logger?.warn?.(msg);
+    }
+    if (surfaceResult.updated) {
+      const prev = goalsData.upstreamSurface;
+      const next = surfaceResult.upstreamSurface;
+      if (!prev || JSON.stringify({...prev, checkedAt: ''}) !== JSON.stringify({...next, checkedAt: ''})) {
+        surfaceChanged = true;
+      }
+      data.upstreamSurface = next;
+    }
+  }
+
+  const changed = promoted > 0 || added > 0 || surfaceChanged;
   if (changed && !dryRun) {
     fs.writeFileSync(goalsPath, JSON.stringify(data, null, 2) + '\n');
   }
@@ -270,6 +364,7 @@ export async function syncUpstreams({
     changed,
     warnings,
     totalChangedUpstream: countChangedUpstream(data),
+    upstreamSurface: data.upstreamSurface ?? null,
   };
 }
 
