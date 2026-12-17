@@ -332,8 +332,14 @@
       "id": "verified-ethereum",
       "name": "Protocol Soundness",
       "readme": "https://github.com/MuncleUscles/verified-ethereum#readme",
-      "openDirections": 0,
+      "openDirections": 1,
       "goals": [
+        {
+          "id": "GoalLeanVM_BugHuntAndLimitations",
+          "tier": "Frontier",
+          "state": "open",
+          "plain": "leanVM@1dc25498 (160-bit + One-Prover) Spec/Rust Bug-Hunting (#1) and formal/LIMITATIONS.md Closures & EIP-8288 Aggregation Theorems (#2): generalize seed exemplars (leanVM#1013 StatementDigestBinds under-bound public statement; #1185 FFI slice length & child-count bounds; #1194 linked-ELF wrapper verification boundary; #1203 zkdsl_compiler jump-table scoping; #1187 machine-code return contracts / RetOutside) across (1) Rust crates/ vs. Lean formal/Spec/ & Security/Theorems.lean mismatches (per formal/LIMITATIONS.md, Rust prover/verifier/signers are tested rather than proved equal, and leanXMSS/leanSPHINCS keygen & signers + LeanDA encoding/cell openings lack Lean specs), (2) Dec 14–17 overhaul code (one-prover #1210, recursive guest child-proof loop & WHIR query openings #1207, 160-bit params #1182, expanded SPHINCS secret key #1208, two-bus GKR #1214, in-place L0 gathered NTT #1216, capacity limits 16 children / 2^16 claims / 2048 XMSS / 512 SPHINCS, FFI/bindings #1185/#1217), and (3) Spec/ / Security/Theorems.lean / Bridge/ statement & soundness gaps + EIP-8288 / EIP-8504 aggregation edge cases; or close formal/LIMITATIONS.md items and recursive aggregation / EIP-8288 conformance theorems over Spec/Security/Bridge types. Gate: concrete runnable Lean counterexample or spec-vs-Rust mismatch witness at a real top-level verifier/prover/signer/statement entrypoint on valid parameters (no stripped internal helper preconditions, no vacuous collision disjuncts, no toy re-encodings); check leanEthereum/leanVM/pulls and issues first; submit strictly via MuncleUscles/verified-ethereum PRs — NEVER open issues or PRs directly on leanEthereum/leanVM."
+        },
         {
           "id": "GoalS1",
           "tier": "Warm-up",

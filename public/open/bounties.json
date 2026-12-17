@@ -1335,9 +1335,9 @@
         },
         {
           "id": "IV-D",
-          "title": "leanVM LeanVmGuest.lean statementPreimage <-> EIP-8288 dependencies(block) Conformance",
-          "shortTitle": "Agreement between the leanVM guest and EIP-8288",
-          "shortLine": "Both define what an aggregated block proof commits to. If they drift apart, a proof could attest to the wrong signatures.",
+          "title": "leanVM@1dc25498 (160-bit + One-Prover) Repo-Wide Bug-Hunting, formal/LIMITATIONS.md Closures & EIP-8288 Aggregation Conformance (leanEthereum/leanVM)",
+          "shortTitle": "leanVM bug-hunting and LIMITATIONS.md closures",
+          "shortLine": "#1: sweep leanVM#1013/#1185/#1194/#1203/#1187 across crates/ vs. Spec/ and Dec 14–17 overhaul. #2: close LIMITATIONS.md and EIP-8288 via verified-ethereum.",
           "targets": [
             "leanVM",
             "EIP-8288"
@@ -1347,12 +1347,19 @@
             "provers"
           ],
           "priorityRank": 5,
-          "whyItMatters": "leanVM’s guest program and EIP-8288 each define what an aggregated block proof commits to. If the two drift apart, a valid-looking proof could attest to the wrong signatures; this proves they agree.",
+          "whyItMatters": "Per formal/LIMITATIONS.md, leanVM's Rust prover/verifier/signers (crates/) are tested against Lean (formal/Spec/, Security/Theorems.lean) rather than proved equal, and leanXMSS/leanSPHINCS signers + LeanDA lack Lean specs. The Dec 14–17 160-bit + one-prover overhaul (#1210, #1207, #1182, #1208, #1214, #1216, #1185, #1217) and EIP-8288 aggregation hold high-yield targets.",
+          "acceptanceCriteria": [
+            "#1 Bug-Hunting: generalize leanVM#1013 (StatementDigestBinds under-bound statement), #1185 (FFI slice length & child-count bounds), #1194 (linked-ELF wrapper boundary), #1203 (zkdsl_compiler jump-table scoping), and #1187 (machine-code return contracts / RetOutside) across crates/ vs. Spec/Security mismatches, Dec 14–17 overhaul surfaces (#1210 one-prover, #1207 recursive guest child-proof loop & WHIR query openings, #1182 160-bit params, #1208 expanded SPHINCS secret key, #1214 two-bus GKR, #1216 in-place L0 gathered NTT, capacity limits 16 children / 2^16 claims / 2048 XMSS / 512 SPHINCS, FFI/bindings #1185/#1217), and Spec/Security/Bridge + EIP-8288/8504 aggregation gaps.",
+            "#2 Closures & Conformance: prove formal/LIMITATIONS.md closures or recursive aggregation / EIP-8288 conformance theorems over Spec, Security, and Bridge types.",
+            "Strict Gate: submit a concrete runnable Lean counterexample or spec-vs-Rust mismatch witness at a real top-level verifier/prover/signer/statement entrypoint on valid parameters (no stripped internal helper preconditions, no vacuous collision disjuncts, no toy re-encodings); check leanEthereum/leanVM/pulls and issues first to skip open upstream work; submit strictly via MuncleUscles/verified-ethereum PRs — NEVER open issues or PRs directly on leanEthereum/leanVM."
+          ],
           "beneficiaries": [
-            "EF leanVM",
-            "EIP-8288 aggregation",
+            "EF leanVM (crates/, Spec/, Security/, Bridge/)",
+            "EIP-8288 / EIP-8504 aggregation",
             "Execution & consensus clients"
           ],
+          "goalId": "GoalLeanVM_BugHuntAndLimitations",
+          "track": "verified-ethereum",
           "blueprintNodes": [
             "EIPAA.GuestTo8288Bridge"
           ]
