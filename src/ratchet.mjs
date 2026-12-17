@@ -83,11 +83,12 @@ export function policyRatchets(policy){
 }
 
 export function policyEvidenceKinds(policy){
- if(policy?.version!==8)return ['formal','research-note'];
+ const allowNotes=policy?.allowResearchNotes!==false;
+ if(policy?.version!==8)return allowNotes?['formal','research-note']:['formal'];
  const kinds=[];
  if(policy.checker!=='equivalence-ratchet-v1')kinds.push('formal');
  if(policyRatchets(policy).length)kinds.push('ratchet');
- kinds.push('research-note');
+ if(allowNotes)kinds.push('research-note');
  return kinds;
 }
 

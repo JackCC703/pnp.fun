@@ -111,13 +111,17 @@ def policy_input(args):
             'Specify at most one of ethlibLint or ethlib_lint')
     ethlib_keys = ({'ethlibLint'} if has_ethlib_camel
                    else {'ethlib_lint'} if has_ethlib_snake else set())
+    has_allow_notes = version == 7 and 'allowResearchNotes' in policy
+    has_rust_repro = version == 7 and 'researchNoteRequireRustRepro' in policy
+    note_flag_keys = (({'allowResearchNotes'} if has_allow_notes else set())
+                      | ({'researchNoteRequireRustRepro'} if has_rust_repro else set()))
     has_milestones = version == 7 and 'milestones' in policy
     expected_keys = (base_keys | ({'libraries'} if version == 7 else set())
-                     | ({'image'} if has_image else set()) | no_self_keys | ethlib_keys
+                     | ({'image'} if has_image else set()) | no_self_keys | ethlib_keys | note_flag_keys
                      | ({'milestones'} if has_milestones else set()))
     require(type(version) is int and version in (6, 7) and set(policy) == expected_keys,
             'Exact v6 or v7 policy required')
-    for key in no_self_keys | ethlib_keys:
+    for key in no_self_keys | ethlib_keys | note_flag_keys:
         require(type(policy[key]) is bool, f'Boolean {key} policy flag required')
     if has_milestones:
         validate_policy_milestones(policy['milestones'])
