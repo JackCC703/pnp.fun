@@ -20,7 +20,9 @@ Shared symbolic inputs (one `Shared` per theorem, used by both programs):
   * KECCAK256: exact digests for concrete inputs; for symbolic inputs a fresh
     256-bit variable per distinct input, constrained by Ackermann congruence
     axioms (sym/sym and sym/concrete), which is sound and complete for an
-    uninterpreted hash.
+    uninterpreted hash. Once `share_reference()` is called (after the reference
+    run), a candidate input that is provably equal on its path to a reference
+    input reuses that input's variable instead (prove-and-share, see Shared).
 CALLVALUE is the constant 0 (STATICCALL semantics).
 """
 import contextlib
@@ -55,6 +57,12 @@ LIFTED_RLIMIT = 20_000_000
 # Verdicts are bounded by deterministic rlimits; this wall-clock backstop can only
 # turn a run into `unknown` (not judged), never into a pass.
 WALL_BACKSTOP_MS = 60_000
+# Prove-and-share (candidate run only, see Shared._share): rlimit of one equality obligation, total
+# rlimit of all obligations of one exploration of the candidate (a re-exploration starts from the
+# full budget, so its result does not depend on the first), and reference preimages tried per miss.
+SHARE_RLIMIT = 5_000_000
+SHARE_BUDGET = 200_000_000
+SHARE_TRIES = 4
 
 STATIC_GAS = {0x00: 0, 0x01: 3, 0x02: 5, 0x03: 3, 0x04: 5, 0x05: 5, 0x06: 5, 0x07: 5, 0x08: 8, 0x09: 8, 0x0b: 5,
               0x34: 2, 0x35: 3, 0x36: 2, 0x38: 2, 0x50: 2, 0x51: 3, 0x52: 3, 0x53: 3, 0x56: 8, 0x57: 10, 0x58: 2, 0x59: 2, 0x5b: 1, 0x5f: 2,
@@ -339,15 +347,33 @@ class Shared:
         self.sym_index = {}
         self.const_hashes = {}    # (size, bytes) -> digest int
         self.sym_canon = []       # canonical byte forms (ints or terms), parallel to sym_hashes
+        self.sym_keys = []        # canonical keys, parallel to sym_hashes
         self.canon = Canon()
         self.canon_simp = {}
+        # Prove-and-share state (off until share_reference()): reference hash indices by input
+        # size, proven matches by canonical key, the remaining rlimit, and counters for the report.
+        self.reference = None
+        self.share_cache = {}     # key -> [(digest var, path conjuncts the proof used, canon)]
+        self.share_left = SHARE_BUDGET
+        self.share_stats = {'shared': 0, 'reused': 0, 'queries': 0, 'rlimit': 0, 'rlimit_max': 0}
+
+    def share_reference(self):
+        """Let later symbolic KECCAK256 calls (the candidate run) reuse a reference digest
+        variable when their input provably equals that reference input on their path."""
+        self.reference = {}
+        for i, (size, _, _) in enumerate(self.sym_hashes):
+            self.reference.setdefault(size, []).append(i)
 
     def snapshot(self):
-        return list(self.sym_hashes), dict(self.sym_index), dict(self.const_hashes), list(self.sym_canon)
+        return (list(self.sym_hashes), dict(self.sym_index), dict(self.const_hashes), list(self.sym_canon),
+                list(self.sym_keys), {k: list(v) for k, v in self.share_cache.items()}, self.share_left,
+                dict(self.share_stats))
 
     def restore(self, saved):
         self.sym_hashes, self.sym_index, self.const_hashes, self.sym_canon = (list(saved[0]), dict(saved[1]),
                                                                               dict(saved[2]), list(saved[3]))
+        self.sym_keys, self.share_cache = list(saved[4]), {k: list(v) for k, v in saved[5].items()}
+        self.share_left, self.share_stats = saved[6], dict(saved[7])
 
     def canon_byte(self, entry, b):
         """An int or term equal to byte `b` (from memory `entry`) under every assignment, in a
@@ -367,10 +393,14 @@ class Shared:
             hit = self.canon_simp[c.get_id()] = (c, out.as_long() if z3.is_bv_value(out) else out)
         return hit[1]
 
-    def keccak(self, entries, path=None):
-        """Digest of the memory `entries`. With `path` (only from a machine that accessed memory at a
-        multi-valued offset, see execute()), a preimage with no syntactic match may reuse
-        the digest of an earlier preimage that is provably equal on every execution of `path`."""
+    def keccak(self, entries, path=None, share_path=None):
+        """Digest of the memory `entries`: an int for concrete input, else a 256-bit variable. A
+        preimage with no syntactic match may reuse the digest of an earlier preimage that is
+        provably equal on the caller's path:
+          * `share_path` (the path condition so far): prove-and-share against the reference's
+            preimages, only after share_reference() (_share);
+          * `path` (the same, but only from a machine that accessed memory at a multi-valued
+            offset, see execute()): any earlier preimage (equal_on_path), tried second."""
         byts = [byte_term(e) for e in entries]
         if all(isinstance(b, int) for b in byts):
             data = bytes(byts)
@@ -389,6 +419,10 @@ class Shared:
         hit = self.sym_index.get(key)
         if hit is not None:
             return hit
+        if share_path is not None and self.reference is not None:
+            hit = self._share(key, canon, byts, share_path)
+            if hit is not None:
+                return hit
         if path is not None:
             hit = self.equal_on_path(byts, path)
             if hit is not None:
@@ -397,6 +431,7 @@ class Shared:
         terms = tuple(z3.BitVecVal(b, 8) if isinstance(b, int) else b for b in byts)
         self.sym_hashes.append((len(byts), terms, var))
         self.sym_canon.append(tuple(canon))      # also keeps the key's ASTs alive (ids stay unique)
+        self.sym_keys.append(key)
         self.sym_index[key] = var
         return var
 
@@ -439,6 +474,94 @@ class Shared:
         marks = [z3.Bool('hash_match_%d' % i) for i in range(len(diffs))]
         s.add(*[z3.Implies(m, d) for m, d in zip(marks, diffs)])
         return all(s.check(m) == z3.unsat for m in marks)
+
+    # Prove-and-share. A canonical miss in the candidate run is often a preimage that equals a
+    # reference preimage only semantically (a select or keep computed with SHR or MUL) or only on
+    # the candidate's path (a branch on a calldata bit that stores one child directly, or a byte
+    # that the path condition fixes). A fresh digest variable then mismatches every later hash
+    # (the KECCAK256 cascade), and the pair query must re-derive the equality through Ackermann
+    # axioms at the top. Instead, prove the equality here, once, where it is small:
+    #   for a reference preimage R of the same size whose constant canonical bytes agree,
+    #   every 32-byte window where the canonical bytes differ must satisfy
+    #   unsat(relevant(path, cand_w != R_w) + [cand_w != R_w])   (QF_BV, SHARE_RLIMIT);
+    #   then the call returns R's digest variable (no new variable, no new axiom).
+    # Sound: the slice is a subset of the path condition so far, which every pair query of this
+    # path contains, so in every model of the query the two preimages are equal and an
+    # uninterpreted hash maps them to one value; the real KECCAK256 is one such model. Otherwise
+    # (sat, unknown, budget spent) the call takes a fresh variable exactly as before, so a pair
+    # that was decidable stays decidable with the same verdict.
+    def _share(self, key, canon, byts, path):
+        on_path = None
+        for var, used, _ in self.share_cache.get(key, ()):
+            if on_path is None:
+                on_path = {f.get_id() for f in path}
+            if all(f.get_id() in on_path for f in used):    # a proof under conjuncts this path has
+                self.share_stats['reused'] += 1
+                return var
+        ranked = []
+        for i in self.reference.get(len(key), ()):
+            differ = []
+            for pos, (a, b) in enumerate(zip(key, self.sym_keys[i])):
+                if a != b:
+                    if a[0] == 'c' and b[0] == 'c':
+                        break                                # two different constant bytes
+                    differ.append(pos)
+            else:
+                ranked.append((len(differ), 0, i, differ))
+        if len(ranked) > SHARE_TRIES:
+            # Ties (no constant byte tells the candidates apart): prefer the reference preimage
+            # whose differing bytes mention the same inputs and digests as the candidate's.
+            terms = lambda ts, ps: frozenset().union(*(_vars(ts[p]) for p in ps if not isinstance(ts[p], int)))
+            ranked = [(n, len(terms(byts, d) ^ terms(self.sym_hashes[i][1], d)), i, d) for n, _, i, d in ranked]
+        ranked.sort()
+        for _, _, i, differ in ranked[:SHARE_TRIES]:
+            used = self._prove_windows(byts, self.sym_hashes[i][1], differ, path)
+            if used is not None:
+                var = self.sym_hashes[i][2]
+                # The key holds bare AST ids, and this preimage is not added to sym_canon: keep its
+                # canonical ASTs here, or Z3 could give a freed id to an unequal byte.
+                self.share_cache.setdefault(key, []).append((var, used, tuple(canon)))
+                self.share_stats['shared'] += 1
+                return var
+        return None
+
+    def _prove_windows(self, byts, ref_terms, differ, path):
+        """Path conjuncts that prove byts == ref_terms at the `differ` positions (None: no proof)."""
+        windows = {}
+        for pos in differ:
+            windows.setdefault(pos // 32, []).append(pos)
+        used, seen = [], set()
+        for w in sorted(windows):
+            mine = [z3.BitVecVal(byts[p], 8) if isinstance(byts[p], int) else byts[p] for p in windows[w]]
+            theirs = [ref_terms[p] for p in windows[w]]
+            ne = z3.simplify(z3.Concat(mine) != z3.Concat(theirs) if len(mine) > 1 else mine[0] != theirs[0], **SIMPLIFY)
+            if z3.is_false(ne):
+                continue
+            part = relevant(path, ne)
+            if z3.is_true(ne) or not self._unsat(part + [ne]):
+                return None
+            for f in part:
+                if f.get_id() not in seen:
+                    seen.add(f.get_id())
+                    used.append(f)
+        return used
+
+    def _unsat(self, formulas):
+        if self.share_left <= 0:
+            return False
+        before = _rlimit_count()
+        s = z3.SolverFor('QF_BV')
+        s.set('rlimit', min(SHARE_RLIMIT, self.share_left))
+        s.set('timeout', WALL_BACKSTOP_MS)
+        s.add(*formulas)
+        result = s.check()
+        stats = s.statistics()
+        used = max(1, (stats.get_key_value('rlimit count') if 'rlimit count' in stats.keys() else before) - before)
+        self.share_left -= used
+        self.share_stats['queries'] += 1
+        self.share_stats['rlimit'] += used
+        self.share_stats['rlimit_max'] = max(self.share_stats['rlimit_max'], used)
+        return result == z3.unsat
 
     @staticmethod
     def _premise(bytes_i, canon_i, other, canon_o):
@@ -597,6 +720,14 @@ def decide(formulas, bv_rlimit=None, int_rlimit=None):
     if result != z3.unknown or wide_arith(formulas):
         return result, (s.model() if result == z3.sat else None), None
     return _lifted(formulas, int_rlimit)
+
+
+def _rlimit_count():
+    """Z3's resource counter (cumulative per context, deterministic): an empty check reports it."""
+    s = z3.SolverFor('QF_BV')
+    s.check()
+    stats = s.statistics()
+    return stats.get_key_value('rlimit count') if 'rlimit count' in stats.keys() else 0
 
 
 def concretize(value, path, what):
@@ -897,7 +1028,8 @@ class Machine:
                 off = concretize(off, st.path, 'KECCAK256 offset') if size else 0
                 st.gas += 30 + 6 * words(size)
                 self.expand(st, off, size)
-                self.push(st, shared.keccak(self.read_bytes(st, off, size), st.path if self.match_hashes else None))
+                self.push(st, shared.keccak(self.read_bytes(st, off, size), st.path if self.match_hashes else None,
+                                            share_path=st.path))
             elif op == 0x34:
                 self.push(st, 0)
             elif op == 0x35:

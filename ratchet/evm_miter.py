@@ -611,6 +611,7 @@ def _spread_pass(ref_code, cand_code, limits):
     try:
         shared = S.Shared(S.Calldata())
         ref = S.execute(ref_code, shared, 'reference', limits)
+        shared.share_reference()
         cand = S.execute(cand_code, shared, 'candidate', limits)
     except RatchetError:
         return None
@@ -653,6 +654,7 @@ def prove_equivalent(ref_code, cand_code, anvil=None, limits=None, *, target_id=
     else:
         shared = S.Shared(S.Calldata())
         ref = S.execute(ref_code, shared, 'reference', limits)
+        shared.share_reference()
         cand = S.execute(cand_code, shared, 'candidate', limits)
     t1 = time.monotonic()
     axioms = shared.axioms()
@@ -662,6 +664,11 @@ def prove_equivalent(ref_code, cand_code, anvil=None, limits=None, *, target_id=
         from ratchet.partition_unpackz import prove_partitioned_outputs
     else:
         prove_partitioned_outputs = None
+    if (target_id == 'leanpcs-gf128-mulfield-coset8-evm' and not shared.sym_hashes
+            and sum(x.ok for x in ref) == sum(x.ok for x in cand) == 1):
+        from .gf2_fold import prove_fold_outputs
+    else:
+        prove_fold_outputs = None
     for r in ref:
         for c in cand:
             mm = mismatch(r, c)
@@ -670,6 +677,10 @@ def prove_equivalent(ref_code, cand_code, anvil=None, limits=None, *, target_id=
                 continue
             if (prove_partitioned_outputs is not None and r.ok and c.ok
                     and prove_partitioned_outputs(r, c)):
+                pairs['bv'] += 1
+                continue
+            if (prove_fold_outputs is not None and r.ok and c.ok
+                    and prove_fold_outputs(r, c, shared.calldata)):
                 pairs['bv'] += 1
                 continue
             paths = axioms + list(r.path) + list(c.path)
@@ -768,6 +779,7 @@ def _gas_report(ref_code, cand_code, ref, cand, axioms, shared, pairs, anvil, li
             'reference_worst_gas': ref_worst['gas'], 'candidate_worst_gas': cand_worst['gas'],
             'reference_worst_case': ref_worst, 'candidate_worst_case': cand_worst,
             'concrete_hashes': len(shared.const_hashes), 'ackermann_axioms': len(axioms), 'pairs': pairs,
+            'shared_hashes': dict(shared.share_stats),
             'exploration_ms': int(1000 * (t1 - t0)), 'z3_ms': int(1000 * (t2 - t1)), 'worst_case_ms': int(1000 * (t3 - t2))}
 
 
