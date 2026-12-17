@@ -128,6 +128,11 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: node github/fetch-last-deploy.mjs ../last-deploy
         working-directory: renderer
+      - name: Sync merged upstream pull requests into research-goals.json
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/sync-upstreams.mjs
+        working-directory: renderer
       - name: Build the site from fresh ledger reads, or on a push from the last deploy's data
         env:
           PNP_PROFILE_READ_TOKEN: ${{ github.token }}

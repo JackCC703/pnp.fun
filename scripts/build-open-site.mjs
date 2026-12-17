@@ -53,7 +53,7 @@ function rendererCommit(directory,{preview}){
  const commit=execFileSync('git',['rev-parse','HEAD'],{cwd:directory,encoding:'utf8'}).trim();
  if(!/^[a-f0-9]{40}$/.test(commit))throw Error('Pinned renderer commit required');
  if(!preview){
-  execFileSync('git',['diff','--quiet','HEAD','--'],{cwd:directory,stdio:'pipe'});
+  execFileSync('git',['diff','--quiet','HEAD','--','.',':!public/open/research-goals.json'],{cwd:directory,stdio:'pipe'});
   if(execFileSync('git',['ls-files','--others','--exclude-standard'],{cwd:directory,encoding:'utf8'}).trim())throw Error('Untracked files in trusted renderer checkout');
  }
  return commit;
