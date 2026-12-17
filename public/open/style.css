@@ -858,7 +858,7 @@ h3 > .track-new { vertical-align: .22em; margin-left: .2rem; }
 .bughunt-label { margin: 0 0 .75rem; font: 500 13px/1.35 var(--ts-sans, "Geist", ui-sans-serif, system-ui, sans-serif); letter-spacing: 0; text-transform: none; color: #5f73d1; }
 .bughunt-copy h2 { margin: 0 0 1rem; max-width: 18ch; text-transform: none; }
 .bughunt-lead { margin: 0; max-width: 44ch; font-size: clamp(17px, 1.3vw, 19px); line-height: 1.5; color: var(--muted, #958e7f); }
-.bughunt-trust { margin: 0; max-width: 46ch; padding-top: 1.25rem; border-top: 1px solid var(--line, var(--rule, #35322b)); font-size: 14.5px; line-height: 1.55; color: var(--muted, #958e7f); }
+.bughunt-trust { margin: 0; max-width: 46ch; padding-top: .25rem; font-size: 14.5px; line-height: 1.55; color: var(--muted, #958e7f); }
 .bughunt-targets { display: flex; flex-direction: column; min-width: 0; border-left: 1px solid var(--line, var(--rule, #35322b)); }
 .bughunt-target { display: flex; flex-direction: column; justify-content: center; gap: .75rem; flex: 1; min-width: 0; padding: clamp(1.75rem, 3.2vw, 2.75rem) clamp(1.25rem, 3vw, 2.25rem); }
 .bughunt-target + .bughunt-target { border-top: 1px solid var(--line, var(--rule, #35322b)); }
