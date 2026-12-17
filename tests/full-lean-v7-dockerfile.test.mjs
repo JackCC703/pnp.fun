@@ -39,7 +39,8 @@ test('con-leche, con-ron, and leanVM Statement data are built from verified upst
   assert.ok(checkers.includes('lake build con-leche'));
   assert.ok(checkers.includes('cargo build --locked --release -p con-ron --bin con-ron'));
   assert.ok(checkers.includes('cargo build --locked --release --manifest-path formal/lean_vm/scripts/guest-export/Cargo.toml'));
-  assert.ok(checkers.includes('python3 -I formal/tools/escape-scan.py formal/Statement formal/fast_fields'));
+  assert.ok(checkers.includes('python3 -I formal/tools/escape-scan.py formal/Statement'));
+  assert.ok(!checkers.includes('formal/fast_fields'));
 });
 
 test('runtime stage copies only pure Statement .lean data and the two kernels and carries no Rust toolchain', () => {
@@ -66,6 +67,12 @@ test('runtime stage builds EthLib@pq, leanVM, CompPoly, OptimalOTS, and RiscvZkv
     assert.ok(runtime.includes(`test "$(git rev-parse HEAD)" = ${sha}`), repo);
   }
   assert.ok(runtime.includes(`test "$(git -C .lake/packages/CompPoly rev-parse HEAD)" = ${FULL_LEAN.compPolyCommit}`));
+  assert.ok(runtime.includes(`test "$(git -C .lake/packages/leansphincs rev-parse HEAD)" = ${FULL_LEAN.leanSphincsCommit}`));
+  assert.ok(!runtime.includes('formal/fast_fields'));
+  assert.ok(!runtime.includes('lake build FastFields'));
+  assert.ok(!runtime.includes('FastFields/FieldWords.olean'));
+  assert.ok(!runtime.includes('LeanVM/Facts/IsaWith'));
+  assert.ok(!runtime.includes('7784c66c30b7dd8e06423058190a7cb4f73511ef'));
 
   const build = runtime.match(/lake build \\\n((?:\s+[\w.]+ \\\n)+)/);
   assert.ok(build, 'lake build target list');
@@ -76,7 +83,7 @@ test('runtime stage builds EthLib@pq, leanVM, CompPoly, OptimalOTS, and RiscvZkv
   for (const module of [
     'Execution/Proofs/Evm/Call/Parent',
     'Execution/Proofs/FrameTransactions',
-    'Execution/Proofs/Evm/Instructions/SetCodeFrom',
+    'Execution/Proofs/Evm/Instructions/SetSelfDelegate',
     'Consensus/Proofs/Transition/UpgradePq',
     'Consensus/Proofs/XmssLeaves',
     'Cryptography/Proofs/HashSignatures',

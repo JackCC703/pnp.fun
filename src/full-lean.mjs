@@ -8,7 +8,7 @@ export const LEGACY_V7_LIBRARIES = Object.freeze([
  Object.freeze({prefix:'QuantumFoundations',repository:'lean-crypto-foundations/QuantumFoundations',commit:'5ecbeec205ce3e9e4a5b7cb900c181884856ba19'}),
  Object.freeze({prefix:'PolyFun',repository:'Verified-zkEVM/PolyFun',commit:'7f64d8b21a0e52d5f84b1a9477e9e65e44edf429'}),
 ]);
-export const V7_LIBRARIES = Object.freeze([
+export const PRIOR_V7_LIBRARIES = Object.freeze([
  Object.freeze({prefix:'EthLib',repository:'ethereum/EthLib',commit:'7e6e4b9152463e04e21d1597bcfcd17cd3ca823c'}),
  Object.freeze({prefix:'VCVio',repository:'Verified-zkEVM/VCVio',commit:'de1c84d6a948a3f7f6b379d94dd4358904188b34'}),
  Object.freeze({prefix:'QuantumFoundations',repository:'lean-crypto-foundations/QuantumFoundations',commit:'5ecbeec205ce3e9e4a5b7cb900c181884856ba19'}),
@@ -18,20 +18,34 @@ export const V7_LIBRARIES = Object.freeze([
  Object.freeze({prefix:'OptimalOTS',repository:'leanEthereum/ots.golf-dev',commit:'8b140a99afa5b3e0bc785ab202c7b0a9c1f7fe7c'}),
  Object.freeze({prefix:'RiscvZkvm',repository:'Verified-zkEVM/riscv-zkvm',commit:'b878729f3e58629819283635240d021b5f6c21ac'}),
 ]);
+export const V7_LIBRARIES = Object.freeze([
+ Object.freeze({prefix:'EthLib',repository:'ethereum/EthLib',commit:'102cfcdca98a8fd0979a0ca5d354147007f1ec96'}),
+ Object.freeze({prefix:'VCVio',repository:'Verified-zkEVM/VCVio',commit:'de1c84d6a948a3f7f6b379d94dd4358904188b34'}),
+ Object.freeze({prefix:'QuantumFoundations',repository:'lean-crypto-foundations/QuantumFoundations',commit:'5ecbeec205ce3e9e4a5b7cb900c181884856ba19'}),
+ Object.freeze({prefix:'PolyFun',repository:'Verified-zkEVM/PolyFun',commit:'7f64d8b21a0e52d5f84b1a9477e9e65e44edf429'}),
+ Object.freeze({prefix:'CompPoly',repository:'Verified-zkEVM/CompPoly',commit:'afb9b1363984a70f10e24bd597f6ff40ebc8afbb'}),
+ Object.freeze({prefix:'LeanVM',repository:'leanEthereum/leanVM',commit:'ae8153db6b1d4e1baa47e4921bbf64352d99e7f0'}),
+ Object.freeze({prefix:'OptimalOTS',repository:'leanEthereum/ots.golf-dev',commit:'8b140a99afa5b3e0bc785ab202c7b0a9c1f7fe7c'}),
+ Object.freeze({prefix:'RiscvZkvm',repository:'Verified-zkEVM/riscv-zkvm',commit:'b878729f3e58629819283635240d021b5f6c21ac'}),
+]);
 export const FULL_LEAN = Object.freeze({
  toolchain:'lean4:4.36.0',
  leanCommit:'611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9',
  mathlibCommit:'fc4f59e577feb1a4956671bc04ac18aaaf8cd842',
- ethlibCommit:'7e6e4b9152463e04e21d1597bcfcd17cd3ca823c',
+ ethlibCommit:'102cfcdca98a8fd0979a0ca5d354147007f1ec96',
+ priorEthlibCommit:'7e6e4b9152463e04e21d1597bcfcd17cd3ca823c',
  legacyEthlibCommit:'212d502f4cdecf59985e427a7c31e5a623be5416',
  vcvioCommit:'de1c84d6a948a3f7f6b379d94dd4358904188b34',
  quantumFoundationsCommit:'5ecbeec205ce3e9e4a5b7cb900c181884856ba19',
  polyFunCommit:'7f64d8b21a0e52d5f84b1a9477e9e65e44edf429',
  compPolyCommit:'afb9b1363984a70f10e24bd597f6ff40ebc8afbb',
- leanVmCommit:'b813e6792f81be77b6b6bef8baae539a0426fe48',
+ leanVmCommit:'ae8153db6b1d4e1baa47e4921bbf64352d99e7f0',
+ priorLeanVmCommit:'b813e6792f81be77b6b6bef8baae539a0426fe48',
+ leanSphincsCommit:'e03316dff00781c6e11a9ddaba15d3f6b63a87d5',
  optimalOtsCommit:'8b140a99afa5b3e0bc785ab202c7b0a9c1f7fe7c',
  riscvZkvmCommit:'b878729f3e58629819283635240d021b5f6c21ac',
  v7Libraries:V7_LIBRARIES,
+ priorV7Libraries:PRIOR_V7_LIBRARIES,
  legacyV7Libraries:LEGACY_V7_LIBRARIES,
  checker:'serialized-kernels-v1',
  axioms:Object.freeze(['propext','Classical.choice','Quot.sound']),
@@ -46,7 +60,7 @@ const V7_LIMITS=Object.freeze({maxImports:16,maxClosureImports:96,maxDirect:8,ma
 const exact=(x,keys)=>x&&typeof x==='object'&&!Array.isArray(x)&&Object.keys(x).length===keys.length&&keys.every(k=>Object.hasOwn(x,k));
 export function isReviewedV7Libraries(libraries){
  if(!Array.isArray(libraries))return false;
- return [V7_LIBRARIES,LEGACY_V7_LIBRARIES].some(pinned=>
+ return [V7_LIBRARIES,PRIOR_V7_LIBRARIES,LEGACY_V7_LIBRARIES].some(pinned=>
   libraries.length===pinned.length&&libraries.every((entry,i)=>
    exact(entry,['prefix','repository','commit'])&&
    entry.prefix===pinned[i].prefix&&

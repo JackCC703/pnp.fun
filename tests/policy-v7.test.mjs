@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {execFileSync} from 'node:child_process';
-import {FULL_LEAN,FORMAL_SUMMARY_FORMAT,LEGACY_V7_LIBRARIES,V7_LIBRARIES,estimateBundleRisks,formalBundleSummary,fullLeanLimits,policyNoSelfDefsInStatement,validateFormalBundleSummary,validateFullLeanBundle} from '../src/full-lean.mjs';
+import {FULL_LEAN,FORMAL_SUMMARY_FORMAT,LEGACY_V7_LIBRARIES,PRIOR_V7_LIBRARIES,V7_LIBRARIES,estimateBundleRisks,formalBundleSummary,fullLeanLimits,policyNoSelfDefsInStatement,validateFormalBundleSummary,validateFullLeanBundle} from '../src/full-lean.mjs';
 import {loadOpenProblem,validateOpenArtifactBytes,sha256,stableJSON} from '../src/open-research.mjs';
 import {formalBundleTemplate,formalReuseReference} from '../scripts/open-agent.mjs';
 import {resolveOpenDependencies,validateOpenResult,verifyOpenAttestation,writeOpenDependencyManifest} from '../github/open-verify.mjs';
@@ -122,16 +122,19 @@ test('loadOpenProblem and CLI helpers accept exact v7 policy pins (including pq-
  const proof=json(ethlibBundle),bh=sha256(proof);
  assert.equal(formalReuseReference({evidence_kind:'formal',proof,bundle_hash:bh},{policyVersion:7}).theorem,`B_${bh}.Contribution.result`);
 
- // Existing deployed v7/v8 policies with the reviewed 4-library EthLib@212d502f baseline stay valid.
- const legacyPolicy=v7Policy({libraries:structuredClone(LEGACY_V7_LIBRARIES)}),legacyBytes=json(legacyPolicy);
- fs.writeFileSync(path.join(dir,'.open-math/open-policy.json'),legacyBytes);
- fs.writeFileSync(path.join(dir,'.open-math/open.json'),json({
-  schemaVersion:5,id:'post-quantum-signatures',repository:legacyPolicy.repository,
-  branch:'research',configBranch:'main',
-  protocol:{repository:'MuncleUscles/pnp.fun',commit:commit('1')},
-  policy:{path:'.open-math/open-policy.json',sha256:sha256(legacyBytes)},
- }));
- assert.equal(stableJSON(loadOpenProblem(dir,{requireDeployment:false}).policy.libraries),stableJSON(LEGACY_V7_LIBRARIES));
+ // Existing deployed v7/v8 policies with the reviewed Dec 7 8-library EthLib@7e6e4b91 baseline
+ // and the initial 4-library EthLib@212d502f baseline stay valid.
+ for(const pinnedLibs of [PRIOR_V7_LIBRARIES,LEGACY_V7_LIBRARIES]){
+  const priorPolicy=v7Policy({libraries:structuredClone(pinnedLibs)}),priorBytes=json(priorPolicy);
+  fs.writeFileSync(path.join(dir,'.open-math/open-policy.json'),priorBytes);
+  fs.writeFileSync(path.join(dir,'.open-math/open.json'),json({
+   schemaVersion:5,id:'post-quantum-signatures',repository:priorPolicy.repository,
+   branch:'research',configBranch:'main',
+   protocol:{repository:'MuncleUscles/pnp.fun',commit:commit('1')},
+   policy:{path:'.open-math/open-policy.json',sha256:sha256(priorBytes)},
+  }));
+  assert.equal(stableJSON(loadOpenProblem(dir,{requireDeployment:false}).policy.libraries),stableJSON(pinnedLibs));
+ }
 
  // Optional noSelfDefsInStatement / no_self_defs_in_statement boolean flags validate strictly.
  for(const [flagObj,expected] of [[{noSelfDefsInStatement:true},true],[{no_self_defs_in_statement:true},true],[{noSelfDefsInStatement:false},false]]){
