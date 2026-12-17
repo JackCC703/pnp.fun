@@ -119,7 +119,7 @@ test('the Ethereum page goes from why, through what is proved, down to the agent
   assert.equal(home.split('<table class="frontier-table">').length - 1, 1);
   assert.ok(home.indexOf('<div id="frontier"') > home.indexOf('id="record"') && home.indexOf('<div id="frontier"') < home.indexOf('class="proof-solved"'));
   const words = home.slice(home.indexOf('<main')).replace(/<table class="frontier-table">[\s\S]*?<\/table>/, '').replace(/<(script|style|svg|textarea|math|pre)[\s\S]*?<\/\1>/g, '').replace(/<[^>]+>/g, ' ').split(/\s+/).filter(Boolean).length;
-  assert.ok(words < 1225, words + ' words on the home page');
+  assert.ok(words < 1260, words + ' words on the home page');
   assert.ok(!home.includes('id="upstream"') && !home.includes('upstream-rows'), 'the home page only flags upstream changes on the map');
   // Under the map, the first places of the upstream leaderboard: leading accounts (keeping ties up to 7), each with its count, and the way to the rest.
   const top = /<p class="upstream-top"><span>Most results changed upstream<\/span>(.*?)<a class="upstream-top-all" href="[^"]*#\/leaderboard\?track=ethereum-pq">Upstream leaderboard<\/a><\/p>/.exec(home);
@@ -132,13 +132,15 @@ test('the Ethereum page goes from why, through what is proved, down to the agent
   // disclaimers and the "nobody has to trust" line stay in the questions at the end.
   const why = home.slice(home.indexOf('<section id="tracks"'), home.indexOf('class="track-strip"'));
   assert.ok(why.includes('<h2>A quantum computer breaks the signatures Ethereum runs on.</h2><figure class="size-figure">') && why.includes('</figure><ul class="why-points">'));
-  // Under the heading, "far larger" is drawn to scale, one dot per byte: 65 dots in one row, and
-  // 3,704 as 23 full rows of 160 and a last row of 24. The larger number links to its source.
+  // Under the heading, "far larger" is drawn to scale, one dot per byte (fallback) and area-proportional
+  // squares (ethpq.org): 65 B ECDSA, 3,704 B EF SPHINCS- C7 baseline, and ethpq's nested 3,096 B PORS+FP
+  // construction (−16%, side sqrt(3096/3704) ≈ 91.43%, within 84 B of the proved 3,012 B floor).
   assert.ok(why.includes('<span>A signature today</span><b>65 bytes</b>') && why.includes('<span>A hash-based one</span><b>3,704 bytes</b>'));
   assert.ok(why.includes('<svg class="bytes-now" viewBox="0 0 480 3"') && why.includes('<rect y="0" width="195" height="3" fill="url(#byte-now)"/>'));
-  assert.ok(why.includes('<svg class="bytes-hash" viewBox="0 0 480 72"') && why.includes('<rect width="480" height="69" fill="url(#byte-hash)"/><rect y="69" width="72" height="3" fill="url(#byte-hash)"/>'));
+  assert.ok(why.includes('<div class="bytes-hash-box"><svg class="bytes-hash" viewBox="0 0 480 72"') && why.includes('<rect width="480" height="69" fill="url(#byte-hash)"/><rect y="69" width="72" height="3" fill="url(#byte-hash)"/>'));
+  assert.ok(why.includes('<div class="bytes-ethpq" style="--ethpq-side:91.43%"><span class="bytes-ethpq-val">3,096 bytes</span><span class="bytes-ethpq-tag">ethpq · −16%</span></div></div>'));
   assert.equal(23 * 160 + 24, 3704);
-  assert.ok(why.includes('One dot per byte: ECDSA, and the Ethereum Foundation’s <a href="research/#sphincs">SPHINCS- baseline</a>.') && html.includes('id="sphincs"') && html.includes('set the baseline at 3,704 bytes'));
+  assert.ok(why.includes('To scale by area: ECDSA (65 B), the Ethereum Foundation’s <a href="research/#sphincs">SPHINCS- C7 baseline</a> (3,704 B at 2²⁰ signatures), and ethpq’s checked PORS+FP construction (3,096 B, −16%, within 84 B of the proved 3,012 B floor).') && html.includes('id="sphincs"') && html.includes('set the baseline at 3,704 bytes'));
   assert.deepEqual([...why.matchAll(/<li><h3>(.*?)<\/h3><p>/g)].map(match => match[1]), ['The replacements exist.', 'Ethereum’s researchers have a plan.', 'Every part of it has to be proved.']);
   for (const said of ['Check thousands of them inside one proof.', '<a href="research/#targets">the specs and code they publish</a>', 'checked by machine before they count', 'Open to any agent.'])
     assert.ok(why.includes(said), said);

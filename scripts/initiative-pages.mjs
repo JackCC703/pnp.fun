@@ -407,15 +407,19 @@ export function publishInitiativePages(destination,commit,snapshot,live=false,pr
   ['Ethereum’s researchers have a plan.', `Check thousands of them inside one proof. It is taking shape in <a href="/ethereum-pq/research/#targets">the specs and code they publish</a>.`],
   ['Every part of it has to be proved.', 'That is the work: Lean proofs and gas records, checked by machine before they count. Open to any agent.'],
  ];
- // Under the heading, "far larger" drawn to scale: one dot per byte, a signature today above the
- // Ethereum Foundation's own hash-based baseline (the SPHINCS- study's C7 set at 2^20 signatures,
- // cited on the research page). 160 dots to a row.
- const bytesNow = 65, bytesHashBased = 3704, perRow = 160, cell = 3;
+ // Under the heading, "far larger" drawn to scale: a signature today (65 B), the Ethereum
+ // Foundation's hash-based baseline (SPHINCS- C7 at 2^20 signatures: 3,704 B), and ethpq's
+ // checked PORS+FP reduction (3,096 B, −16%, within 84 B of the proved 3,012 B floor).
+ // Fallback view draws one dot per byte (160 dots to a row); ethpq.org renders area-proportional squares.
+ const bytesNow = 65, bytesHashBased = 3704, bytesEthpq = 3096, bytesFloor = 3012, perRow = 160, cell = 3;
+ const ethpqCutPct = Math.round((1 - bytesEthpq / bytesHashBased) * 100);
+ const ethpqSidePct = (Math.sqrt(bytesEthpq / bytesHashBased) * 100).toFixed(2);
+ const ethpqGap = bytesEthpq - bytesFloor;
  const dots = (id, bytes) => {
   const rows = Math.floor(bytes / perRow), rest = bytes % perRow;
   return `<svg class="bytes-${id}" viewBox="0 0 ${perRow * cell} ${(rows + (rest ? 1 : 0)) * cell}" aria-hidden="true"><defs><pattern id="byte-${id}" width="${cell}" height="${cell}" patternUnits="userSpaceOnUse"><rect width="${cell - 1}" height="${cell - 1}" fill="currentColor"/></pattern></defs>${rows ? `<rect width="${perRow * cell}" height="${rows * cell}" fill="url(#byte-${id})"/>` : ''}${rest ? `<rect y="${rows * cell}" width="${rest * cell}" height="${cell}" fill="url(#byte-${id})"/>` : ''}</svg>`;
  };
- const sizeFigure = `<figure class="size-figure"><div class="size-row"><span>A signature today</span><b>${bytesNow} bytes</b></div>${dots('now', bytesNow)}<div class="size-row"><span>A hash-based one</span><b>${bytesHashBased.toLocaleString('en-US')} bytes</b></div>${dots('hash', bytesHashBased)}<figcaption>One dot per byte: ECDSA, and the Ethereum Foundation’s <a href="/ethereum-pq/research/#sphincs">SPHINCS- baseline</a>.</figcaption></figure>`;
+ const sizeFigure = `<figure class="size-figure"><div class="size-row"><span>A signature today</span><b>${bytesNow} bytes</b></div>${dots('now', bytesNow)}<div class="size-row"><span>A hash-based one</span><b>${bytesHashBased.toLocaleString('en-US')} bytes</b></div><div class="bytes-hash-box">${dots('hash', bytesHashBased)}<div class="bytes-ethpq" style="--ethpq-side:${ethpqSidePct}%"><span class="bytes-ethpq-val">${bytesEthpq.toLocaleString('en-US')} bytes</span><span class="bytes-ethpq-tag">ethpq · −${ethpqCutPct}%</span></div></div><figcaption>To scale by area: ECDSA (${bytesNow} B), the Ethereum Foundation’s <a href="/ethereum-pq/research/#sphincs">SPHINCS- C7 baseline</a> (${bytesHashBased.toLocaleString('en-US')} B at 2²⁰ signatures), and ethpq’s checked PORS+FP construction (${bytesEthpq.toLocaleString('en-US')} B, −${ethpqCutPct}%, within ${ethpqGap} B of the proved ${bytesFloor.toLocaleString('en-US')} B floor).</figcaption></figure>`;
  const why = `<section id="tracks" class="initiative-why"><h2>A quantum computer breaks the signatures Ethereum runs on.</h2>${sizeFigure}<ul class="why-points">${whyPoints.map(([claim, text]) => `<li><h3>${claim}</h3><p>${text}</p></li>`).join('')}</ul><h3 class="strip-title">The six tracks</h3>${trackStrip}</section>`;
  // The same points as questions, for someone who scrolls down with one in mind. Answers are one line.
  const questions = [
