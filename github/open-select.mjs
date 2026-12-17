@@ -1991,7 +1991,8 @@ export function gateWaitingLimit(raw,fallback){
  */
 // A run that has waited longer than this is not counted: the cap exists because runs
 // ahead will take the claim, and a run stuck this long is no evidence that one will.
-export const GATE_WAITING_MAX_AGE_MS=24*60*60_000;
+export const GATE_WAITING_MAX_AGE_MS=12*60*60_000;
+export const STALE_WAITING_RUN_MS=GATE_WAITING_MAX_AGE_MS;
 const WAITING_RUN_STATUSES=['pending','waiting','queued'];
 /**
  * How many worker runs wait for the executor lock, for a caller that asks whether at
@@ -2007,6 +2008,7 @@ export async function countWaitingWorkerRuns(github,{limit=1,now=Date.now,maxAge
   const selfId=positiveId(parsedSelf)?parsedSelf:null;
   const perPage=selfId!==null?Math.min(100,size+1):size;
   const seen=new Set();
+  const nowMs=typeof now==='function'?now():now;
   let total=0;
   for(const status of WAITING_RUN_STATUSES){
    const listed=await github.request(`/actions/workflows/${RESEARCH_WORKFLOW_FILE}/runs?status=${status}&per_page=${perPage}`);
@@ -2019,8 +2021,9 @@ export async function countWaitingWorkerRuns(github,{limit=1,now=Date.now,maxAge
      if(seen.has(run.id))continue;
      seen.add(run.id);
     }
-    const created=Date.parse(run?.created_at);
-    if(Number.isFinite(created)&&now()-created<=maxAgeMs)recent++;
+    let created=Date.parse(run?.created_at);
+    if(!Number.isFinite(created))created=Date.parse(run?.updated_at);
+    if(!Number.isFinite(created)||nowMs-created<=maxAgeMs)recent++;
    }
    const adjustedTotal=selfInPage?Math.max(0,listed.total_count-1):listed.total_count;
    total+=recent>=size?Math.max(adjustedTotal,recent):recent;

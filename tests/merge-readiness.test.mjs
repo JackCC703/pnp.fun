@@ -127,18 +127,18 @@ test('old, wrong-app, wrong-head, wrong-receipt or superseded checks cannot sati
     const f=fixture();f.github.checks=async(_,name)=>name===finalCheck.name?(edited.final||[finalCheck]):(edited.evidence||[evidenceCheck]);
     await assert.rejects(executeDecision(f),/timed out/);
     assert.equal(f.calls.merged,0);assert.equal(f.calls.credited,0);assert.equal(f.calls.published,1);
-    assert.equal(f.calls.waited.reduce((sum,n)=>sum+n,0),60000);
+    assert.equal(f.calls.waited.reduce((sum,n)=>sum+n,0),120000);
   }
 });
 
 test('elapsed deadline stops even a clean snapshot after slow check reads',async()=>{
-  const f=fixture();f.github.checks=async(_,name)=>{f.advance(31000);return [name===finalCheck.name?finalCheck:evidenceCheck];};
+  const f=fixture();f.github.checks=async(_,name)=>{f.advance(61000);return [name===finalCheck.name?finalCheck:evidenceCheck];};
   await assert.rejects(executeDecision(f),/timed out/);assert.equal(f.calls.merged,0);
 });
 
 test('poll count remains bounded when an injected clock does not advance',async()=>{
   const f=fixture();f.now=()=>0;f.github.checks=async()=>[];
-  await assert.rejects(executeDecision(f),/timed out/);assert.equal(f.calls.waited.length,30);assert.equal(f.calls.merged,0);
+  await assert.rejects(executeDecision(f),/timed out/);assert.equal(f.calls.waited.length,60);assert.equal(f.calls.merged,0);
 });
 
 test('closed, draft and conflicting PRs fail immediately after publication',async()=>{
@@ -235,4 +235,32 @@ test('finalized native registration rejection still publishes its specific failu
   assert.equal(report.status,'rejected');assert.ok(report.completedAt);
   assert.deepEqual(checks,[['open-mathematics/finalized','failure','GenLayer registration rejected','duplicate',receiptHash]]);
   assert.equal(report.operationalErrors,undefined);
+});
+
+test('mergeable_state unstable merges immediately when required checks and mergeable=true hold',async()=>{
+  const f=fixture();
+  f.github.pr=async()=>({...f.pr(),mergeable:true,mergeable_state:'unstable'});
+  assert.equal((await executeDecision(f)).status,'credited');
+  assert.deepEqual(f.calls.waited,[]);
+  assert.equal(f.calls.published,1);assert.equal(f.calls.merged,1);assert.equal(f.calls.credited,1);
+});
+
+test('mergeable_state blocked and dirty do not pass stateReady and preserve finalized check on timeout',async()=>{
+  for(const state of ['blocked','dirty']){
+    const f=fixture();
+    f.timeoutMs=4000;
+    f.github.pr=async()=>({...f.pr(),mergeable:true,mergeable_state:state});
+    let marker;
+    f.journal.finalizedCheck=async check=>{marker=check;};
+    let failure;
+    try{await executeDecision(f);}catch(err){failure=err;}
+    assert.match(failure?.message||'',/GitHub merge readiness timed out/);
+    assert.equal(f.calls.merged,0,state);assert.equal(f.calls.credited,0,state);
+    assert.deepEqual(marker,{id:42,head,receiptHash});
+    const report={id:'claim',transactions:{},attestation:{},record:{status:'approved'}};
+    const checks=[];
+    await recordOpenFailure({report,error:failure,finalizedCheck:marker,save:async()=>{},check:async(...args)=>checks.push(args)});
+    assert.deepEqual(checks,[],`finalized check must not be overwritten on ${state} timeout`);
+    assert.equal(report.operationalErrors.length,1);
+  }
 });

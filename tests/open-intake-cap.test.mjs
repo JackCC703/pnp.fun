@@ -1769,7 +1769,7 @@ test('Bug 2 (sweep): breaks immediately on GITHUB_RATE_LIMIT instead of hammerin
 
 test('Bug 2 (sweep): skips sweep at startup on low REST quota and stops mid-sweep when coreQuota drops below minRestRemaining',async()=>{
  assert.equal(MIN_REST_RATE_LIMIT_REMAINING,800);
- assert.equal(DEFAULT_SWEEP_MAX_PROBES,120);
+ assert.equal(DEFAULT_SWEEP_MAX_PROBES,400);
 
  // 1) Startup REST rate-limit check via /rate_limit fetcher skips before listing PRs.
  const ghLowStart={

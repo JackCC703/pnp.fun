@@ -283,3 +283,43 @@ test('the journal bounds a first scan and asks for a complete one once an intent
   assert.deepEqual(queries, [{ address, sender }]);
   await assert.rejects(journaledTransaction({ ...options, notBefore: -5, transactions: {} }), /exact transaction and persistent journal stage/);
 });
+
+test('multi-page scans exceeding 32 MB cumulative calldata succeed while single-row or single-page 32 MB limits still throw', async () => {
+  const oneMb = 'a'.repeat(1024 * 1024);
+  const count = 40; // 10 pages x 4 rows x 1 MB = 40 MB cumulative (> 32 MB), 4 MB/page (< 32 MB)
+  const pages = [];
+  const rows = await readOperatorHistory({ address, sender }, async ({ page, limit }) => {
+    pages.push([page, limit]);
+    const start = (page - 1) * limit;
+    const batch = Array.from({ length: Math.min(limit, count - start) }, (_, i) => ({
+      hash: hashOf(start + i + 1),
+      type: 2,
+      from_address: sender,
+      to_address: address,
+      created_at: new Date(T0 - (start + i) * 60_000).toISOString(),
+      data: { calldata: oneMb },
+    }));
+    return { pagination: { page, limit, total: count, totalPages: Math.ceil(count / limit) }, transactions: batch };
+  });
+  assert.equal(rows.length, count);
+  assert.equal(pages.length, 10);
+
+  // A single 32 MB row still throws even as the only row on page 1.
+  await assert.rejects(readOperatorHistory({ address, sender }, async ({ page, limit }) => ({
+    pagination: { page, limit, total: 1, totalPages: 1 },
+    transactions: [{
+      hash: hashOf(1), type: 2, from_address: sender, to_address: address,
+      created_at: new Date(T0).toISOString(), data: { calldata: 'a'.repeat(32 * 1024 * 1024) },
+    }],
+  })), /Studio history calldata exceeds the byte limit/);
+
+  // A single page whose combined rows exceed 32 MB still throws.
+  const seventeenMb = 'a'.repeat(17 * 1024 * 1024);
+  await assert.rejects(readOperatorHistory({ address, sender }, async ({ page, limit }) => ({
+    pagination: { page, limit, total: 2, totalPages: 1 },
+    transactions: [1, 2].map(i => ({
+      hash: hashOf(i), type: 2, from_address: sender, to_address: address,
+      created_at: new Date(T0 - i * 60_000).toISOString(), data: { calldata: seventeenMb },
+    })),
+  })), /Studio history calldata exceeds the byte limit/);
+});
