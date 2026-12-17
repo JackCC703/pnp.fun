@@ -114,7 +114,7 @@ RUN mkdir -p /opt/full-lean && cd /opt/full-lean && git init \
     && (cd /opt/leanvm/formal/Statement && lake build Statement) \
     && (cd /opt/leanvm/formal/common && lake build Common) \
     && (cd /opt/leanvm/formal/lean_xmss && lake build LeanXmss XmssSecurity) \
-    && (cd /opt/leanvm/formal/lean_sphincs && lake build Sphincs FORS) \
+    && (cd /opt/leanvm/formal/lean_sphincs && lake build Sphincs LeanSphincs) \
     && (cd /opt/leanvm/formal/lean_da && lake build LeanDa PqDas) \
     && lake build \
          EthLib \
@@ -152,7 +152,7 @@ RUN mkdir -p /opt/riscv-zkvm && cd /opt/riscv-zkvm && git init \
     && mkdir -p /opt/extra-lean/lib/OptimalOTS /opt/extra-lean/lib/LeanVM/Facts \
                 /opt/extra-lean/lib/LeanVM/Parameters /opt/extra-lean/lib/LeanVM/Semantics \
     && for item in /opt/leanvm/formal/lean_sphincs/.lake/build/lib/lean/Sphincs* \
-                   /opt/leanvm/formal/lean_sphincs/.lake/build/lib/lean/FORS* \
+                   /opt/leanvm/formal/lean_sphincs/.lake/build/lib/lean/LeanSphincs* \
                    /opt/leanvm/formal/lean_da/.lake/build/lib/lean/LeanDa* \
                    /opt/leanvm/formal/lean_da/.lake/build/lib/lean/PqDas* \
                    /opt/riscv-zkvm/.lake/build/lib/lean/RiscvZkvm*; do \
@@ -180,7 +180,7 @@ RUN mkdir -p /opt/riscv-zkvm && cd /opt/riscv-zkvm && git init \
  for rel, p in [(str(pathlib.Path(dp, fn).relative_to(r)), str(pathlib.Path(dp, fn).resolve()))]]; \
 req = [\"CompPoly/Fields/Binary/BF64.olean\", \"Statement/Theorems.olean\", \
        \"Common/Indiff/Main.olean\", \"LeanXmss/Codec.olean\", \"XmssSecurity/Rpm.olean\", \
-       \"Sphincs/Security.olean\", \"FORS/Scheme/RandomOracle.olean\", \"LeanDa/End.olean\", \
+       \"Sphincs/Security.olean\", \"LeanSphincs/Model/SignatureScheme.olean\", \"LeanDa/End.olean\", \
        \"PqDas/Defs.olean\", \"LeanVM/Parameters/Field.olean\", \"OptimalOTS/WholeWords.olean\", \
        \"OptimalOTS/OracleAlgorithm.olean\", \"OptimalOTS/Riscv.olean\", \"RiscvZkvm/Rv64.olean\"]; \
 missing = [m for m in req if m not in seen]; \
