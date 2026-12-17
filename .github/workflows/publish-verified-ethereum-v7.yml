@@ -1,0 +1,63 @@
+name: Publish Verified-Ethereum Wave 2 Lean v7 Image
+on:
+  push:
+    branches: [main]
+    paths:
+      - github/VerifiedEthereumWave2.Dockerfile
+      - .github/workflows/publish-verified-ethereum-v7.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+  packages: write
+concurrency:
+  group: publish-verified-ethereum-v7
+  cancel-in-progress: false
+jobs:
+  publish:
+    name: Build and push pinned Lean 4.36 + verified-ethereum Wave 2 image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Free runner disk space for leanVM + Mathlib build
+        run: |
+          df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/local/julia* /usr/local/sqlpackage /usr/local/share/powershell
+          df -h /
+      - name: Log in to GitHub Container Registry
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+      - name: Build and push verified-ethereum Wave 2 Policy v7 verifier image
+        id: build_push
+        env:
+          IMAGE_REPO: ghcr.io/muncleuscles/open-math-verified-ethereum-v7
+          SHA_TAG: wave2-${{ github.sha }}
+        run: |
+          set -euo pipefail
+          docker build \
+            --platform=linux/amd64 \
+            -f github/VerifiedEthereumWave2.Dockerfile \
+            -t "${IMAGE_REPO}:latest" \
+            -t "${IMAGE_REPO}:${SHA_TAG}" \
+            github
+          docker push "${IMAGE_REPO}:${SHA_TAG}"
+          docker push "${IMAGE_REPO}:latest"
+          repo_digest=$(docker image inspect "${IMAGE_REPO}:${SHA_TAG}" --format '{{index .RepoDigests 0}}')
+          if [[ ! "${repo_digest}" =~ ^ghcr\.io/muncleuscles/open-math-verified-ethereum-v7@sha256:[a-f0-9]{64}$ ]]; then
+            echo "Unexpected RepoDigests value: ${repo_digest}" >&2
+            exit 1
+          fi
+          printf 'image_digest=%s\n' "${repo_digest}" >> "$GITHUB_OUTPUT"
+          {
+            echo "## Published Verified-Ethereum Wave 2 Lean v7 Image"
+            echo ""
+            echo "- **Immutable Digest:** \`${repo_digest}\`"
+            echo "- **SHA Tag:** \`${IMAGE_REPO}:${SHA_TAG}\`"
+            echo "- **Latest Tag:** \`${IMAGE_REPO}:latest\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Log out of GitHub Container Registry
+        if: always()
+        run: docker logout ghcr.io

@@ -35,6 +35,16 @@ export const PQ_THEORY_V7_LIBRARIES = Object.freeze([
  Object.freeze({prefix:'PolyFun',repository:'Verified-zkEVM/PolyFun',commit:'ecbda703308f84f08f5c3532abe8d136f025a652'}),
  Object.freeze({prefix:'CompPoly',repository:'Verified-zkEVM/CompPoly',commit:'ab99722d732540d50314d07589c202266ed0b845'}),
 ]);
+export const VERIFIED_ETHEREUM_V7_LIBRARIES = Object.freeze([
+ Object.freeze({prefix:'Spec',repository:'leanEthereum/leanVM',commit:'1dc254984ed1ec6e8256bced8fe210871df777e2'}),
+ Object.freeze({prefix:'Security',repository:'leanEthereum/leanVM',commit:'1dc254984ed1ec6e8256bced8fe210871df777e2'}),
+ Object.freeze({prefix:'Bridge',repository:'leanEthereum/leanVM',commit:'1dc254984ed1ec6e8256bced8fe210871df777e2'}),
+ Object.freeze({prefix:'Kraken',repository:'kevaundray/kraken',commit:'6930e39c710ac5e5307612e985f97520858023ab'}),
+ Object.freeze({prefix:'VCVio',repository:'Verified-zkEVM/VCVio',commit:'de1c84d6a948a3f7f6b379d94dd4358904188b34'}),
+ Object.freeze({prefix:'QuantumFoundations',repository:'lean-crypto-foundations/QuantumFoundations',commit:'5ecbeec205ce3e9e4a5b7cb900c181884856ba19'}),
+ Object.freeze({prefix:'PolyFun',repository:'Verified-zkEVM/PolyFun',commit:'7f64d8b21a0e52d5f84b1a9477e9e65e44edf429'}),
+ Object.freeze({prefix:'CompPoly',repository:'Verified-zkEVM/CompPoly',commit:'afb9b1363984a70f10e24bd597f6ff40ebc8afbb'}),
+]);
 export const FULL_LEAN = Object.freeze({
  toolchain:'lean4:4.36.0',
  leanCommit:'611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9',
@@ -60,6 +70,9 @@ export const FULL_LEAN = Object.freeze({
  pqTheoryPolyFunCommit:'ecbda703308f84f08f5c3532abe8d136f025a652',
  pqTheoryCompPolyCommit:'ab99722d732540d50314d07589c202266ed0b845',
  pqTheoryV7Libraries:PQ_THEORY_V7_LIBRARIES,
+ verifiedEthereumLeanVmCommit:'1dc254984ed1ec6e8256bced8fe210871df777e2',
+ verifiedEthereumKrakenCommit:'6930e39c710ac5e5307612e985f97520858023ab',
+ verifiedEthereumV7Libraries:VERIFIED_ETHEREUM_V7_LIBRARIES,
  checker:'serialized-kernels-v1',
  axioms:Object.freeze(['propext','Classical.choice','Quot.sound']),
 });
@@ -68,12 +81,13 @@ const V7_LIMITS=Object.freeze({maxImports:16,maxClosureImports:96,maxDirect:8,ma
  'Mathlib.','EthLib.','VCVio.','ArkLib.','QuantumFoundations.','PolyFun.',
  'CompPoly.','FastFields.','Statement.','Common.','LeanXmss.','XmssSecurity.',
  'Sphincs.','FORS.','LeanDa.','PqDas.','LeanVM.','OptimalOTS.','RiscvZkvm.',
+ 'Spec.','Security.','Bridge.','Fast.','Elf.','RustcIngest.','Kraken.',
  'PnpTrunk.',
 ])});
 const exact=(x,keys)=>x&&typeof x==='object'&&!Array.isArray(x)&&Object.keys(x).length===keys.length&&keys.every(k=>Object.hasOwn(x,k));
 export function isReviewedV7Libraries(libraries){
  if(!Array.isArray(libraries))return false;
- return [V7_LIBRARIES,PRIOR_V7_LIBRARIES,LEGACY_V7_LIBRARIES,PQ_THEORY_V7_LIBRARIES].some(pinned=>
+ return [V7_LIBRARIES,PRIOR_V7_LIBRARIES,LEGACY_V7_LIBRARIES,PQ_THEORY_V7_LIBRARIES,VERIFIED_ETHEREUM_V7_LIBRARIES].some(pinned=>
   libraries.length===pinned.length&&libraries.every((entry,i)=>
    exact(entry,['prefix','repository','commit'])&&
    entry.prefix===pinned[i].prefix&&

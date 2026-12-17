@@ -95,6 +95,13 @@ test('seeded Wave 3 Blueprint DAG manifests validate and compute multi-layer par
     'LeanVM.',
     'OptimalOTS.',
     'RiscvZkvm.',
+    'Spec.',
+    'Security.',
+    'Bridge.',
+    'Fast.',
+    'Elf.',
+    'RustcIngest.',
+    'Kraken.',
     'PnpTrunk.',
   ]);
   const v7TrunkBundle = {
