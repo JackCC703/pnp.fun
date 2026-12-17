@@ -3796,7 +3796,7 @@ html.theme-ethpq:where([data-tone])[data-track-icons="solid"] .track-strip > a:h
    panel, and Gold for gas figures only. */
 html.theme-ethpq:where([data-tone])[data-tone="dark"] { --rule: #35322b; --paper: #dcd5c6; --light: #5f73d1; --edge-low: #35322b; --panel: #181714; --plot: #181714; --code: var(--ts-mono); }
 /* Sections that set the earlier values for themselves. The agent card is left out: it is the blue sheet, with ink type. */
-html.theme-ethpq:where([data-tone])[data-tone="dark"] :is(.initiative-header, .masthead, .initiative-hero, .initiative-why > .strip-title, .initiative-why > .track-strip, .initiative-agent, .initiative-progress) { --paper: #dcd5c6; --muted: #958e7f; --rule: #35322b; --light: #5f73d1; }
+html.theme-ethpq:where([data-tone])[data-tone="dark"] :is(.initiative-header, .masthead, .initiative-hero, .initiative-bughunt, .initiative-why > .strip-title, .initiative-why > .track-strip, .initiative-agent, .initiative-progress) { --paper: #dcd5c6; --muted: #958e7f; --rule: #35322b; --light: #5f73d1; }
 html.theme-ethpq:where([data-tone])[data-tone="dark"] .initiative-questions details > p { color: #958e7f; }
 html.theme-ethpq:where([data-tone])[data-tone="dark"] :is(.initiative-questions summary, .foot-links a, .foot-run a, .initiative-header nav a, .masthead nav a):hover { color: #dcd5c6; }
 /* Lean statements: keywords in the accent, names in plain type. */
@@ -3860,14 +3860,14 @@ html.theme-ethpq:where([data-tone])[data-inner][data-type] :is(th, th a, th span
 html.theme-ethpq:where([data-tone])[data-inner][data-type] th code { letter-spacing: 0; text-transform: none; }
 
 /* Wave 2 Bug-Hunt Spotlight directly below the hero on ethpq.org. */
-.initiative-bughunt { margin-top: clamp(2rem, 4.5vw, 3.75rem); padding-top: clamp(1.5rem, 3vw, 2.5rem); border-top: 1px solid var(--rule, #625a4a); }
-.initiative-bughunt > .eyebrow { margin: 0 0 .5rem; color: var(--light, var(--rust, #c65025)); }
+.initiative-bughunt { margin-top: clamp(2rem, 4.5vw, 3.75rem); padding-top: clamp(1.5rem, 3vw, 2.5rem); border-top: 1px solid var(--rule, #35322b); }
+.initiative-bughunt > .eyebrow { margin: 0 0 .5rem; color: var(--light, #5f73d1); }
 .initiative-bughunt > h2 { margin: 0 0 .75rem; max-width: 24ch; }
-.initiative-bughunt .bughunt-lead { max-width: 62ch; margin: 0 0 clamp(1.25rem, 2.5vw, 2rem); color: var(--muted, inherit); line-height: 1.55; }
+.initiative-bughunt .bughunt-lead { max-width: 66ch; margin: 0 0 clamp(1.25rem, 2.5vw, 2rem); color: var(--muted, inherit); line-height: 1.55; }
 .bughunt-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: clamp(1rem, 2.4vw, 2rem); }
-.bughunt-card { display: flex; flex-direction: column; gap: .65rem; min-width: 0; padding: clamp(1.1rem, 2.2vw, 1.65rem); border: 1px solid var(--rule, #625a4a); border-top: 3px solid var(--rust, #c65025); background: rgba(255, 255, 255, .02); }
-.bughunt-card .eyebrow { margin: 0; font-size: .8rem; color: var(--light, var(--rust, #c65025)); }
-.bughunt-card h3 { margin: 0; font-size: clamp(1.2rem, 1.8vw, 1.5rem); line-height: 1.2; color: var(--cream, inherit); }
-.bughunt-card p { margin: 0; line-height: 1.55; }
-.bughunt-card .actions { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem 1.25rem; margin-top: auto; padding-top: .5rem; }
+.bughunt-card { display: flex; flex-direction: column; gap: .65rem; min-width: 0; padding: clamp(1.1rem, 2.2vw, 1.65rem); border: 1px solid var(--rule, #35322b); border-top: 3px solid var(--light, #5f73d1); background: rgba(255, 255, 255, .02); }
+.bughunt-card .eyebrow { margin: 0; font-size: .8rem; color: var(--light, #5f73d1); }
+.bughunt-card h3 { margin: 0; font-size: clamp(1.2rem, 1.8vw, 1.5rem); line-height: 1.2; color: var(--cream, var(--paper, inherit)); }
+.bughunt-card p { margin: 0; line-height: 1.55; color: var(--muted, inherit); }
+.bughunt-card .actions { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem 1.25rem; margin-top: auto; padding-top: .75rem; }
 @media (max-width: 760px) { .bughunt-grid { grid-template-columns: 1fr; } }
