@@ -150,7 +150,8 @@ RUN mkdir -p /opt/riscv-zkvm && cd /opt/riscv-zkvm && git init \
     && sed -i 's#Pr\[= true | \(.*\)\]#Pr{let b ← \1}[b = true]#' /tmp/ots-formal/OptimalOTS/Model.lean \
     && sed -i 's/(given : G.Assignment)/(«given» : G.Assignment)/g; s/(given v)/(«given» v)/g' /tmp/ots-formal/OptimalOTS/Dag.lean \
     && mkdir -p /opt/extra-lean/lib/OptimalOTS /opt/extra-lean/lib/LeanVM/Facts \
-                /opt/extra-lean/lib/LeanVM/Parameters /opt/extra-lean/lib/LeanVM/Semantics \
+                /opt/extra-lean/lib/LeanVM/Parameters /opt/extra-lean/lib/LeanVM/Protocol \
+                /opt/extra-lean/lib/LeanVM/Semantics \
     && for item in /opt/leanvm/formal/lean_sphincs/.lake/build/lib/lean/Sphincs* \
                    /opt/leanvm/formal/lean_sphincs/.lake/build/lib/lean/LeanSphincs* \
                    /opt/leanvm/formal/lean_da/.lake/build/lib/lean/LeanDa* \
@@ -166,10 +167,12 @@ RUN mkdir -p /opt/riscv-zkvm && cd /opt/riscv-zkvm && git init \
              -o "/opt/extra-lean/lib/$mod.olean" -i "/opt/extra-lean/lib/$mod.ilean"; \
          done; \
          for mod in LeanVM/GetElemDecide LeanVM/KernelRfl \
-                    LeanVM/Parameters/Field LeanVM/Parameters/MulN LeanVM/Parameters/PowN \
+                    LeanVM/Parameters/Field LeanVM/Parameters/MulNBits LeanVM/Parameters/MulNPoly \
+                    LeanVM/Parameters/MulN LeanVM/Parameters/PowN \
                     LeanVM/Parameters/PohligHellman LeanVM/Parameters/Generator \
                     LeanVM/Parameters/Isa LeanVM/Parameters/Whir \
-                    LeanVM/Semantics/Lemmas LeanVM/Semantics/KeccakCells; do \
+                    LeanVM/Semantics/Lemmas LeanVM/Protocol/KeccakHash \
+                    LeanVM/Semantics/KeccakBytes LeanVM/Semantics/KeccakCells; do \
            lean -R /opt/leanvm/formal/lean_vm "/opt/leanvm/formal/lean_vm/$mod.lean" \
              -o "/opt/extra-lean/lib/$mod.olean" -i "/opt/extra-lean/lib/$mod.ilean"; \
          done; \
