@@ -1449,9 +1449,9 @@
         },
         {
           "id": "IV-H",
-          "title": "Hegota EIP-8141 & EIP-8151 Execution Proofs in ethereum/EthLib@pq (EL-A1 / EL-A1-v2 secp256k1 0x81a1, Proof-Frame Elision Bridge, ERC-2612/Permit2, Multisig Liveness & Paymaster 0x01 vs 0x81a1)",
-          "shortTitle": "Hegota EIP-8141 and EIP-8151 proofs in ethereum/EthLib",
-          "shortLine": "EL-A1-v2, proof-frame elision, ERC-2612, multisig v2, and paymaster are proved; open now: ecrecover opt-in isolation v2 and contract proof-frame isolation.",
+          "title": "EthLib Exemplar-Driven Repo-Wide Bug-Hunting, Parallel SOUNDNESS.md Rule Characterization & Hegota EIP-8141/8151 Proofs (ethereum/EthLib)",
+          "shortTitle": "EthLib bug-hunting and parallel rule characterization",
+          "shortLine": "#1: sweep EthLib#6386/#6399/#6390/#6588/#1344 bug patterns across CL/gossip, frames and APIs. #2: characterize parallel SOUNDNESS.md rules via pq-evm-blueprints.",
           "targets": [
             "EthLib",
             "EIP-8141 · 8298",
@@ -1462,22 +1462,22 @@
             "validators"
           ],
           "priorityRank": 1,
-          "whyItMatters": "Nine EthLib execution proofs from this track already merged upstream into ethereum/EthLib (pq), and EL-A1-v2, proof-frame elision, ERC-2612, multisig v2, and paymaster divergence are settled. The open Hegota milestones are ethlib-eip8151-ecrecover-optin-isolation-v2 (replacing retired v1 per #472) and ethlib-eip8141-contract-proof-frame-isolation.",
+          "whyItMatters": "Stateless RLP/SSZ/ALU/gas/trie/SSTORE already passed 2.89M differential inputs, while stateful consensus/gossip, Hegota frame transactions, JSON-RPC/Engine/Builder/Beacon APIs, and ~1,600 touched SOUNDNESS.md rules still hold real gaps. Generalizing from EthLib#6386, #6399, #6390, #6588, #1344, and #6339/#6587/#6589 surfaces top-level bugs and upstream-ready proofs.",
           "acceptanceCriteria": [
-            "Prove an open Hegota milestone over EthLib@7e6e4b9152 with 0 custom statement definitions: ethlib-eip8151-ecrecover-optin-isolation-v2 (replacing retired v1 per #472, restated over Ecdsa.recover) or ethlib-eip8141-contract-proof-frame-isolation.",
-            "Or close remaining EIP-8141/8151 contract proof-frame and ECRECOVER opt-in isolation invariants ready for direct upstream PRs against ethereum/EthLib (base: pq).",
-            "Satisfy ethlibLint: true (zero mentions or links to consensus-specs, execution-specs or pyspec in Lean text or comments) and keep proofs independent of the gated #5690-#5692 Bogota EIPs."
+            "#1 Bug-Hunting: submit a runnable Lean decide/eval counterexample at a supported top-level protocol, verifier, or API entrypoint on valid parameters (no helper-only precondition stripping) generalizing EthLib#6386 (gossip vs. fork-choice), #6399/#6390 (empty-range/OOB/default-fallback ordering), #6588 (Snappy/RLP/SSZ/devp2p/reqresp/eth72 framing), or pq-evm-blueprints#1344 (EIP-8141/7702/blob RPC/Engine/Beacon/Builder APIs); or close remaining Hegota milestones such as ethlib-eip8151-ecrecover-optin-isolation-v2.",
+            "#2 Parallel Rule Characterization (SOUNDNESS.md): check ethereum/EthLib/pulls first to skip anything already open upstream, then use #6339 (PeerDAS matrix), #6587 (sync-committee error envelope), #6589 (block access-list membership), and #6504–#6534 as pattern templates to characterize uncharacterized sibling rules elsewhere in EthLib.",
+            "Anti-spam & lint gate: submit strictly via MuncleUscles/pq-evm-blueprints PRs—NEVER file directly on ethereum/EthLib; satisfy ethlibLint: true (zero custom wrapper structs in theorem statements; no consensus-specs, execution-specs, or pyspec names/links in theorem statements)."
           ],
           "beneficiaries": [
-            "ethereum/EthLib (#5604, #5689)",
+            "ethereum/EthLib (CL/EL/APIs & SOUNDNESS.md)",
             "EIP-8141 frame transactions & protocol verifiers",
-            "EIP-8483 PQ registration predeploys"
+            "Consensus & execution clients"
           ],
           "goalId": "EthLib5604_ProtocolVerifierSecp256k1",
           "track": "pq-evm-blueprints",
           "priorityTag": "Recommended #1",
-          "plainTitle": "Prove Hegota EIP-8141 and EIP-8151 safety in EthLib.",
-          "plainLine": "Nine EthLib proofs already merged upstream. Next: secp256k1 verifier completeness, proof-frame elision, and EIP-8151 migration safety."
+          "plainTitle": "Hunt EthLib spec bugs and characterize parallel rules.",
+          "plainLine": "Generalize from EthLib#6386, #6399, #6390, #6588 and #1344 to find top-level mismatches, or characterize sibling SOUNDNESS.md rules via pq-evm-blueprints PRs."
         },
         {
           "id": "IV-I",

@@ -478,8 +478,14 @@
       "id": "pq-evm-blueprints",
       "name": "Post-Quantum EVM & QROM Blueprints",
       "readme": "https://github.com/MuncleUscles/pq-evm-blueprints#readme",
-      "openDirections": 1,
+      "openDirections": 2,
       "goals": [
+        {
+          "id": "GoalEthLib_BugHuntAndCharacterization",
+          "tier": "Frontier",
+          "state": "open",
+          "plain": "EthLib Spec & Edge-Case Bug-Hunting (#1) and Parallel SOUNDNESS.md Rule Characterization (#2): generalize concrete bug exemplars (EthLib#6386 gossip vs. fork-choice/block-transition mismatch; #6399/#6390 empty-range/out-of-bounds/default-fallback ordering; #6588 Snappy overlong-preamble codec framing across RLP/SSZ/devp2p/reqresp/eth72; pq-evm-blueprints#1344 EIP-8141/EIP-7702/blob variants in JSON-RPC, Engine, Beacon, and Builder/Relay APIs) across stateful consensus/gossip, Hegotá frames, APIs, and fork boundaries (stateless RLP/SSZ/ALU/gas/trie/SSTORE already passed 2.89M differential inputs); or check ethereum/EthLib/pulls first to skip open upstream PRs and use #6339, #6587, #6589, and #6504–#6534 as pattern templates to characterize parallel touched SOUNDNESS.md rules elsewhere in EthLib. Gate: runnable Lean decide/eval counterexample at a supported top-level protocol/verifier/API entrypoint on valid params (no helper-only precondition stripping) or zero-wrapper ethlibLint theorems, submitted strictly via MuncleUscles/pq-evm-blueprints PRs and NEVER filed directly on ethereum/EthLib."
+        },
         {
           "id": "W3B.KoalaBearQuinticIrred",
           "tier": "Target",

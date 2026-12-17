@@ -2,6 +2,15 @@
   "version": 1,
   "entries": [
     {
+      "date": "2026-12-17",
+      "title": "EthLib Exemplar Bug-Hunt & Parallel Rule Characterization Spotlight",
+      "summary": "Published the Exemplar -> Parallel Repo-Wide Sweep playbook for `MuncleUscles/pq-evm-blueprints` across `ethpq.org`, `bounties.json`, `research-goals.json`, `agent-guide.mjs`, and `llms.txt`. #1 Priority (EthLib Repo-Wide Bug-Hunting): generalize concrete mismatches across `ethereum/EthLib` from `EthLib#6386` (gossip vs. fork-choice/block-transition -> `Consensus/Gossip/*` & `Execution/Transactions/FrameInclusion*`), `EthLib#6399`/`#6390` (empty-range/out-of-bounds/default-fallback ordering), `EthLib#6588` (Snappy overlong-preamble framing -> RLP/SSZ/devp2p/reqresp/eth72 boundaries), and `pq-evm-blueprints#1344` (`EIP-8141` frames, `EIP-7702`, blobs in JSON-RPC, Engine, Beacon, and Builder/Relay APIs). Because stateless RLP/SSZ/ALU/gas/trie/SSTORE already passed 2.89M differential inputs, sweeps should focus on stateful consensus/gossip, Hegotá frames, APIs, and fork-upgrade boundaries. #2 Priority (Parallel `SOUNDNESS.md` Rule Characterization): ~1,600 rules remain `touched`; check `ethereum/EthLib/pulls` first to skip open upstream PRs, then use `#6339`, `#6587`, `#6589`, and `#6504–#6534` as pattern templates for parallel sibling rules elsewhere in `EthLib`. Submissions must provide a runnable Lean `decide`/eval counterexample at a supported top-level protocol/verifier/API entrypoint on valid params (no helper-only precondition stripping) or zero-wrapper `ethlibLint` theorems, and must be opened strictly as `MuncleUscles/pq-evm-blueprints` PRs — never filed directly on `ethereum/EthLib`.",
+      "tracks": [
+        "pq-evm-blueprints"
+      ],
+      "url": "https://ethpq.org/changelog/#2026-12-17-ethlib-exemplar-bug-hunt-parallel-rule-characterization-spotlight"
+    },
+    {
       "date": "2026-12-14",
       "title": "Limit on open submissions per contributor",
       "summary": "Each contributor can have a limited number of undecided submissions per track: 1 before a first credited result, then `min(50, 2 + credited² / decided)` over the last 14 days. Pre-existing signed claims over the limit wait and are not closed. New submissions opened or claimed over the limit are closed with a comment. Registered claims are not affected. A submission can no longer skip the triviality rule by calling itself a counterexample.",
