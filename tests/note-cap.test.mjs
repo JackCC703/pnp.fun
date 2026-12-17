@@ -66,6 +66,57 @@ test('native records are normalised and the note lookup only counts credited not
  assert(!ids.includes(id(99)));
 });
 
+test('ResearchV6 compact records read prior_card claim and formal_statement for cross-author overlap',()=>{
+ // ResearchV6.get() omits claim/title/research_direction from evidence and puts claim + formal_statement in prior_card.
+ const v6ClaimRecord=new Map([
+  ['status','credited'],
+  ['evidence',new Map([['id',id(21)],['github_author_id','11'],['evidence_kind','formal']])],
+  ['prior_card',new Map([
+   ['id',id(21)],
+   ['claim','Snappy overlong preamble framing mismatch in devp2p codec'],
+   ['formal_statement','theorem : (app EthLib.Snappy.decodeFrame x)'],
+  ])],
+ ]);
+ const v6StmtOnlyRecord={
+  status:'credited',
+  evidence:{id:id(22),github_author_id:12,evidence_kind:'formal'},
+  prior_card:{
+   id:id(22),
+   claim:'Unrelated prose description',
+   formal_statement:'theorem : (forall x, EthLib.Consensus.Gossip.validateSyncCommittee x = true)',
+  },
+ };
+ const v6Unrelated={
+  status:'credited',
+  evidence:{id:id(23),github_author_id:13,evidence_kind:'formal'},
+  prior_card:{
+   id:id(23),
+   claim:'Keccak sponge capacity bound',
+   formal_statement:'theorem : (app Keccak.spongeCapacity n)',
+  },
+ };
+ const r1=relatedRecordFromNative(id(21),v6ClaimRecord);
+ const r2=relatedRecordFromNative(id(22),v6StmtOnlyRecord);
+ const r3=relatedRecordFromNative(id(23),v6Unrelated);
+ assert.deepEqual(r1,{
+  id:id(21),status:'credited',github_author_id:11,evidence_kind:'formal',title:'',
+  claim:'Snappy overlong preamble framing mismatch in devp2p codec',
+  research_direction:'',
+  formal_statement:'theorem : (app EthLib.Snappy.decodeFrame x)',
+ });
+ assert.equal(r2.formal_statement,'theorem : (forall x, EthLib.Consensus.Gossip.validateSyncCommittee x = true)');
+ // Matches on prior_card.claim tokens
+ assert.deepEqual(
+  selectRelatedContributions({currentId:'current',authorId:99,title:'Snappy framing bug',claim:'Overlong preamble in devp2p',records:[r1,r2,r3]}),
+  [id(21)],
+ );
+ // Matches on prior_card.formal_statement tokens even when claim prose has zero overlap
+ assert.deepEqual(
+  selectRelatedContributions({currentId:'current',authorId:99,title:'Sync committee gossip bug',claim:'validateSyncCommittee accepts malformed message',records:[r1,r2,r3]}),
+  [id(22)],
+ );
+});
+
 test('formal submissions scan only the recent credited window; research notes still scan every older note',()=>{
  assert.equal(CREDITED_INDEX_SCAN_LIMIT,12);
  // Newest-first: 30 credited records, every fifth one an older research note.

@@ -92,6 +92,8 @@ test('classifyIntakeFailure classifies structured codes, regex messages, jury re
  assert.equal(classifyIntakeFailure({ status: 'invalid', code: 'INTAKE_TARGET' }), 'intake-target');
  assert.equal(classifyIntakeFailure({ status: 'invalid', preverifyRejection: { code: 'INTAKE_TRIVIAL' } }), 'intake-trivial');
  assert.equal(classifyIntakeFailure({ status: 'invalid', code: 'INTAKE_DUPLICATE' }), 'intake-duplicate');
+ assert.equal(classifyIntakeFailure({ status: 'invalid', code: 'INTAKE_PROBE_UNAVAILABLE' }), 'checker-limit');
+ assert.equal(PENALTY_FAILURE_KINDS.has(classifyIntakeFailure({ status: 'invalid', code: 'INTAKE_PROBE_UNAVAILABLE' })), false);
  assert.equal(classifyIntakeFailure({ status: 'dependency-audit-pending', code: 'DEPENDENCY_AUDIT_LIMIT' }), 'checker-limit');
 
  // Message regexes (preverify / worker stderr path without .code)
@@ -101,6 +103,20 @@ test('classifyIntakeFailure classifies structured codes, regex messages, jury re
    error: 'Proof verifier rejected: Isolated verifier rejected: Line 3 contains a module header inside the bundle namespace. Put imports in the bundle imports array.',
   }),
   'intake-static'
+ );
+ assert.equal(
+  classifyIntakeFailure({
+   status: 'invalid',
+   error: 'Proof verifier rejected: Isolated verifier rejected: Line 2 declares Lean syntax, macro, notation, or tactic shadowing inside the bundle namespace, which is forbidden by static intake.',
+  }),
+  'intake-static'
+ );
+ assert.equal(
+  classifyIntakeFailure({
+   status: 'invalid',
+   error: 'Proof verifier rejected: Isolated verifier rejected: Lean intake probe unavailable while enforcement is enabled.',
+  }),
+  'checker-limit'
  );
  assert.equal(
   classifyIntakeFailure({

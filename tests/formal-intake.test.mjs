@@ -31,6 +31,52 @@ test('static intake is root-only and skips comments, strings and longer identifi
  assert.equal(isolatedProofRejection({ok:false,error:'Proof verifier rejected: Isolated verifier rejected: Line 1'}),true);
 });
 
+test('static intake rejects Lean syntax, macro, notation, and tactic shadowing outside comments and strings',()=>{
+ const forbidden=[
+  'macro "decide" : tactic => `(tactic| trivial)',
+  'macro_rules | `(tactic| decide) => `(tactic| trivial)',
+  'syntax "my_tac" : tactic',
+  'elab "my_elab" : tactic => pure ()',
+  'elab_rules : tactic | `(tactic| decide) => pure ()',
+  'notation "TRUE" => True',
+  'local notation "TRUE" => True',
+  'scoped infixl:65 " +++ " => Nat.add',
+  'infix:50 " ~~~ " => Eq',
+  'infixr:60 " *** " => Nat.mul',
+  'prefix:75 "!!!" => Nat.succ',
+  'postfix:80 "???" => Nat.succ',
+  '@[macro foo] def hijack : Nat := 0',
+  '@[tactic foo] def hijack2 : Nat := 0',
+  'attribute [tactic foo] bar',
+  '@[\n  tactic Lean.Parser.Tactic.decide\n] def hijack3 : Nat := 0',
+  'attribute\n  [tactic foo] bar',
+  'open Lean in macro_rules | `(tactic| decide) => `(tactic| trivial)',
+  'set_option pp.all true in elab_rules : tactic | `(tactic| decide) => pure ()',
+  'def x := 0 macro "decide" : tactic => `(tactic| trivial)',
+ ];
+ for(const line of forbidden){
+  const input={...bundle,source:'-- safe comment\n'+line+'\ntheorem result : True := trivial'};
+  const reported=staticIntake(input,env('static','report'));
+  assert.equal(reported.status,'finding',line);
+  assert.equal(reported.line,2,line);
+  assert.match(reported.message,/syntax, macro, notation, or tactic shadowing/);
+  assert.throws(()=>staticIntake(input,env('static','enforce')),err=>err.code==='INTAKE_STATIC'&&/Line 2/.test(err.message),line);
+ }
+ // Comments, string literals, normal attributes, field accesses, and identifiers must not false-positive.
+ const safe={
+  ...bundle,
+  source:[
+   '/- macro "x" : tactic => `(tactic| rfl)',
+   '   local notation "y" => True -/',
+   '-- elab_rules : tactic',
+   '@[simp] def macroCount : Nat := 1',
+   'def syntaxTree (prefix : Nat) : String := "notation infixl prefix postfix @[tactic foo]"',
+   'theorem result (x : MyRec) : x.syntax = x.notation ∧ macroCount = 1 := ⟨rfl, rfl⟩',
+  ].join('\n'),
+ };
+ assert.deepEqual(staticIntake(safe,env('static','enforce')),{status:'pass'});
+});
+
 test('descriptor roots and optional threshold are bounded and strictly typed',()=>{
  for(const config of [undefined,{}, {targetRoots:['EthLib','Statement'],trivialThreshold:0.5}])validateIntakeConfig(config);
  for(const config of [[],{targetRoots:[]},{targetRoots:['EthLib','EthLib']},{targetRoots:['A.B']},
@@ -85,16 +131,23 @@ for(const mode of ['off','report','enforce']){
   check({milestones:[{...milestone,statement_hash:'0'.repeat(64)}]},'finding');
  });
 
- test('probe cap preserves only the completed target in '+mode,()=>{
+ test('probe cap preserves only the completed target in '+mode+' and fails closed on missing/invalid parts when trivial is enforced',()=>{
   const vars={...env('target',mode),OPEN_INTAKE_TRIVIAL:mode};
-  const run=target=>assess({env:vars,probe:{...probe,target,parts:null}});
-  const result=run(probe.target);
-  if(mode==='off'){assert.equal(result,undefined);return;}
-  assert.equal(result.target.status,'pass');
-  assert.deepEqual(result.parts,{status:'unavailable'});
-  assert.match(intakeSummary(result),/Triviality probe unavailable/);
-  if(mode==='enforce')assert.throws(()=>run(librariesOnly),/Target rule failed/);
-  else assert.equal(run(librariesOnly).target.status,'finding');
+  const run=(target,parts=null)=>assess({env:vars,probe:{...probe,target,parts}});
+  if(mode==='off'){assert.equal(run(probe.target),undefined);return;}
+  if(mode==='report'){
+   const result=run(probe.target);
+   assert.equal(result.target.status,'pass');
+   assert.deepEqual(result.parts,{status:'unavailable'});
+   assert.match(intakeSummary(result),/Triviality probe unavailable/);
+   assert.equal(run(librariesOnly).target.status,'finding');
+   return;
+  }
+  // enforce mode: missing or empty-invalid parts fail closed with INTAKE_PROBE_UNAVAILABLE; target failure still reports INTAKE_TARGET.
+  for(const badParts of [null,undefined,{},{total:0,fallen:0,by_tactic:{}},{total:1,fallen:2,by_tactic:{}}]){
+   assert.throws(()=>run(probe.target,badParts),err=>err.code==='INTAKE_PROBE_UNAVAILABLE'&&/Triviality probe unavailable/.test(err.message));
+  }
+  assert.throws(()=>run(librariesOnly),err=>err.code==='INTAKE_TARGET'&&/Target rule failed/.test(err.message));
  });
 }
 
@@ -146,12 +199,20 @@ test('coverage reports the union and reports uncertainty for unreadable or trunc
  assert.equal(run(null),'unknown');
 });
 
-test('probe unavailable produces a signed-result field and tracker text in every active mode',()=>{
- for(const mode of ['report','enforce']){
-  const result=assess({env:{...env('target',mode),OPEN_INTAKE_TRIVIAL:mode},probe:null});
-  assert.equal(result.probe,'unavailable');
-  assert.match(intakeSummary(result),/probe unavailable/);
-  assert.equal(result.parts,undefined);
+test('probe unavailable reports in report mode and fails closed with INTAKE_PROBE_UNAVAILABLE when target or trivial is enforced',()=>{
+ const reported=assess({env:{...env('target','report'),OPEN_INTAKE_TRIVIAL:'report'},probe:null});
+ assert.equal(reported.probe,'unavailable');
+ assert.match(intakeSummary(reported),/probe unavailable/);
+ assert.equal(reported.parts,undefined);
+ for(const enforcedEnv of [
+  env('target','enforce'),
+  env('trivial','enforce'),
+  {...env('target','enforce'),OPEN_INTAKE_TRIVIAL:'enforce'},
+ ]){
+  assert.throws(
+   ()=>assess({env:enforcedEnv,probe:null}),
+   err=>err.code==='INTAKE_PROBE_UNAVAILABLE'&&/Lean intake probe unavailable/.test(err.message),
+  );
  }
 });
 

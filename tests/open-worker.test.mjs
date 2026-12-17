@@ -586,6 +586,20 @@ test('full Lean evidence binds source, semantic statement, pins and every kernel
   const attestation=await signedAttestation({...base,intake},claim);
   assert.equal((await verifyPreverifyEnvelope({...old,attestation},binding)).attestation.evidence.intake.probe,'unavailable');
   assert.equal(await openEvidenceJSON({...binding,attestation}),await openEvidenceJSON({...binding,attestation:historic}));
+  // Newly constructed formal evidence with an available intake probe includes compact intake_automation in context.
+  const closedIntake={static:{status:'pass'},probe:'available',parts:{fallen:1,total:1,by_tactic:{simp_all:1},threshold:0.5,status:'finding'}};
+  const closedAtt=await signedAttestation({...base,intake:closedIntake},claim);
+  const closedEvidence=await openEvidenceJSON({...binding,attestation:closedAtt});
+  assert.equal(JSON.parse(JSON.parse(closedEvidence).context).intake_automation,'1/1 closed (simp_all)');
+  // Replaying that newly constructed evidence stays byte-identical.
+  assert.equal(await openEvidenceJSON({...binding,attestation:closedAtt,cached:closedEvidence}),closedEvidence);
+  // Zero-closed probe renders "0/1 closed" without trailing parens.
+  const openIntake={static:{status:'pass'},probe:'available',parts:{fallen:0,total:1,by_tactic:{},threshold:0.5,status:'pass'}};
+  const openAtt=await signedAttestation({...base,intake:openIntake},claim);
+  assert.equal(JSON.parse(JSON.parse(await openEvidenceJSON({...binding,attestation:openAtt})).context).intake_automation,'0/1 closed');
+  // Replaying an already-registered legacy cached evidenceJSON (created without intake_automation) stays byte-identical!
+  const legacyCached=await openEvidenceJSON({...binding,attestation:historic});
+  assert.equal(await openEvidenceJSON({...binding,attestation:closedAtt,cached:legacyCached}),legacyCached);
  }
  const options={...f,artifactText};
  assert.equal(validateOpenResult(result,options),result);
@@ -953,10 +967,11 @@ test('compact V6 headers select the same related IDs with and without cached pro
  };
  const load=cache=>prepareOpenPriorContext({deployment,entries,native,priorCache:cache,
   attestation:priorAttestation('formal'),candidate:{id:'next'},authorId:AUTHOR});
- // The current selector uses the compact evidence header, where only the same author matches.
- assert.deepEqual(await load(),ids.slice(1));
- assert.deepEqual(await load(priorCache),ids.slice(1));
- assert.deepEqual(await load(priorCache),ids.slice(1));
+ // Compact V6 headers read prior_card claim/formal_statement: same-author IDs first, then cross-author overlap.
+ const expected=[...ids.slice(1),ids[0]];
+ assert.deepEqual(await load(),expected);
+ assert.deepEqual(await load(priorCache),expected);
+ assert.deepEqual(await load(priorCache),expected);
  assert.deepEqual(reads,[...ids,...ids]);
 });
 

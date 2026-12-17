@@ -76,11 +76,12 @@ const CODE_TO_FAILURE_KIND = new Map([
  ['INTAKE_TARGET', 'intake-target'],
  ['INTAKE_TRIVIAL', 'intake-trivial'],
  ['INTAKE_DUPLICATE', 'intake-duplicate'],
+ ['INTAKE_PROBE_UNAVAILABLE', 'checker-limit'],
  ['DEPENDENCY_AUDIT_LIMIT', 'checker-limit'],
  ['NOTE_ACCOUNT_LIMIT', 'state'],
 ]);
 
-const CHECKER_LIMIT_RE = /Full verifier timed out|Verifier process timed out|Ratchet verifier timed out \(not judged\)|CaDiCaL exhausted its deterministic budget|Z3 returned unknown|path budget exhausted|step budget exhausted|maximum number of heartbeats|Verifier output exceeded bound|Serialized proof node bound|Serialized proof exceeds size bound|Stage module objects exceed bound|Total serialized export exceeds bound|Stage output frame exceeds bound|Credited dependency closure|isolated verification did not finish|reached its limit tracing dependency credit|Stack space overflow|Heap exhausted|std::bad_alloc|out of memory|maximum recursion depth exceeded|overflowed its stack|stack overflow|WHNF|fuel|memory|oom|Killed|exceed 32768-byte|exceeds the contract limit|Verifier stdout exceeds bound|Verifier stderr exceeds bound|Proof reference reduction budget exceeded/i;
+const CHECKER_LIMIT_RE = /Full verifier timed out|Verifier process timed out|Ratchet verifier timed out \(not judged\)|CaDiCaL exhausted its deterministic budget|Z3 returned unknown|path budget exhausted|step budget exhausted|maximum number of heartbeats|Verifier output exceeded bound|Serialized proof node bound|Serialized proof exceeds size bound|Stage module objects exceed bound|Total serialized export exceeds bound|Stage output frame exceeds bound|Credited dependency closure|isolated verification did not finish|reached its limit tracing dependency credit|Stack space overflow|Heap exhausted|std::bad_alloc|out of memory|maximum recursion depth exceeded|overflowed its stack|stack overflow|WHNF|fuel|memory|oom|Killed|exceed 32768-byte|exceeds the contract limit|Verifier stdout exceeds bound|Verifier stderr exceeds bound|Proof reference reduction budget exceeded|Lean intake probe unavailable|Triviality probe unavailable/i;
 const EMPTY_ISOLATED_STAGE_RE = /Kernel .* rejected serialized proof: Isolated stage rejected input:\s*$/;
 const STATE_FAILURE_RE = /Canonical PR changed|PR changed|PR is not an open|Stale PR expired|Canonical branch|Submission slug already exists|Dependency must be credited|Dependency .* not credited|Credited dependency is not an exact canonical merge|does not beat the live best|at most 1 credited non-formal research note per track|statement or artifact already reserved credited or historical|Unregistered claim invalidated|Original signed comment became unavailable|Awaiting the contributor wallet|Stale claim|Selected comment does not belong to this PR author|Selected claim comment was edited|GitHub PR merge status is missing|Wrong native chain|Pinned Lean image ID required|Pinned TRUSTED_RATCHET_IMAGE|Proof verifier used a different Lean image|live contract code differs from the reviewed deployment source|native configuration or role mismatch/i;
 
@@ -191,7 +192,7 @@ export function classifyIntakeFailure(report) {
  }
 
  const text = String(report.error ?? report.registrationRejection?.reason ?? '');
- if (/Line \d+ contains a module header inside the bundle namespace\./.test(text)) return 'intake-static';
+ if (/Line \d+ contains a module header inside the bundle namespace\.|Line \d+ declares Lean syntax, macro, notation, or tactic shadowing inside the bundle namespace/.test(text)) return 'intake-static';
  if (/Target rule failed\s*[—-]/.test(text)) return 'intake-target';
  if (/Triviality rule failed \(\d+\/\d+ parts closed/.test(text)) return 'intake-trivial';
  if (/Identical statement already credited as /.test(text)) return 'intake-duplicate';

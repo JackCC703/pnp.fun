@@ -1300,6 +1300,87 @@ class FullLeanDataTests(unittest.TestCase):
                     verifier.policy_input(types.SimpleNamespace(
                         policy=str(pf), policy_hash=sha(pf.read_bytes()), repository=base_pol['repository']))
 
+    def test_baseline_only_statement_rejects_dependency_defs_in_statement_while_allowing_dep_lemmas_in_proof(self):
+        with tempfile.TemporaryDirectory() as temp:
+            inp = Path(temp)
+            dep_hash = 'c' * 64
+            root_hash = 'd' * 64
+            dep_prefix = 'B_' + dep_hash
+            root_prefix = 'B_' + root_hash
+            dep_thm = dep_prefix + '.Contribution.result'
+            root_thm = root_prefix + '.Contribution.result'
+
+            base = Fixture(); ty, proof = base.base()
+            prop = base.expr('sort', 0)
+            for ax in ALLOWED_AXIOMS:
+                base.rows.append({'axiom': {'name': base.name(ax), 'levelParams': [], 'type': ty, 'isUnsafe': False}})
+
+            dep = copy.deepcopy(base)
+            dep_def = dep_prefix + '.CreditedDef'
+            dep.rows.append({'def': {'name': dep.name(dep_def), 'levelParams': [], 'type': prop,
+                                     'value': ty, 'hints': 'abbrev', 'safety': 'safe', 'all': []}})
+            dep.thm(dep_thm, ty, proof)
+
+            def write_plan_files(cand_fixture):
+                for fname, rows in [('baseline.ndjson', base.rows), ('dependency-0.ndjson', dep.rows), ('candidate.ndjson', cand_fixture.rows)]:
+                    (inp / fname).write_text(''.join(json.dumps(r) + '\n' for r in rows))
+
+            def make_plan(**extra):
+                return {
+                    'policy_version': 7,
+                    'bundle_hash': root_hash,
+                    'theorem': root_thm,
+                    'primitives': [],
+                    'dependencies': [{'id': 'dep-0', 'bundle_hash': dep_hash, 'theorem': dep_thm, 'file': 'dependency-0.ndjson', 'ancestors': []}],
+                    'direct': [{'id': 'dep-0', 'theorem': dep_thm}],
+                    **extra,
+                }
+
+            # Case 1: Candidate statement uses ONLY baseline `True`, while proof body uses credited dependency lemma `dep_thm`.
+            ok_cand = copy.deepcopy(dep)
+            ok_cand.thm(root_thm, ty, ok_cand.const(dep_thm))
+            write_plan_files(ok_cand)
+            report_ok = audit_driver.run(make_plan(baseline_only_statement=True), base=inp)
+            self.assertEqual(report_ok['proof_body_uses'], ['dep-0'])
+
+            # Case 2: Candidate statement references credited dependency `def` (`B_<dep>.CreditedDef`).
+            # Allowed under no_self_defs_in_statement=True, but REJECTED under baseline_only_statement=True.
+            dep_def_stmt_cand = copy.deepcopy(dep)
+            dep_def_stmt_cand.thm(root_thm, dep_def_stmt_cand.const(dep_def), dep_def_stmt_cand.const(dep_thm))
+            write_plan_files(dep_def_stmt_cand)
+            self.assertEqual(audit_driver.run(make_plan(no_self_defs_in_statement=True), base=inp)['proof_body_uses'], ['dep-0'])
+            with self.assertRaisesRegex(ValueError, 'baseline_only_statement.*CreditedDef'):
+                audit_driver.run(make_plan(baseline_only_statement=True), base=inp)
+
+            # Non-boolean baseline_only_statement fails closed.
+            with self.assertRaisesRegex(ValueError, 'Boolean baseline_only_statement'):
+                audit_driver.run(make_plan(baseline_only_statement='yes'), base=inp)
+
+            # policy_input validates baselineOnlyStatement boolean flag.
+            base_pol = {
+                'version': 7, 'problem': 'post-quantum-signatures',
+                'repository': 'MuncleUscles/post-quantum-signatures', 'branch': 'research',
+                'objective': 'Formal post-quantum signature security bounds over EthLib.',
+                'toolchain': 'lean4:4.36.0', 'allowed_axioms': ALLOWED_AXIOMS, 'admission': 'open',
+                'notes': 'Isolated serialized proof validation with pinned EthLib.',
+                'mathlib': {'repository': 'leanprover-community/mathlib4', 'commit': MATHLIB_COMMIT},
+                'libraries': copy.deepcopy(V7_LIBRARIES),
+                'checker': 'serialized-kernels-v1',
+            }
+            for extra, expected in [({'baselineOnlyStatement': True}, True),
+                                    ({'baselineOnlyStatement': False}, False),
+                                    ({}, False)]:
+                pf = inp / 'pol-baseline.json'
+                pf.write_text(json.dumps({**base_pol, **extra}, indent=2) + '\n')
+                _, loaded = verifier.policy_input(types.SimpleNamespace(
+                    policy=str(pf), policy_hash=sha(pf.read_bytes()), repository=base_pol['repository']))
+                self.assertIs(verifier.policy_baseline_only_statement(loaded), expected)
+            pf = inp / 'bad-pol-baseline.json'
+            pf.write_text(json.dumps({**base_pol, 'baselineOnlyStatement': 'true'}, indent=2) + '\n')
+            with self.assertRaisesRegex(ValueError, 'Boolean baselineOnlyStatement'):
+                verifier.policy_input(types.SimpleNamespace(
+                    policy=str(pf), policy_hash=sha(pf.read_bytes()), repository=base_pol['repository']))
+
     def test_ethlib_contributing_lint_and_policy_flag_parity(self):
         # Clean FullLean v2 bundle with docstrings, vector/array literals, primes, and kernel decide passes.
         clean_src = (

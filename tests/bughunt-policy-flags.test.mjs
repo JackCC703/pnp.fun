@@ -7,6 +7,7 @@ import {execFileSync} from 'node:child_process';
 import {FULL_LEAN,V7_LIBRARIES} from '../src/full-lean.mjs';
 import {
  assertResearchNoteRustRepro,
+ currentArtifactValidationOptions,
  loadOpenProblem,
  policyAllowResearchNotes,
  policyResearchNoteRequireRustRepro,
@@ -14,6 +15,10 @@ import {
  validateOpenArtifactBytes,
  validateOpenSubmission,
 } from '../src/open-research.mjs';
+import {noteResult,verifyOpenAttestation} from '../github/open-verify.mjs';
+import {canonical,digest} from '../src/security.mjs';
+import {privateKeyToAccount} from 'viem/accounts';
+const ATTESTATION_DOMAIN='Open Mathematics open research attestation v5\n';
 import {policyEvidenceKinds} from '../src/ratchet.mjs';
 
 const json=value=>JSON.stringify(value,null,2)+'\n';
@@ -181,14 +186,33 @@ test('researchNoteRequireRustRepro enforces crates/.../*.rs path and fenced rust
  assert.throws(()=>loadOpenProblem(bad.dir,{requireDeployment:false}),/researchNoteRequireRustRepro must be a boolean/);
 });
 
-test('scripts/verify_full_lean.py accepts Policy v7 allowResearchNotes and researchNoteRequireRustRepro booleans and rejects non-booleans',()=>{
- const okFixture=problemFixture(v7Policy({allowResearchNotes:false,researchNoteRequireRustRepro:true}));
- const out=execFileSync('python3',['-c',
+test('scripts/verify_full_lean.py accepts Policy v7 allowResearchNotes and researchNoteRequireRustRepro booleans and rejects non-booleans and contradictory flags',()=>{
+ const okBothTrue=problemFixture(v7Policy({allowResearchNotes:true,researchNoteRequireRustRepro:true}));
+ const out1=execFileSync('python3',['-c',
   'import sys, types; sys.path.insert(0, "scripts"); import verify_full_lean as v; ' +
-  `args = types.SimpleNamespace(policy=${JSON.stringify(path.join(okFixture.dir,'.open-math/open-policy.json'))}, policy_hash=${JSON.stringify(okFixture.policyHash)}, repository="MuncleUscles/pq-evm-blueprints"); ` +
+  `args = types.SimpleNamespace(policy=${JSON.stringify(path.join(okBothTrue.dir,'.open-math/open-policy.json'))}, policy_hash=${JSON.stringify(okBothTrue.policyHash)}, repository="MuncleUscles/pq-evm-blueprints"); ` +
   '_, parsed = v.policy_input(args); print(parsed["allowResearchNotes"], parsed["researchNoteRequireRustRepro"])',
  ],{encoding:'utf8'});
- assert.equal(out.trim(),'False True');
+ assert.equal(out1.trim(),'True True');
+
+ const okBothFalse=problemFixture(v7Policy({allowResearchNotes:false,researchNoteRequireRustRepro:false}));
+ const out2=execFileSync('python3',['-c',
+  'import sys, types; sys.path.insert(0, "scripts"); import verify_full_lean as v; ' +
+  `args = types.SimpleNamespace(policy=${JSON.stringify(path.join(okBothFalse.dir,'.open-math/open-policy.json'))}, policy_hash=${JSON.stringify(okBothFalse.policyHash)}, repository="MuncleUscles/pq-evm-blueprints"); ` +
+  '_, parsed = v.policy_input(args); print(parsed["allowResearchNotes"], parsed["researchNoteRequireRustRepro"])',
+ ],{encoding:'utf8'});
+ assert.equal(out2.trim(),'False False');
+
+ const contradictory=problemFixture(v7Policy({allowResearchNotes:false,researchNoteRequireRustRepro:true}));
+ assert.throws(
+  ()=>loadOpenProblem(contradictory.dir,{requireDeployment:false}),
+  /contradictory policy flags: researchNoteRequireRustRepro cannot be true when allowResearchNotes is false/,
+ );
+ assert.throws(()=>execFileSync('python3',['-c',
+  'import sys, types; sys.path.insert(0, "scripts"); import verify_full_lean as v; ' +
+  `args = types.SimpleNamespace(policy=${JSON.stringify(path.join(contradictory.dir,'.open-math/open-policy.json'))}, policy_hash=${JSON.stringify(contradictory.policyHash)}, repository="MuncleUscles/pq-evm-blueprints"); ` +
+  'v.policy_input(args)',
+ ],{encoding:'utf8',stdio:'pipe'}),/Contradictory policy flags/);
 
  const badFixture=problemFixture(v7Policy({allowResearchNotes:'no'}));
  assert.throws(()=>execFileSync('python3',['-c',
@@ -196,4 +220,59 @@ test('scripts/verify_full_lean.py accepts Policy v7 allowResearchNotes and resea
   `args = types.SimpleNamespace(policy=${JSON.stringify(path.join(badFixture.dir,'.open-math/open-policy.json'))}, policy_hash=${JSON.stringify(badFixture.policyHash)}, repository="MuncleUscles/pq-evm-blueprints"); ` +
   'v.policy_input(args)',
  ],{encoding:'utf8',stdio:'pipe'}));
+});
+
+test('currentArtifactValidationOptions centralizes flags and verifyOpenAttestation enforces researchNoteRequireRustRepro server-side',async()=>{
+ const policy=v7Policy({problem:'verified-ethereum',repository:'MuncleUscles/verified-ethereum',ethlibLint:true,researchNoteRequireRustRepro:true});
+ assert.deepEqual(currentArtifactValidationOptions(policy),{
+  policyVersion:7,
+  ethlibLint:true,
+  researchNoteRequireRustRepro:true,
+ });
+ const loaded=loadOpenProblem(problemFixture(policy).dir,{requireDeployment:false});
+ const verifier=privateKeyToAccount('0x'+'22'.repeat(32));
+ const problem={
+  ...loaded,
+  deployment:{
+   repository:policy.repository,
+   branch:policy.branch,
+   chainId:61999,
+   contract:'0x'+'3'.repeat(40),
+   verifier:verifier.address,
+   minimumGitHubAccountAgeDays:1,
+  },
+ };
+ const submission=sampleSubmission({problem:'verified-ethereum',kind:'counterexample',evidenceKind:'research-note',slug:'rust-repro-gate'});
+ const submissionText=json(submission);
+ const claim={
+  version:4,domain:'https://muncleuscles.github.io',chainId:61999,problem:'verified-ethereum',
+  repository:policy.repository,pr:12,head:commit('b'),base:commit('c'),branch:'research',
+  contract:problem.deployment.contract,policy:loaded.policyHash,
+  submission_path:'research/submissions/rust-repro-gate.json',
+  submission_hash:sha256(Buffer.from(submissionText)),
+  wallet,nonce:'1'.repeat(32),expires:Date.parse('2027-01-01T00:00:00Z'),protocol_commit:commit('a'),
+ };
+ const claimDigest=digest(claim);
+ const createdAt='2026-12-17T12:00:00Z';
+ async function makeAttestation(noteText){
+  const evidence={
+   ...noteResult(problem,claim,noteText),
+   claim_digest:claimDigest,worker_commit:claim.protocol_commit,wallet,pr:12,chainId:61999,
+   contract:problem.deployment.contract,branch:'research',submission_path:claim.submission_path,
+   submission_hash:claim.submission_hash,submission_text:submissionText,github_author_id:42,
+   github_account_created_at:Math.floor(Date.parse('2020-01-01T00:00:00Z')/1000),
+   github_account_type:'User',comment_id:77,comment_created_at:createdAt,submission,
+   proof:noteText,evidence_kind:'research-note',artifact_path:submission.evidence.artifact_path,
+  };
+  const signature=await verifier.signMessage({message:ATTESTATION_DOMAIN+canonical(evidence)});
+  return {evidence,claimDigest,verifier:verifier.address,signature};
+ }
+ const vagueAtt=await makeAttestation('# Bug report\n\nNo crate path or rust test here.\n');
+ await assert.rejects(
+  verifyOpenAttestation(vagueAtt,{problem,claim,authorId:42,commentId:77,createdAt}),
+  /crates\/\.\.\.\/\*\.rs path and a fenced rust #\[test\] reproducer/,
+ );
+ const validAtt=await makeAttestation('# Bug report\n\nSee `crates/vm/src/lib.rs`:\n\n```rust\n#[test]\nfn repro() { assert_ne!(1, 2); }\n```\n');
+ const verified=await verifyOpenAttestation(validAtt,{problem,claim,authorId:42,commentId:77,createdAt});
+ assert.equal(verified.submission.evidence.kind,'research-note');
 });
