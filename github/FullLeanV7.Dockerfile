@@ -182,7 +182,7 @@ RUN mkdir -p /opt/riscv-zkvm && cd /opt/riscv-zkvm && git init \
  for dp, _, fns in os.walk(r, followlinks=True) for fn in fns if fn.endswith(\".olean\") \
  for rel, p in [(str(pathlib.Path(dp, fn).relative_to(r)), str(pathlib.Path(dp, fn).resolve()))]]; \
 req = [\"CompPoly/Fields/Binary/BF64.olean\", \"Statement/Theorems.olean\", \
-       \"Common/Indiff/Main.olean\", \"LeanXmss/Codec.olean\", \"XmssSecurity/Rpm.olean\", \
+       \"Common/Indiff.olean\", \"LeanXmss/Codec.olean\", \"XmssSecurity/Rpm.olean\", \
        \"Sphincs/Security.olean\", \"LeanSphincs/Model/SignatureScheme.olean\", \"LeanDa/End.olean\", \
        \"PqDas/Defs.olean\", \"LeanVM/Parameters/Field.olean\", \"OptimalOTS/WholeWords.olean\", \
        \"OptimalOTS/OracleAlgorithm.olean\", \"OptimalOTS/Riscv.olean\", \"RiscvZkvm/Rv64.olean\"]; \
