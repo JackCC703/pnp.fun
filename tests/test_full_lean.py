@@ -16,7 +16,9 @@ sys.path[:0] = [str(ROOT / 'lean'), str(ROOT / 'scripts')]
 from problem_check import sha, stable_json
 from full_lean.bundle import (
     parse_bundle, load_closure, assemble, theorem, ALLOWED_AXIOMS, MATHLIB_COMMIT, PRIOR_ETHLIB_COMMIT, LEGACY_ETHLIB_COMMIT,
-    V7_LIBRARIES, PRIOR_V7_LIBRARIES, LEGACY_V7_LIBRARIES, V7_MANIFEST_PINS, PRIOR_V7_MANIFEST_PINS, LEGACY_V7_MANIFEST_PINS,
+    ARKLIB_COMMIT, PQ_THEORY_VCVIO_COMMIT, PQ_THEORY_VCVIO_PR1547_COMMIT,
+    V7_LIBRARIES, PRIOR_V7_LIBRARIES, LEGACY_V7_LIBRARIES, PQ_THEORY_V7_LIBRARIES,
+    V7_MANIFEST_PINS, PRIOR_V7_MANIFEST_PINS, LEGACY_V7_MANIFEST_PINS, PQ_THEORY_V7_MANIFEST_PINS,
     V7_EXTRA_REPO_PINS, PRIOR_V7_EXTRA_REPO_PINS,
     lint_ethlib_source, require_ethlib_contributing, strip_lean_comments_and_strings,
 )
@@ -955,9 +957,14 @@ class FullLeanDataTests(unittest.TestCase):
             self.assertNotIn('libraries', res_v6['full_kernel'])
             self.assertNotIn('export_closure_hash', res_v6)
 
-            # Reviewed prior Dec 7 8-library (EthLib@7e6e4b91) and legacy 4-library (EthLib@212d502f)
-            # v7 policies remain valid while tampered commits still fail closed.
-            for expected_libs, fname in ((PRIOR_V7_LIBRARIES, 'prior-v7-policy.json'), (LEGACY_V7_LIBRARIES, 'legacy-v7-policy.json')):
+            # Reviewed prior Dec 7 8-library (EthLib@7e6e4b91), legacy 4-library (EthLib@212d502f),
+            # and pq-theory Wave 2 (ArkLib@08dd9464aa25 + VCVio@27feb655+#1547@60ceac56) v7 policies
+            # remain valid while tampered commits still fail closed.
+            for expected_libs, fname in (
+                (PRIOR_V7_LIBRARIES, 'prior-v7-policy.json'),
+                (LEGACY_V7_LIBRARIES, 'legacy-v7-policy.json'),
+                (PQ_THEORY_V7_LIBRARIES, 'pq-theory-v7-policy.json'),
+            ):
                 alt_policy = copy.deepcopy(policy)
                 alt_policy['libraries'] = copy.deepcopy(expected_libs)
                 alt_file = root_dir / fname
@@ -1023,6 +1030,64 @@ class FullLeanDataTests(unittest.TestCase):
                 self.assertIn(f'.lake/packages/{pkg} rev-parse HEAD)" = {rev}', prior_baseline_cmds[0])
             for repo_dir, rev in PRIOR_V7_EXTRA_REPO_PINS:
                 self.assertIn(f'git -C {repo_dir} rev-parse HEAD)" = {rev}', prior_baseline_cmds[0])
+
+            # pq-theory Wave 2 tracks (ArkLib@08dd9464aa25 + VCVio@27feb655+#1547@60ceac56) verify
+            # against PQ_THEORY_V7_MANIFEST_PINS and /opt/vcvio merge parents without EthLib/leansphincs.
+            pq_file = root_dir / 'pq-theory-v7-policy.json'
+            pq_args = copy.copy(args)
+            pq_args.policy = str(pq_file)
+            pq_args.policy_hash = sha(pq_file.read_bytes())
+            pq_args.syntax_only = False
+            pq_baseline_cmds = []
+            orig_export, orig_run, orig_env = verifier.export_candidate, verifier.run_container, os.environ.get('TRUSTED_LEAN_IMAGE')
+            os.environ['TRUSTED_LEAN_IMAGE'] = pinned_image
+            try:
+                def fake_pq_export(items, image, stage_dir, deadline, maximum=None, policy_version=6, check_kernels=True):
+                    stage_dir.mkdir(parents=True, exist_ok=True)
+                    out = stage_dir / 'proof.ndjson'; out.write_bytes(b'{"meta":{}}\n')
+                    src, imps = assemble(items, policy_version=policy_version)
+                    return out, src, imps
+                def fake_pq_run(directory, image, command, output, deadline, maximum=verifier.MAX_LOG, writable=False, trusted_code=False, policy_version=6):
+                    if output.name == 'modules.frames':
+                        script = (directory / 'run.sh').read_text()
+                        with open(output, 'wb') as out:
+                            for line in script.splitlines():
+                                if line.startswith('emit '):
+                                    data = b'{"meta":{}}\n' if line.split()[1].endswith('.ndjson') else b'olean'
+                                    out.write(line.split()[1].encode() + b' ' + str(len(data)).encode() + b'\n' + data)
+                    elif output.name == 'baseline.ndjson':
+                        pq_baseline_cmds.append(command[-1])
+                        output.write_bytes(b'{}')
+                    elif output.name == 'audit.json':
+                        output.write_text(json.dumps({
+                            'formal_statement': 'theorem : True',
+                            'statement_hash': '1' * 64,
+                            'definition_closure_hash': '2' * 64,
+                            'canonical_semantics': {'version': 1, 'type': '3' * 64, 'definitions': [], 'levelParams': []},
+                            'axioms': [],
+                            'proof_body_uses': ['dep-0'],
+                            'declaration_axioms': {},
+                            'export_closure_hash': '4' * 64,
+                            'dependency_statement_hashes': {'dep-0': '5' * 64},
+                            'dependency_export_closure_hashes': {'dep-0': '6' * 64},
+                        }))
+                verifier.export_candidate = fake_pq_export
+                verifier.run_container = fake_pq_run
+                pq_res = verifier.verify(pq_args)
+            finally:
+                verifier.export_candidate = orig_export
+                verifier.run_container = orig_run
+                if orig_env is None: os.environ.pop('TRUSTED_LEAN_IMAGE', None)
+                else: os.environ['TRUSTED_LEAN_IMAGE'] = orig_env
+            self.assertEqual(pq_res['full_kernel']['libraries'], PQ_THEORY_V7_LIBRARIES)
+            self.assertEqual(len(pq_baseline_cmds), 1)
+            self.assertIn(f'git -C /opt/full-lean rev-parse HEAD)" = {ARKLIB_COMMIT}', pq_baseline_cmds[0])
+            self.assertIn(f'git -C /opt/vcvio rev-parse HEAD^1)" = {PQ_THEORY_VCVIO_COMMIT}', pq_baseline_cmds[0])
+            self.assertIn(f'git -C /opt/vcvio rev-parse HEAD^2)" = {PQ_THEORY_VCVIO_PR1547_COMMIT}', pq_baseline_cmds[0])
+            self.assertNotIn(verifier.ETHLIB_COMMIT, pq_baseline_cmds[0])
+            self.assertNotIn('leansphincs', pq_baseline_cmds[0])
+            for pkg, rev in PQ_THEORY_V7_MANIFEST_PINS:
+                self.assertIn(f'.lake/packages/{pkg} rev-parse HEAD)" = {rev}', pq_baseline_cmds[0])
 
     def test_no_self_defs_in_statement_rejects_candidate_type_defs_and_allows_proof_helpers_and_deps(self):
         with tempfile.TemporaryDirectory() as temp:

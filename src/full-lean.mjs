@@ -28,6 +28,13 @@ export const V7_LIBRARIES = Object.freeze([
  Object.freeze({prefix:'OptimalOTS',repository:'leanEthereum/ots.golf-dev',commit:'8b140a99afa5b3e0bc785ab202c7b0a9c1f7fe7c'}),
  Object.freeze({prefix:'RiscvZkvm',repository:'Verified-zkEVM/riscv-zkvm',commit:'b878729f3e58629819283635240d021b5f6c21ac'}),
 ]);
+export const PQ_THEORY_V7_LIBRARIES = Object.freeze([
+ Object.freeze({prefix:'ArkLib',repository:'Verified-zkEVM/ArkLib',commit:'08dd9464aa25b80202f3877103676d59f24aa013'}),
+ Object.freeze({prefix:'VCVio',repository:'Verified-zkEVM/VCVio',commit:'27feb655b193341c6405d05ec4b0028284b44779'}),
+ Object.freeze({prefix:'QuantumFoundations',repository:'lean-crypto-foundations/QuantumFoundations',commit:'5ecbeec205ce3e9e4a5b7cb900c181884856ba19'}),
+ Object.freeze({prefix:'PolyFun',repository:'Verified-zkEVM/PolyFun',commit:'ecbda703308f84f08f5c3532abe8d136f025a652'}),
+ Object.freeze({prefix:'CompPoly',repository:'Verified-zkEVM/CompPoly',commit:'ab99722d732540d50314d07589c202266ed0b845'}),
+]);
 export const FULL_LEAN = Object.freeze({
  toolchain:'lean4:4.36.0',
  leanCommit:'611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9',
@@ -47,12 +54,18 @@ export const FULL_LEAN = Object.freeze({
  v7Libraries:V7_LIBRARIES,
  priorV7Libraries:PRIOR_V7_LIBRARIES,
  legacyV7Libraries:LEGACY_V7_LIBRARIES,
+ arklibCommit:'08dd9464aa25b80202f3877103676d59f24aa013',
+ pqTheoryVcvioCommit:'27feb655b193341c6405d05ec4b0028284b44779',
+ pqTheoryVcvioPr1547Commit:'60ceac56e0d3e113d52c9f7182ab42102f337bf6',
+ pqTheoryPolyFunCommit:'ecbda703308f84f08f5c3532abe8d136f025a652',
+ pqTheoryCompPolyCommit:'ab99722d732540d50314d07589c202266ed0b845',
+ pqTheoryV7Libraries:PQ_THEORY_V7_LIBRARIES,
  checker:'serialized-kernels-v1',
  axioms:Object.freeze(['propext','Classical.choice','Quot.sound']),
 });
 const V6_LIMITS=Object.freeze({maxImports:8,maxClosureImports:32,maxDirect:4,maxImported:8,maxDepth:4,maxClosure:262144,maxBundle:32768,maxSource:30000,prefixes:Object.freeze(['Mathlib.'])});
 const V7_LIMITS=Object.freeze({maxImports:16,maxClosureImports:96,maxDirect:8,maxImported:32,maxDepth:16,maxClosure:2097152,maxBundle:262144,maxSource:250000,prefixes:Object.freeze([
- 'Mathlib.','EthLib.','VCVio.','QuantumFoundations.','PolyFun.',
+ 'Mathlib.','EthLib.','VCVio.','ArkLib.','QuantumFoundations.','PolyFun.',
  'CompPoly.','FastFields.','Statement.','Common.','LeanXmss.','XmssSecurity.',
  'Sphincs.','FORS.','LeanDa.','PqDas.','LeanVM.','OptimalOTS.','RiscvZkvm.',
  'PnpTrunk.',
@@ -60,7 +73,7 @@ const V7_LIMITS=Object.freeze({maxImports:16,maxClosureImports:96,maxDirect:8,ma
 const exact=(x,keys)=>x&&typeof x==='object'&&!Array.isArray(x)&&Object.keys(x).length===keys.length&&keys.every(k=>Object.hasOwn(x,k));
 export function isReviewedV7Libraries(libraries){
  if(!Array.isArray(libraries))return false;
- return [V7_LIBRARIES,PRIOR_V7_LIBRARIES,LEGACY_V7_LIBRARIES].some(pinned=>
+ return [V7_LIBRARIES,PRIOR_V7_LIBRARIES,LEGACY_V7_LIBRARIES,PQ_THEORY_V7_LIBRARIES].some(pinned=>
   libraries.length===pinned.length&&libraries.every((entry,i)=>
    exact(entry,['prefix','repository','commit'])&&
    entry.prefix===pinned[i].prefix&&
