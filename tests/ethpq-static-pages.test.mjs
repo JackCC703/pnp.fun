@@ -88,9 +88,14 @@ test('ethpq pages use the pq mark as their tab icon', () => {
   assert.ok(fs.readFileSync(new URL('../public/open/app.mjs', import.meta.url), 'utf8').includes("initiative?'assets/ethpq-pq.png':'favicon.svg'"));
 });
 
-test('the hero carries the solved count and the strip names the third track by what it proves', () => {
+test('the hero carries the upstream and solved counts and the strip names the third track by what it proves', () => {
   const {home} = rendered();
-  assert.match(home, /<div class="initiative-numbers" data-initiative-activity data-solved="[1-9][0-9]*">/);
+  assert.match(home, /<div class="initiative-numbers" data-initiative-activity data-upstream="[1-9][0-9]*" data-solved="[1-9][0-9]*">/);
   assert.ok(home.includes('<strong>Protocol Soundness</strong><span>Prove leanVM and the post-quantum EIPs have no soundness gaps.</span>'));
-  assert.ok(fs.readFileSync(new URL('../public/open/initiative-live.mjs', import.meta.url), 'utf8').includes('activityMarkup(snapshot, lead)'));
+  const live = fs.readFileSync(new URL('../public/open/initiative-live.mjs', import.meta.url), 'utf8');
+  assert.ok(live.includes('activityMarkup(snapshot, lead)'));
+  assert.ok(live.includes('panel.dataset.upstream'));
+  const css = fs.readFileSync(new URL('../public/open/style.css', import.meta.url), 'utf8');
+  assert.doesNotMatch(css, /\.lockup\s+\.run-on\s*\{[^}]*display:\s*none/);
+  assert.match(css, /\.theme-ethpq\s+\.initiative-hero\s+\.initiative-numbers\s+dl\s*\{[^}]*repeat\(4,\s*minmax\(0,1fr\)\)/);
 });

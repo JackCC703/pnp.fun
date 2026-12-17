@@ -121,8 +121,14 @@ export function activityMarkup(snapshot, lead = []) {
   // Submissions are counted to know the season has started, but not shown: the count says nothing
   // about what was achieved. Credited proofs and the people behind them do.
   const metrics = [...lead,[totals.proofs,'credited Lean proof'],[totals.contributors,'contributor']];
-  const items = metrics.filter(([count]) => count).map(([count,label]) =>
-    '<div><dt>'+label+(count === 1 ? '' : 's')+'</dt><dd>'+count.toLocaleString('en-US')+'</dd></div>').join('');
+  const items = metrics.filter(([count]) => count).map(([count,label,options]) => {
+    const text = count === 1 ? label : (options?.plural ?? (label + 's'));
+    const value = count.toLocaleString('en-US');
+    const href = typeof options?.href === 'string' && options.href ? options.href : '';
+    const dt = href ? '<a href="'+href+'">'+text+'</a>' : text;
+    const dd = href ? '<a href="'+href+'">'+value+'</a>' : value;
+    return '<div><dt>'+dt+'</dt><dd>'+dd+'</dd></div>';
+  }).join('');
   return '<dl aria-label="Activity across the six Ethereum research tracks">'+items+'</dl><p>GenLayer Studio · <time datetime="'+date.toISOString()+'">'+stamp+' UTC</time>' + archiveNote + '</p>';
 }
 

@@ -14,8 +14,12 @@ export function followInitiativeActivity(readers) {
   // The page, the published file and the ledger are read at different moments and cached apart, so
   // a later read can be an older count. Counts only move forward: keep what is shown unless the
   // new reading is at least as recent, and never replace it with nothing.
-  // The page states how many problems are solved; a fresh reading of the ledgers keeps that count in front.
-  const solved = Number(panel.dataset.solved), lead = solved > 0 ? [[solved, 'solved problem']] : [];
+  // The page states how many results changed upstream and how many problems are solved; a fresh reading of the ledgers keeps those counts in front.
+  const upstream = Number(panel.dataset.upstream), solved = Number(panel.dataset.solved);
+  const lead = [
+    ...(upstream > 0 ? [[upstream, 'changed upstream', {plural: 'changed upstream', href: '/ethereum-pq/research/#upstream'}]] : []),
+    ...(solved > 0 ? [[solved, 'solved problem']] : []),
+  ];
   const show = snapshot => {
     const markup = activityMarkup(snapshot, lead);
     if (markup && supersedes(snapshot.checkedAt, panel.querySelector('time')?.dateTime)) panel.innerHTML = siteLinks(markup);
