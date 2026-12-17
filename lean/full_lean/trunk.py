@@ -20,7 +20,7 @@ from full_lean.export import (
 from full_lean.legacy_adapters import compilation_bundle
 
 TRUNK_SCHEMA = 'trunk-checkpoint.v1'
-ETHLIB_COMMIT = '7e6e4b9152463e04e21d1597bcfcd17cd3ca823c'
+ETHLIB_COMMIT = '102cfcdca98a8fd0979a0ca5d354147007f1ec96'
 V8_PREFIXES = (
     'Mathlib', 'EthLib', 'VCVio', 'QuantumFoundations', 'PolyFun',
     'CompPoly', 'FastFields', 'Statement', 'Common', 'LeanXmss', 'XmssSecurity',

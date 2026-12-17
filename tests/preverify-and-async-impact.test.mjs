@@ -9,7 +9,7 @@ import {privateKeyToAccount} from 'viem/accounts';
 import {canonical,digest,message} from '../src/security.mjs';
 import {readOpenClaimComment,readOpenRecoveryClaim,selectOpenClaim,selectedBuildPlan} from '../github/open-select.mjs';
 import {acceptedOpenProtocolCommits,loadOpenProblem,openNativeConfiguration,retiredOpenComment,validateOpenClaim,validateRetiredArchive,validateRetiredClaims} from '../src/open-research.mjs';
-import {FULL_LEAN,V7_LIBRARIES} from '../src/full-lean.mjs';
+import {FULL_LEAN,PRIOR_V7_LIBRARIES,V7_LIBRARIES} from '../src/full-lean.mjs';
 import {noteResult} from '../github/open-verify.mjs';
 import {
  extractSingleJsonFromZip,fetchVerifiedPreverifyArtifact,signPreverifyRejection,verifyPreverifyEnvelope,
@@ -373,7 +373,7 @@ async function intakeFixture(t,version=7){
  const {problem,claim}=await fixture();
  const pass=JSON.parse(fs.readFileSync(new URL(`./fixtures/full-lean/intake/main-preverify-v${version}.json`,import.meta.url)));
  const e=pass.attestation.evidence;
- Object.assign(problem.policy,{version,toolchain:e.toolchain,allowed_axioms:FULL_LEAN.axioms,libraries:V7_LIBRARIES});
+ Object.assign(problem.policy,{version,toolchain:e.toolchain,allowed_axioms:FULL_LEAN.axioms,libraries:e.full_kernel?.libraries??PRIOR_V7_LIBRARIES});
  problem.policyHash=problem.deployment.policyHash=claim.policy=e.policy;
  claim.submission_hash=e.submission_hash;
  const envelope={claim,signature:await contributor.signMessage({message:message(claim)})};
