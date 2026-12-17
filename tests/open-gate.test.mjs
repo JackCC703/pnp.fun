@@ -296,14 +296,38 @@ test('the count queries pending first in one request, falls back to waiting/queu
   });
   assert.equal(await countWaitingWorkerRuns(github,{limit:1,now:()=>NOW,currentRunId:999}),0);
  }
- // Runs that have waited more than a day are no sign that the queue moves: they do not count.
+ // Runs that have waited more than 12 hours are no sign that the queue moves: they do not count.
  {
-  const {github}=byStatus({pending:{total_count:100,workflow_runs:waiting(1,2,25,30)}});
+  const {github}=byStatus({pending:{total_count:100,workflow_runs:waiting(1,2,13,30)}});
   assert.equal(await countWaitingWorkerRuns(github,{limit:4,now:()=>NOW}),2);
  }
  {
-  const {github}=byStatus({pending:{total_count:100,workflow_runs:waiting(25,26,27,28)}});
+  const {github}=byStatus({pending:{total_count:100,workflow_runs:waiting(13,25,26,27)}});
   assert.equal(await countWaitingWorkerRuns(github,{limit:4,now:()=>NOW}),0);
+ }
+ // Stale >12h queued phantom runs are ignored while a fresh queued run (5 min old) is counted.
+ {
+  const {github}=byStatus({
+   queued:{total_count:3,workflow_runs:[mkRun(240,201),mkRun(240,202),mkRun(13,203)]},
+  });
+  assert.equal(await countWaitingWorkerRuns(github,{limit:1,now:()=>NOW}),0);
+ }
+ {
+  const {github}=byStatus({
+   queued:{total_count:3,workflow_runs:[mkRun(5/60,204),mkRun(240,201),mkRun(240,202)]},
+  });
+  assert.equal(await countWaitingWorkerRuns(github,{limit:4,now:()=>NOW}),1);
+ }
+ // Fallback to updated_at when created_at is missing; missing/unparseable timestamps fail safe (counted).
+ {
+  const {github}=byStatus({
+   queued:{total_count:3,workflow_runs:[
+    {id:301,updated_at:new Date(NOW-13*3_600_000).toISOString()},
+    {id:302,updated_at:new Date(NOW-5*60_000).toISOString()},
+    {id:303},
+   ]},
+  });
+  assert.equal(await countWaitingWorkerRuns(github,{limit:4,now:()=>NOW}),2);
  }
  for(const bad of [Error('GitHub 502'),null,{},{total_count:'37'},{total_count:-1},[],{total_count:3}]){
   const {github}=byStatus({pending:bad});

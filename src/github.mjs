@@ -318,11 +318,13 @@ export function latestCheck(checks,{head,name,appId}){
   return matching.reduce((latest,check)=>!latest||check.id>latest.id?check:latest,null);
 }
 
-async function waitForMerge({d,github,journal,policy,finalCheck,evidenceCheck,wait,now,verifySnapshot}){
-  const timeoutMs=60000,pollMs=2000,deadline=now()+timeoutMs;
+async function waitForMerge({d,github,journal,policy,finalCheck,evidenceCheck,wait,now,verifySnapshot,timeoutMs=120000}){
+  const pollMs=2000,deadline=now()+timeoutMs;
   // Without strict status checks GitHub reports an ancestor-based PR as `behind`;
   // the tree-conservation proof after merge replaces the up-to-date requirement.
-  const stateReady=state=>state==='clean'||(!policy.required_status_checks?.strict&&state==='behind');
+  // Non-required/optional check failures can also leave GitHub reporting `unstable`
+  // even when all required checks pass; PUT /pulls/{pr}/merge still enforces rulesets.
+  const stateReady=state=>state==='clean'||state==='unstable'||(!policy.required_status_checks?.strict&&state==='behind');
   const timeout=()=>{throw Error('GitHub merge readiness timed out; finalized approval remains valid for this exact head');};
   const strict=Boolean(policy.required_status_checks?.strict);
   async function snapshot(initialPolicy){
@@ -379,7 +381,7 @@ async function waitForMerge({d,github,journal,policy,finalCheck,evidenceCheck,wa
 }
 // The caller supplies a chain adapter, never a user-provided verdict. The chain
 // adapter must verify successful FINALIZED execution and the exact transaction.
-export async function executeDecision({id,chain,github,journal,evidenceCheck='open-mathematics/lean',wait=ms=>new Promise(resolve=>setTimeout(resolve,ms)),now=Date.now}){
+export async function executeDecision({id,chain,github,journal,evidenceCheck='open-mathematics/lean',wait=ms=>new Promise(resolve=>setTimeout(resolve,ms)),now=Date.now,timeoutMs=120000}){
   const d=await chain.finalizedDecision(id);
   if(d.authority!=='genlayer-finalized'||d.leaderOnly!==false||!d.validatorAgreement||d.mode!=='live'||!d.executionSucceeded)throw Error('Finalized independent GenLayer judgment required');
   if(d.repository!==github.repository||d.id!==id)throw Error('Decision identity mismatch');
@@ -417,7 +419,7 @@ export async function executeDecision({id,chain,github,journal,evidenceCheck='op
      finalCheck.external_id!==d.receiptHash||!successfulCheck(finalCheck,{head:d.head,name:'open-mathematics/finalized',appId:d.appId}))
     throw Error('Finalized check does not bind the approved head and receipt');
   await journal.finalizedCheck?.({id:finalCheck.id,head:d.head,receiptHash:d.receiptHash});
-  const current=await waitForMerge({d,github,journal,policy,finalCheck,evidenceCheck,wait,now,verifySnapshot});
+  const current=await waitForMerge({d,github,journal,policy,finalCheck,evidenceCheck,wait,now,verifySnapshot,timeoutMs});
   let merged;
   if(current.merged){
     if(journal.ownsMerge&&!journal.ownsMerge(d,current))throw new CanonicalMergeMismatch('PR merged before this claim was approved');

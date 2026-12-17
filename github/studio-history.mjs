@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { busyRead, studioRead } from './studio-overload.mjs';
 import { boundedJSON } from '../src/bounded-json.mjs';
 
@@ -5,6 +6,10 @@ const endpoint = 'https://explorer-studio.genlayer.com/api/transactions';
 const addressPattern = /^0x[0-9a-f]{40}$/i;
 const hashPattern = /^0x[0-9a-f]{64}$/i;
 const pageBytes = 32 * 1024 * 1024;
+const maxScanCalldataBytes = 512 * 1024 * 1024;
+const calldataFingerprint = value => typeof value === 'string'
+  ? `s:${value.length}:${createHash('sha256').update(value).digest('hex')}`
+  : value;
 
 // These filters intersect an exact address with the other full address. Studio's
 // explorer reads the same transaction table as its JSON-RPC endpoint.
@@ -41,7 +46,7 @@ async function scanHistory(query, readPage, limit, restart) {
   const { address, sender, since, complete } = query;
   const contract = address.toLowerCase(), operator = sender.toLowerCase();
   const seen = new Map(), rows = [];
-  let total, offset = 0, calldataBytes = 0, lostOrder = false;
+  let total, offset = 0, totalCalldataBytes = 0, lostOrder = false;
   let bounded = since !== undefined, newest = Infinity, reachedBound = false;
   do {
     const page = offset / limit + 1;
@@ -74,6 +79,7 @@ async function scanHistory(query, readPage, limit, restart) {
     // A history that fits is read whole when the caller asked for a complete scan.
     if (bounded && complete && total <= MAX_HISTORY_SCAN_ROWS) bounded = false;
     if (!bounded && total > MAX_HISTORY_SCAN_ROWS) throw Error('Incomplete or changing Studio history');
+    let pageCalldataBytes = 0;
     for (const [i, row] of items.entries()) {
       if (!hashPattern.test(row?.hash) || seen.has(row.hash.toLowerCase())) throw Error('Invalid or overlapping Studio history page');
       if (bounded) {
@@ -92,7 +98,7 @@ async function scanHistory(query, readPage, limit, restart) {
       const hash = row.hash.toLowerCase();
       const outbound = from === operator && to === contract;
       const witness = [hash, bounded ? newest : null, outbound];
-      if (outbound) witness.push(row.type, row.nonce, row.triggered_by_hash, row.data?.calldata);
+      if (outbound) witness.push(row.type, row.nonce, row.triggered_by_hash, calldataFingerprint(row.data?.calldata));
       const expected = (shifted ?? restart?.prefix)?.[offset + i];
       if (expected && expected.some((value, j) => value !== witness[j])) throw Error('Incomplete or changing Studio history');
       if (shifted) shifted[offset + i] = witness;
@@ -104,8 +110,12 @@ async function scanHistory(query, readPage, limit, restart) {
       if (!Number.isInteger(row.type) || row.type < 0 || row.type > 2) throw Error('Unexpected operator transaction type');
       const calldata = row.data?.calldata;
       if (row.type === 2 && typeof calldata !== 'string') throw Error('Missing Studio history calldata');
-      calldataBytes += typeof calldata === 'string' ? calldata.length : 0;
-      if (calldataBytes > pageBytes) throw Error('Studio history calldata exceeds the byte limit');
+      const calldataLen = typeof calldata === 'string' ? calldata.length : 0;
+      pageCalldataBytes += calldataLen;
+      totalCalldataBytes += calldataLen;
+      if (calldataLen >= pageBytes || pageCalldataBytes > pageBytes || totalCalldataBytes > maxScanCalldataBytes) {
+        throw Error('Studio history calldata exceeds the byte limit');
+      }
       rows.push({ hash: row.hash, type: row.type, from_address: row.from_address, to_address: row.to_address,
         nonce: row.nonce, triggered_by_hash: row.triggered_by_hash, data: { calldata } });
     }
