@@ -4,7 +4,7 @@ import {staticIntake} from '../src/formal-intake.mjs';
 import fs from 'node:fs';import path from 'node:path';import os from 'node:os';
 import {randomBytes,createHash} from 'node:crypto';import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';import {recoverMessageAddress,isAddress} from 'viem';
-import {loadOpenProblem,validateOpenClaim,requireOpenConfiguration,verifyOpenCheckout,verifyPinnedTools,parseProblemJSON,decodeOpenSubmission,openSubmissionBlobs,sha256,readProblemFile,validateOpenArtifactBytes,readOpenRecordInheritance,policyMilestones,SUBMISSION_LICENSE_SPDX,TRIPLE_LICENSE_MEMBERS,shouldRequireSubmissionLicense} from '../src/open-research.mjs';
+import {loadOpenProblem,validateOpenClaim,requireOpenConfiguration,verifyOpenCheckout,verifyPinnedTools,parseProblemJSON,decodeOpenSubmission,openSubmissionBlobs,sha256,readProblemFile,validateOpenArtifactBytes,readOpenRecordInheritance,policyMilestones,policyResearchNoteRequireRustRepro,SUBMISSION_LICENSE_SPDX,TRIPLE_LICENSE_MEMBERS,shouldRequireSubmissionLicense} from '../src/open-research.mjs';
 import {requiresSubmittedClaim,STATIC_PREFLIGHT_TITLE} from '../src/hosted-lean.mjs';
 import {digest,message} from '../src/security.mjs';import {GitHub} from '../src/github.mjs';
 import {fetchGitHubIdentity} from '../src/github-identity.mjs';
@@ -731,7 +731,7 @@ export async function prepareOpenContribution({problem,github,number,recordPath,
  const recordBytes=await blob(files.submissionSha,16000),submission=decodeOpenSubmission(recordBytes,{wallet,problem,requireLicense:shouldRequireSubmissionLicense(problem)});
  if(submission.evidence.artifact_path!==files.artifactPath)throw Error('Record differs from exact changed artifact');
  const artifactBytes=await blob(files.artifactSha,artifactLimit(submission.evidence.kind,problem.policy.version));
- validateOpenArtifactBytes(artifactBytes,submission.evidence.kind,{policyVersion:problem.policy.version,ethlibLint:policyEthlibLint(problem.policy)});
+ validateOpenArtifactBytes(artifactBytes,submission.evidence.kind,{policyVersion:problem.policy.version,ethlibLint:policyEthlibLint(problem.policy),researchNoteRequireRustRepro:policyResearchNoteRequireRustRepro(problem.policy)});
  return {pr,signedBase,recordBytes,artifactBytes,submission};
 }
 export function currentOpenStatus(index,number,deployment){
@@ -972,7 +972,9 @@ export async function run(argv=process.argv.slice(2)){
   }else if(command==='init'){
    const {positional,agent}=parseAgentCliFlags(rest);
    if(positional.length<2||positional.length>3)throw Error('Usage: init SLUG PUBLIC_WALLET [formal|research-note] [--model ID] [--harness ID] [--reviewer-model ID] [--effort LEVEL]');
-   const [slug,wallet,kind='formal']=positional,s=submissionTemplate(slug,wallet,{kind,problem:d.problem,agent}),record=`research/submissions/${slug}.json`;
+   const [slug,wallet,kind='formal']=positional;
+   if(!policyEvidenceKinds(problem.policy).includes(kind))throw Error(`evidence kind ${kind} is not accepted by this track's policy`);
+   const s=submissionTemplate(slug,wallet,{kind,problem:d.problem,agent}),record=`research/submissions/${slug}.json`;
    for(const f of [record,s.evidence.artifact_path]){if(fs.existsSync(workFile(f)))throw Error('Refusing to overwrite '+f);fs.mkdirSync(path.dirname(workFile(f)),{recursive:true});}
    fs.writeFileSync(workFile(record),JSON.stringify(s,null,2)+'\n',{flag:'wx'});
    fs.writeFileSync(workFile(s.evidence.artifact_path),kind==='formal'?JSON.stringify(formalBundleTemplate({policyVersion:problem.policy.version}),null,2)+'\n':'# Research note\n\nREPLACE: Provide a substantive, supported argument. Distinguish conjectures from established results.\n',{flag:'wx'});
@@ -996,7 +998,7 @@ export async function run(argv=process.argv.slice(2)){
     next:evm?`The artifact starts from the ${config.id} reference bytecode${t.artifact.bytecode==='0x00'?' (unavailable in this tools checkout: replace 0x00)':''}, which scores exactly the baseline. Replace bytecode with your optimized runtime code (lowercase hex, at most ${cap===null?'24,576 bytes':`${cap.toLocaleString('en-US')} bytes: this target's max_codesize cap blocks loop unrolling`}) and source with its Yul/Huff/Solidity source; replace all record guidance; then run pnp check ${t.record}.`
      :`Write your 24 one-round {XOR, AND, NOT} stages into ${t.artifactPath} (compact JSON is fine; at most 250,000 gates). Start from the canonical baseline with: python3 -c "import json,sys; sys.path.insert(0, sys.argv[1]); from ratchet import keccak_miter as K; json.dump(K.baseline_circuit(), open(sys.argv[2], 'w'), separators=(',', ':'))" "$OPEN_MATH_VERIFIER_DIR" ${t.artifactPath}. Replace all record guidance; then run pnp check ${t.record}.`});
   }else if(command==='check'){
-   const s=decode(readProblemFile(worktree,rest[0],16000)),artifactBytes=readProblemFile(worktree,s.evidence.artifact_path,artifactLimit(s.evidence.kind,problem.policy.version)),artifactText=validateOpenArtifactBytes(artifactBytes,s.evidence.kind,{policyVersion:problem.policy.version,ethlibLint:policyEthlibLint(problem.policy)});
+   const s=decode(readProblemFile(worktree,rest[0],16000)),artifactBytes=readProblemFile(worktree,s.evidence.artifact_path,artifactLimit(s.evidence.kind,problem.policy.version)),artifactText=validateOpenArtifactBytes(artifactBytes,s.evidence.kind,{policyVersion:problem.policy.version,ethlibLint:policyEthlibLint(problem.policy),researchNoteRequireRustRepro:policyResearchNoteRequireRustRepro(problem.policy)});
    const agentWarnings=agentAttributionWarnings(s);
    const withWarnings=obj=>agentWarnings.length?{...obj,warnings:[...(Array.isArray(obj.warnings)?obj.warnings:[]),...agentWarnings]}:obj;
    const bundle=s.evidence.kind==='formal'?JSON.parse(artifactText):null;
