@@ -91,7 +91,7 @@ test('ethpq pages use the pq mark as their tab icon', () => {
 test('the hero carries the upstream and solved counts and the strip names the third track by what it proves', () => {
   const {home} = rendered();
   assert.match(home, /<div class="initiative-numbers" data-initiative-activity data-upstream="[1-9][0-9]*" data-solved="[1-9][0-9]*">/);
-  assert.ok(home.includes('<strong>Protocol Soundness</strong><span>Prove leanVM and the post-quantum EIPs have no soundness gaps.</span>'));
+  assert.ok(home.includes('<strong>Protocol Soundness</strong><span>Hunt real bugs in 160-bit + one-prover leanVM@1dc25498, close LIMITATIONS.md, and verify EIP-8288.</span>'));
   const live = fs.readFileSync(new URL('../public/open/initiative-live.mjs', import.meta.url), 'utf8');
   assert.ok(live.includes('activityMarkup(snapshot, lead)'));
   assert.ok(live.includes('panel.dataset.upstream'));

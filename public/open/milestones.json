@@ -113,7 +113,7 @@
     "verified-ethereum": {
       "status": "live",
       "deployed": true,
-      "policy": "70093dfc64fbd3586dc6f61b60e143eb2f8cde52a6041531ad22af8082c18d90",
+      "policy": "760769f149db5a1595a397dd256ee5618eac861c667f58d0096f9c9695ddb1c7",
       "milestones": [
         {
           "id": "ve-eip8141-leansphincs-execute-proof-frame",
@@ -176,7 +176,7 @@
     "pq-evm-blueprints": {
       "status": "live",
       "deployed": true,
-      "policy": "dc6cc95455727b481bfeec9c98fd4eda9dd5b797de2e347e6db824aea6cc6e04",
+      "policy": "ce21d03b3a0834b187ef10d12de70951d59b05217d25208f78b828c0ba7f44ea",
       "milestones": [
         {
           "id": "ethlib-cl-a1-process-block-pq",
@@ -340,13 +340,90 @@
     "pq-theory": {
       "status": "live",
       "deployed": true,
-      "policy": "92c7cb7f6d4a11a52128ba14e170d1c0bd4e890fd4cc8c449d64ef56602cf675",
+      "policy": "45d4a2302eabcd74b2006f870648a4b384f046eacd43843e38ade2c5e69e8795",
       "milestones": [
         {
           "id": "a1-qrom-collision-bound-capped",
           "title": "T1.1 Quantum collision bound in the compressed-oracle model (C <= 64)",
           "statement_hash": "20d40d0284c0590e2369d4669613d940116087cb607ada2e77ea87c3d4deadd4",
           "bonus_points": 1500,
+          "reserve_bps": 4000
+        },
+        {
+          "id": "qrom-duplex-lemma-c-concentration",
+          "title": "T1: QROM duplex-sponge Lemma C concentration (Quantum.lemmaC_concentration)",
+          "statement_hash": "c0d8fda966d069f66d1885f2f50b0351a37d046472248c1a59c11e029f72a139",
+          "bonus_points": 1500,
+          "reserve_bps": 3500
+        },
+        {
+          "id": "qrpm-perm-commutator-bound",
+          "title": "T1: QRPM permutation commutator bound (Quantum.perm_commutator_bound_target)",
+          "statement_hash": "32402bd55e9322b933a99eb883b87e24ff033794af8136a172cdaa6c0b2406fb",
+          "bonus_points": 3500,
+          "reserve_bps": 4000
+        },
+        {
+          "id": "qrom-shared-merkle-multi-extractable",
+          "title": "T1: QROM shared-oracle Merkle multi-extractability (SharedMerkle.shared_isMultiExtractableWith)",
+          "statement_hash": "e97f91f726bf2a05151a0cad57da35b01b86a82f373ce4b4b7e6a4db319fa2c6",
+          "bonus_points": 3500,
+          "reserve_bps": 4000
+        },
+        {
+          "id": "qrom-duplex-state-restoration",
+          "title": "T1: QROM duplex-sponge state-restoration bound (Quantum.q2_duplex_state_restoration_qrom_target)",
+          "statement_hash": "42eef4e70cf63abe8ee07036e93bdde98cb12ce446d1a321b5bb2cac5bad093d",
+          "bonus_points": 4000,
+          "reserve_bps": 4500
+        },
+        {
+          "id": "qrpm-perm-sponge-extract-binding",
+          "title": "T1: QRPM permutation-sponge extractable binding (PermMerkle.perm_sponge_extract_binding_target)",
+          "statement_hash": "df9a15c37a7f6c560a12485c53820b542c98b547b8c86b1c11817d70c60ad087",
+          "bonus_points": 4000,
+          "reserve_bps": 4500
+        },
+        {
+          "id": "qrpm-perm-merkle-multi-extractable",
+          "title": "T1: QRPM permutation-sponge Merkle multi-extractability (PermMerkle.perm_merkle_multiExtractable_target)",
+          "statement_hash": "91f1e7c6f8beddd3beddeef1b66fbb51bd1f3f643058601e0fa8eb3a322b5ed9",
+          "bonus_points": 4500,
+          "reserve_bps": 4500
+        },
+        {
+          "id": "qrpm-duplex-state-restoration",
+          "title": "T1: QRPM duplex-sponge state-restoration bound (Quantum.q2_duplex_state_restoration_target)",
+          "statement_hash": "1b3a9f146df74006c95b90091e63564834cd68268c609b9be42c54c216331643",
+          "bonus_points": 5000,
+          "reserve_bps": 5000
+        },
+        {
+          "id": "cwyz26-folding-mca-bound",
+          "title": "T5: CWYZ26 Reed-Solomon folding MCA bound (ReedSolomon.foldingMcaError_le)",
+          "statement_hash": "a3f867afe59f50c2ac9ec4c6ca5c3866bf1ebbde8beb2646304acec8a942bb9d",
+          "bonus_points": 1800,
+          "reserve_bps": 3500
+        },
+        {
+          "id": "gg25-subspace-design-curve-mca",
+          "title": "T5: GG25 subspace-design curve MCA bound (CodingTheory.subspace_design_curve_mcaError_le)",
+          "statement_hash": "0e553a0d8b3c8e35d378491c8baa2d1827ea8c5bacf590d6dfbae497f84211c4",
+          "bonus_points": 2500,
+          "reserve_bps": 4000
+        },
+        {
+          "id": "lxyyz26-frs-curve-mca",
+          "title": "T5: LXYYZ26 folded Reed-Solomon curve MCA bound (ReedSolomon.Folded.frs_curve_mcaError_le)",
+          "statement_hash": "50c48038c2421f4e0e245abe9bf99b3bd24a2df1c8efb346b5c711d34af26f25",
+          "bonus_points": 2500,
+          "reserve_bps": 4000
+        },
+        {
+          "id": "lxyyz26-um-curve-mca",
+          "title": "T5: LXYYZ26 univariate multiplicity curve MCA bound (ReedSolomon.Multiplicity.um_curve_mcaError_le)",
+          "statement_hash": "9264c33b307bbf3e20430824860f63c8c97ecf3f8bb5dde9fd6d5fe38ce3ada2",
+          "bonus_points": 2800,
           "reserve_bps": 4000
         }
       ]

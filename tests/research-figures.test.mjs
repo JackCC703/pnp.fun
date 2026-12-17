@@ -119,7 +119,7 @@ test('the Ethereum page goes from why, through what is proved, down to the agent
   assert.equal(home.split('<table class="frontier-table">').length - 1, 1);
   assert.ok(home.indexOf('<div id="frontier"') > home.indexOf('id="record"') && home.indexOf('<div id="frontier"') < home.indexOf('class="proof-solved"'));
   const words = home.slice(home.indexOf('<main')).replace(/<table class="frontier-table">[\s\S]*?<\/table>/, '').replace(/<(script|style|svg|textarea|math|pre)[\s\S]*?<\/\1>/g, '').replace(/<[^>]+>/g, ' ').split(/\s+/).filter(Boolean).length;
-  assert.ok(words < 1260, words + ' words on the home page');
+  assert.ok(words < 1450, words + ' words on the home page');
   assert.ok(!home.includes('id="upstream"') && !home.includes('upstream-rows'), 'the home page only flags upstream changes on the map');
   // Under the map, the first places of the upstream leaderboard: leading accounts (keeping ties up to 7), each with its count, and the way to the rest.
   const top = /<p class="upstream-top"><span>Most results changed upstream<\/span>(.*?)<a class="upstream-top-all" href="[^"]*#\/leaderboard\?track=ethereum-pq">Upstream leaderboard<\/a><\/p>/.exec(home);
@@ -393,7 +393,7 @@ test('the open list has one row for each problem in bounties.json, in suggested 
   // Ranked 1..N with no gaps or repeats; the list follows the rank, IV-H first and IV-I second.
   const rank = id => pools.find(pool => pool.id === id).priorityRank;
   assert.deepEqual(order.map(rank), pools.map((_, i) => i + 1));
-  assert.deepEqual(order.slice(0, 2), ['IV-H', 'IV-I']);
+  assert.deepEqual(order.slice(0, 2), ['IV-H', 'IV-D']);
   assert.ok(html.includes('<code class="problem-id">IV-H</code> · <span class="priority-rank" title="Suggested impact rank">#1</span> <strong class="priority-badge">Recommended #1</strong>'));
   assert.ok(html.includes('<strong class="priority-badge">Runner-up</strong>') && html.split('class="priority-badge"').length - 1 === 2);
   assert.ok(html.includes('<h3>Open: ' + published + ' problems</h3>\n<p class="fine board-order">Suggested order of impact for Ethereum'));

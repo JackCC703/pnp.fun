@@ -1346,7 +1346,8 @@
             "validators",
             "provers"
           ],
-          "priorityRank": 5,
+          "priorityRank": 2,
+          "priorityTag": "Runner-up",
           "whyItMatters": "Per formal/LIMITATIONS.md, leanVM's Rust prover/verifier/signers (crates/) are tested against Lean (formal/Spec/, Security/Theorems.lean) rather than proved equal, and leanXMSS/leanSPHINCS signers + LeanDA lack Lean specs. The Dec 14–17 160-bit + one-prover overhaul (#1210, #1207, #1182, #1208, #1214, #1216, #1185, #1217) and EIP-8288 aggregation hold high-yield targets.",
           "acceptanceCriteria": [
             "#1 Bug-Hunting: generalize leanVM#1013 (StatementDigestBinds under-bound statement), #1185 (FFI slice length & child-count bounds), #1194 (linked-ELF wrapper boundary), #1203 (zkdsl_compiler jump-table scoping), and #1187 (machine-code return contracts / RetOutside) across crates/ vs. Spec/Security mismatches, Dec 14–17 overhaul surfaces (#1210 one-prover, #1207 recursive guest child-proof loop & WHIR query openings, #1182 160-bit params, #1208 expanded SPHINCS secret key, #1214 two-bus GKR, #1216 in-place L0 gathered NTT, capacity limits 16 children / 2^16 claims / 2048 XMSS / 512 SPHINCS, FFI/bindings #1185/#1217), and Spec/Security/Bridge + EIP-8288/8504 aggregation gaps.",
@@ -1500,7 +1501,7 @@
             "wallets",
             "validators"
           ],
-          "priorityRank": 2,
+          "priorityRank": 5,
           "whyItMatters": "M1-M4 (ADRS, H_msg, FORS, WOTS+C hypertree) are already proved over EthLib@7e6e4b91. Closing M5-v2 delivers a deployable EVM contract verified end-to-end against Sphincs.verify under honest gas meters so pre-Hegota L1 and L2 smart accounts can verify 7,804-byte leanSPHINCS signatures directly.",
           "acceptanceCriteria": [
             "Prove M5-v2 (leanSphincs_evm_processMessage_iff_verify under honest charge meters) exhibiting deployable EVM bytecode (code.size <= 24576, code[0]? != some 0xef) and gas bound G <= TX_MAX_GAS_LIMIT deciding Sphincs.verify on 7,804-byte pk || msg || sig calldata.",
@@ -1513,8 +1514,7 @@
             "Safe & ERC-4337 signature validators"
           ],
           "goalId": "LeanSphincsEvm_M1_AdrsEncodingMutation",
-          "track": "pq-evm-blueprints",
-          "priorityTag": "Runner-up"
+          "track": "pq-evm-blueprints"
         }
       ]
     }

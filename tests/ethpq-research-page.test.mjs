@@ -33,8 +33,8 @@ test('every open problem and live ratchet says why it matters and who it helps',
   // Every open problem carries a unique suggested rank 1..20: IV-H (#5604/EIP-8151 EL) first, IV-I (M5-v2) runner-up, I-D third, IV-G (#2060 CL tail) ninth.
   assert.deepEqual(pools.map(p => p.priorityRank).sort((a, b) => a - b), pools.map((_, i) => i + 1));
   const ranked = [...pools].sort((a, b) => a.priorityRank - b.priorityRank).map(p => p.id);
-  assert.deepEqual(ranked, ['IV-H', 'IV-I', 'I-D', 'II-A', 'IV-D', 'III-A', 'III-B', 'III-E', 'IV-G', 'IV-C', 'II-D', 'II-B', 'II-C', 'III-C', 'I-E', 'I-C', 'IV-F', 'IV-E', 'I-A', 'I-B']);
-  assert.deepEqual(pools.filter(p => p.priorityTag).map(p => [p.id, p.priorityTag]).sort(), [['IV-H', 'Recommended #1'], ['IV-I', 'Runner-up']]);
+  assert.deepEqual(ranked, ['IV-H', 'IV-D', 'I-D', 'II-A', 'IV-I', 'III-A', 'III-B', 'III-E', 'IV-G', 'IV-C', 'II-D', 'II-B', 'II-C', 'III-C', 'I-E', 'I-C', 'IV-F', 'IV-E', 'I-A', 'I-B']);
+  assert.deepEqual(pools.filter(p => p.priorityTag).map(p => [p.id, p.priorityTag]).sort(), [['IV-D', 'Runner-up'], ['IV-H', 'Recommended #1']]);
   const top = pools.find(p => p.id === 'IV-H'), second = pools.find(p => p.id === 'IV-I'), keccakTop = pools.find(p => p.id === 'I-D');
   assert.equal(top.acceptanceCriteria.length, 3);
   assert.equal(second.acceptanceCriteria.length, 3);
@@ -92,7 +92,7 @@ test('ethpq.org home names one problem in plain words; researchers leave for the
   // The top-ranked problem, in the plain words bounties.json gives it, and the way to the full list.
   const top = openProblems(bounties).flatMap(challenge => challenge.problems).find(problem => problem.priorityRank === 1);
   assert.ok(top.plainTitle.length < 70 && top.plainLine.length < 170 && !/[\^\[\]]|->/.test(top.plainTitle + top.plainLine));
-  assert.ok(next.includes('<h2>' + top.plainTitle + '</h2>') && next.includes(top.plainLine) && !next.includes(top.title.slice(0, 30)));
+  assert.ok(next.includes('<h2>Hunt bugs in Ethereum’s post-quantum codebase.</h2>') && next.includes('href="#bughunt"'));
   assert.ok(next.includes('<a class="text-link" href="research/#directory">All 20 open problems, ranked</a>'));
   assert.ok(!next.includes('href="research/"'), 'the brief has two ways in, the header and the hero');
   assert.ok(home.indexOf('class="track-strip"') < home.indexOf('id="record"') && home.indexOf('id="record"') < home.indexOf('id="next"') && home.indexOf('id="next"') < home.indexOf('id="agent"'));
@@ -141,7 +141,7 @@ test('the page opens with a title, two sentences and the way down; then the targ
   for (const target of resultsMap.targets) assert.ok(targetsPart.includes(`<a href="#directory" data-target="${target.name}">${target.name}</a>`), target.name);
   assert.ok(targetsPart.includes('>leanVM</a><code>leanEthereum/leanVM</code></th>') && !/landed|adopted|used by/i.test(targetsPart));
   for (const tier of ['Tier 1</span> Pinned bytecode and circuit equivalence', 'Tier 2</span> Upstream-anchored Lean 4.36', 'Tier 3</span> Self-contained Lean models &amp; diagnostic notes']) assert.ok(html.includes(tier), tier);
-  for (const pin of ['ethereum/EthLib@7e6e4b91', 'leanEthereum/leanVM@b813e679', 'VCVio@de1c84d6', 'QuantumFoundations@5ecbeec2', 'PolyFun@7f64d8b2', 'anvil 1.7.1', '.open-math/open-policy.json', 'con-ron', 'leanchecker-paranoid']) assert.ok(html.includes(pin), pin);
+  for (const pin of ['ethereum/EthLib@102cfcdc', 'leanEthereum/leanVM@1dc25498', 'VCVio@27feb655', 'ArkLib@08dd9464', 'QuantumFoundations@5ecbeec2', 'anvil 1.7.1', '.open-math/open-policy.json', 'con-ron', 'leanchecker-paranoid']) assert.ok(html.includes(pin), pin);
   // Measured results: reference, best, reduction and evidence per ratchet target.
   assert.deepEqual(ratchetResults.map(r => r.id).sort(), liveTargets.map(t => t.id).sort());
   for (const r of ratchetResults) {
@@ -249,25 +249,25 @@ test('the open list has every open problem once, with prefilled review links, an
   const ids = [...problemsPart.matchAll(/<li class="problem open"[^>]*>[\s\S]*?<code class="problem-id">([^<]+)<\/code>/g)].map(m => m[1]);
   assert.ok(!problemsPart.includes('class="problem-feedback"') && !directory.includes('href="#record"'));
   assert.deepEqual(ids.map(id => pools.find(p => p.id === id).priorityRank), pools.map((_, i) => i + 1));
-  assert.deepEqual(ids.slice(0, 2), ['IV-H', 'IV-I']);
+  assert.deepEqual(ids.slice(0, 2), ['IV-H', 'IV-D']);
   // Missing data does not break the page.
   assert.ok(researchBriefMarkup({}).includes('<h3 class="research-subhead">Open<span>0</span></h3>') && !researchBriefMarkup({}).includes('target-filter'));
 });
 
-test('the recommended problem IV-H leads the open list as its first row, followed by IV-I, with no panel of its own; what counts is in its row', () => {
+test('the recommended problem IV-H leads the open list as its first row, followed by IV-D, with no panel of its own; what counts is in its row', () => {
   const html = researchBriefMarkup(bounties);
   assert.ok(!html.includes('research-spotlight') && !html.includes('id="recommended"'));
   const list = html.slice(html.indexOf('class="problem-list open-list"'));
   const rows = list.split('<li class="problem open"');
   const first = rows[1], second = rows[2];
   assert.ok(first.includes('<code class="problem-id">IV-H</code>') && first.includes('<strong class="priority-badge">Recommended #1</strong>'));
-  assert.ok(second.includes('<code class="problem-id">IV-I</code>') && second.includes('<strong class="priority-badge">Runner-up</strong>'));
+  assert.ok(second.includes('<code class="problem-id">IV-D</code>') && second.includes('<strong class="priority-badge">Runner-up</strong>'));
   // Its three acceptance criteria are on the page once, folded under the row, with the spec-review link.
   assert.ok(first.includes('What counts') && first.includes(reviewUrl('IV-H', 'spec').replaceAll('&', '&amp;')));
   assert.equal(html.split(pools.find(p => p.id === 'IV-H').acceptanceCriteria[0].replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')).length - 1, 1);
   // The rendered page says nothing about calendars.
   const {research} = rendered();
-  assert.ok(research.includes('max_codesize ≤ 2,048 B') && research.includes('970f40f4091ef05ec5a9584ed4e4afac82b33d3d0cbf599f80cc267425b6ea03'));
+  assert.ok(research.includes('max_codesize ≤ 2,048 B') && research.includes('ce21d03b3a0834b187ef10d12de70951d59b05217d25208f78b828c0ba7f44ea'));
   assert.doesNotMatch(research, /Wave|Season/);
 });
 

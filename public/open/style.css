@@ -852,6 +852,22 @@ h3 > .track-new { vertical-align: .22em; margin-left: .2rem; }
 .ethpq-brand .button { color: #fff; }
 .ethpq-brand .button:hover { background: var(--rust-deep); border-color: var(--rust-deep); }
 .initiative-promo.ethpq-brand .button:focus-visible, .initiative-promo.ethpq-brand .text-link:focus-visible { outline-color: var(--light); }
+/* Bug-Hunt Spotlight (Option A: 50/50 flush reticle spine below the hero metrics band). */
+.initiative-bughunt { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); border-top: 1px solid var(--rule, #35322b); }
+.bughunt-copy { display: flex; flex-direction: column; justify-content: space-between; gap: 1.75rem; min-width: 0; padding: clamp(2.25rem, 4vw, 3.5rem) clamp(1.25rem, 3vw, 2.25rem); }
+.bughunt-label { margin: 0 0 .75rem; font: 500 13px/1.35 var(--ts-sans, "Geist", ui-sans-serif, system-ui, sans-serif); letter-spacing: 0; text-transform: none; color: #5f73d1; }
+.bughunt-copy h2 { margin: 0 0 1rem; max-width: 18ch; text-transform: none; }
+.bughunt-lead { margin: 0; max-width: 44ch; font-size: clamp(17px, 1.3vw, 19px); line-height: 1.5; color: var(--muted, #958e7f); }
+.bughunt-trust { margin: 0; max-width: 46ch; padding-top: .25rem; font-size: 14.5px; line-height: 1.55; color: var(--muted, #958e7f); }
+.bughunt-targets { display: flex; flex-direction: column; min-width: 0; border-left: 1px solid var(--line, var(--rule, #35322b)); }
+.bughunt-target { display: flex; flex-direction: column; justify-content: center; gap: .75rem; flex: 1; min-width: 0; padding: clamp(1.75rem, 3.2vw, 2.75rem) clamp(1.25rem, 3vw, 2.25rem); }
+.bughunt-target + .bughunt-target { border-top: 1px solid var(--line, var(--rule, #35322b)); }
+.bughunt-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: .35rem 1rem; }
+.bughunt-head h3 { margin: 0; font: 600 18px/1.25 var(--ts-sans, "Geist", ui-sans-serif, system-ui, sans-serif); letter-spacing: 0; text-transform: none; color: var(--paper, #dcd5c6); }
+.bughunt-pin { font: 400 12px/1.3 var(--ts-mono, "Geist Mono", ui-monospace, monospace); letter-spacing: 0; text-transform: none; color: var(--muted, #958e7f); background: none; padding: 0; }
+.bughunt-target p { margin: 0; max-width: 48ch; font-size: 15px; line-height: 1.55; color: var(--muted, #958e7f); }
+.bughunt-target .actions { display: flex; flex-wrap: wrap; align-items: center; gap: .65rem .85rem; margin-top: .35rem; }
+@media (max-width: 900px) { .initiative-bughunt { grid-template-columns: 1fr; } .bughunt-targets { border-left: 0; border-top: 1px solid var(--line, var(--rule, #35322b)); } }
 .legal-page { max-width: 46rem; margin: 0 auto; padding: clamp(1.25rem, 5vw, 3rem) 1.25rem 4rem; }
 .legal-page h1 { margin: 2rem 0 .25rem; font: bold clamp(2.4rem, 7vw, 4rem)/1.05 var(--serif); }
 .legal-page h2 { margin: 2rem 0 .5rem; font: bold 1.65rem/1.2 var(--serif); }
@@ -3553,6 +3569,12 @@ html.theme-ethpq:where([data-tone])[data-grid="on"] .initiative-hero { padding-t
 @media (min-width: 901px) { html.theme-ethpq:where([data-tone])[data-grid="on"] .initiative-hero > img { align-self: center; margin-bottom: clamp(1.5rem, 3vw, 3rem); } }
 /* The numbers: three cells of the reticle, out to the rails, not three boxes. */
 html.theme-ethpq:where([data-tone])[data-grid="on"] .initiative-hero > .initiative-numbers { margin-inline: calc(-1 * var(--grid-in, 0px)); }
+html.theme-ethpq:where([data-tone])[data-grid="on"] .initiative-bughunt { margin: 0 calc(-1 * var(--grid-in, 0px)) !important; padding: 0 !important; border: 0 !important; }
+html.theme-ethpq:where([data-tone])[data-grid="on"] .initiative-bughunt .bughunt-copy { padding: clamp(2.25rem, 4vw, 3.5rem) var(--grid-in, 36px); }
+html.theme-ethpq:where([data-tone])[data-grid="on"] .initiative-bughunt .bughunt-target { padding: clamp(1.75rem, 3.2vw, 2.75rem) var(--grid-in, 36px); }
+html.theme-ethpq:where([data-tone])[data-grid="on"] .initiative-bughunt .bughunt-label { font: 500 13px/1.35 var(--ts-sans, "Geist", ui-sans-serif, system-ui, sans-serif) !important; letter-spacing: 0 !important; text-transform: none !important; color: #5f73d1 !important; }
+html.theme-ethpq:where([data-tone])[data-grid="on"] .initiative-bughunt .bughunt-head h3 { font: 600 18px/1.25 var(--ts-sans, "Geist", ui-sans-serif, system-ui, sans-serif) !important; letter-spacing: 0 !important; text-transform: none !important; color: #dcd5c6 !important; }
+html.theme-ethpq:where([data-tone])[data-grid="on"] .initiative-bughunt .bughunt-pin { font: 400 12px/1.3 var(--ts-mono, "Geist Mono", ui-monospace, monospace) !important; letter-spacing: 0 !important; text-transform: none !important; color: #958e7f !important; }
 html.theme-ethpq:where([data-tone])[data-grid="on"] .initiative-hero .initiative-numbers dl { gap: 0; }
 html.theme-ethpq:where([data-tone])[data-grid="on"] .initiative-hero .initiative-numbers dl > div:nth-child(n) { display: flex; flex-direction: column-reverse; align-items: flex-start; justify-content: flex-end; gap: .5rem; padding: clamp(1rem, 1.6vw, 1.5rem) clamp(1rem, 2vw, 2rem); text-align: left; background: none; border: 0; border-left: 1px solid var(--line); }
 html.theme-ethpq:where([data-tone])[data-grid="on"] .initiative-hero .initiative-numbers dl > div:first-child { border-left: 0; }
@@ -3796,7 +3818,7 @@ html.theme-ethpq:where([data-tone])[data-track-icons="solid"] .track-strip > a:h
    panel, and Gold for gas figures only. */
 html.theme-ethpq:where([data-tone])[data-tone="dark"] { --rule: #35322b; --paper: #dcd5c6; --light: #5f73d1; --edge-low: #35322b; --panel: #181714; --plot: #181714; --code: var(--ts-mono); }
 /* Sections that set the earlier values for themselves. The agent card is left out: it is the blue sheet, with ink type. */
-html.theme-ethpq:where([data-tone])[data-tone="dark"] :is(.initiative-header, .masthead, .initiative-hero, .initiative-why > .strip-title, .initiative-why > .track-strip, .initiative-agent, .initiative-progress) { --paper: #dcd5c6; --muted: #958e7f; --rule: #35322b; --light: #5f73d1; }
+html.theme-ethpq:where([data-tone])[data-tone="dark"] :is(.initiative-header, .masthead, .initiative-hero, .initiative-bughunt, .initiative-why > .strip-title, .initiative-why > .track-strip, .initiative-agent, .initiative-progress) { --paper: #dcd5c6; --muted: #958e7f; --rule: #35322b; --light: #5f73d1; }
 html.theme-ethpq:where([data-tone])[data-tone="dark"] .initiative-questions details > p { color: #958e7f; }
 html.theme-ethpq:where([data-tone])[data-tone="dark"] :is(.initiative-questions summary, .foot-links a, .foot-run a, .initiative-header nav a, .masthead nav a):hover { color: #dcd5c6; }
 /* Lean statements: keywords in the accent, names in plain type. */

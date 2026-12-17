@@ -48,7 +48,7 @@
   "verified-ethereum": {
     "ledger": "0x10092E065eA4cdbc29Be45Fc832E987b12192899",
     "intake": "0x77B919Ac4500c66d6630EC9a44C15A7EB58C5610",
-    "policy": "70093dfc64fbd3586dc6f61b60e143eb2f8cde52a6041531ad22af8082c18d90",
+    "policy": "760769f149db5a1595a397dd256ee5618eac861c667f58d0096f9c9695ddb1c7",
     "pagedPredecessor": {
       "chain_id": 61999,
       "address": "0xB0252576Fdd4af7d0b33Ee51242ab8aAe8Fc9CC1",
@@ -58,6 +58,7 @@
     },
     "origin": "https://pnp.fun",
     "priorPolicyHashes": [
+      "70093dfc64fbd3586dc6f61b60e143eb2f8cde52a6041531ad22af8082c18d90",
       "4c12f3a1927907dc5b7c2f3e2a118f92573a3ccdfa3b9efb8fea01a349547e50",
       "937054a9f8f6d216c5849d3384edb4d6dff1372f60576faa6ba59390caaa4ae1",
       "ca1fcec2077c2caeb215972ad38e4622b19ef0ccbbb418eb890b18759ca63745",
@@ -67,8 +68,9 @@
   "pq-evm-blueprints": {
     "ledger": "0xa066dD0c424FEc9dA22B9309dBabd57228d5114c",
     "intake": "0x447D54181176bba0f25C7AC86995395F4d855E6d",
-    "policy": "dc6cc95455727b481bfeec9c98fd4eda9dd5b797de2e347e6db824aea6cc6e04",
+    "policy": "ce21d03b3a0834b187ef10d12de70951d59b05217d25208f78b828c0ba7f44ea",
     "priorPolicyHashes": [
+      "dc6cc95455727b481bfeec9c98fd4eda9dd5b797de2e347e6db824aea6cc6e04",
       "77580ddfcdad10983a0187bbc05913dd7728cb05bf148fc46fa6c280e8c1b08b",
       "85fc7bd3727c1e148e5d58bcf5d079527a584ce8cc49814f9f5b868c80b15930",
       "3424eb3ec271d5cdf880294c1708e65287742cac4a88e9855bdfd13517c857f2",
@@ -105,7 +107,10 @@
   "pq-theory": {
     "ledger": "0x745225aF04b8e1C48c108e08D1d903e08c6fc664",
     "intake": "0x8278381Cded85bF800c04EF30cf412B94760f79f",
-    "policy": "92c7cb7f6d4a11a52128ba14e170d1c0bd4e890fd4cc8c449d64ef56602cf675",
-    "origin": "https://pnp.fun"
+    "policy": "45d4a2302eabcd74b2006f870648a4b384f046eacd43843e38ade2c5e69e8795",
+    "origin": "https://pnp.fun",
+    "priorPolicyHashes": [
+      "92c7cb7f6d4a11a52128ba14e170d1c0bd4e890fd4cc8c449d64ef56602cf675"
+    ]
   }
 }
