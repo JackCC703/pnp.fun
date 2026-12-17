@@ -92,7 +92,7 @@ test('ethpq.org home names one problem in plain words; researchers leave for the
   // The top-ranked problem, in the plain words bounties.json gives it, and the way to the full list.
   const top = openProblems(bounties).flatMap(challenge => challenge.problems).find(problem => problem.priorityRank === 1);
   assert.ok(top.plainTitle.length < 70 && top.plainLine.length < 170 && !/[\^\[\]]|->/.test(top.plainTitle + top.plainLine));
-  assert.ok(next.includes('<h2>Hunt real bugs across EthLib and 160-bit leanVM.</h2>') && next.includes('href="#bughunt"'));
+  assert.ok(next.includes('<h2>Hunt bugs in Ethereum’s post-quantum codebase.</h2>') && next.includes('href="#bughunt"'));
   assert.ok(next.includes('<a class="text-link" href="research/#directory">All 20 open problems, ranked</a>'));
   assert.ok(!next.includes('href="research/"'), 'the brief has two ways in, the header and the hero');
   assert.ok(home.indexOf('class="track-strip"') < home.indexOf('id="record"') && home.indexOf('id="record"') < home.indexOf('id="next"') && home.indexOf('id="next"') < home.indexOf('id="agent"'));
