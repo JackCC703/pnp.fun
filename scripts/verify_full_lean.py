@@ -95,6 +95,10 @@ def policy_ethlib_lint(policy):
     return policy.get('ethlibLint') is True or policy.get('ethlib_lint') is True
 
 
+def policy_baseline_only_statement(policy):
+    return policy.get('baselineOnlyStatement') is True
+
+
 def policy_input(args):
     raw = bounded_file(args.policy, 65536)
     require(sha(raw) == args.policy_hash, 'Full Lean policy hash mismatch')
@@ -119,14 +123,18 @@ def policy_input(args):
     has_rust_repro = version == 7 and 'researchNoteRequireRustRepro' in policy
     note_flag_keys = (({'allowResearchNotes'} if has_allow_notes else set())
                       | ({'researchNoteRequireRustRepro'} if has_rust_repro else set()))
+    has_baseline_only = version == 7 and 'baselineOnlyStatement' in policy
+    baseline_only_keys = {'baselineOnlyStatement'} if has_baseline_only else set()
     has_milestones = version == 7 and 'milestones' in policy
     expected_keys = (base_keys | ({'libraries'} if version == 7 else set())
                      | ({'image'} if has_image else set()) | no_self_keys | ethlib_keys | note_flag_keys
-                     | ({'milestones'} if has_milestones else set()))
+                     | baseline_only_keys | ({'milestones'} if has_milestones else set()))
     require(type(version) is int and version in (6, 7) and set(policy) == expected_keys,
             'Exact v6 or v7 policy required')
-    for key in no_self_keys | ethlib_keys | note_flag_keys:
+    for key in no_self_keys | ethlib_keys | note_flag_keys | baseline_only_keys:
         require(type(policy[key]) is bool, f'Boolean {key} policy flag required')
+    require(not (policy.get('allowResearchNotes') is False and policy.get('researchNoteRequireRustRepro') is True),
+            'Contradictory policy flags: researchNoteRequireRustRepro cannot be true when allowResearchNotes is false')
     if has_milestones:
         validate_policy_milestones(policy['milestones'])
     require(isinstance(policy['problem'], str) and SLUG.fullmatch(policy['problem'])
@@ -763,6 +771,7 @@ def verify(args):
         audit_plan = {
             **({'policy_version': version, 'bundle_hash': root['bundle_hash']} if version >= 7 else {}),
             **({'no_self_defs_in_statement': True} if policy_no_self_defs(policy) else {}),
+            **({'baseline_only_statement': True} if policy_baseline_only_statement(policy) else {}),
             'theorem': theorem(root), 'primitives': PRIMITIVES, 'dependencies': dependency_plans,
             'direct': [{'id': pin['id'], 'theorem': theorem(artifacts[pin['id']])} for pin in direct],
         }

@@ -13,7 +13,7 @@ import {fileURLToPath,pathToFileURL} from 'node:url';
 import {GitHub} from '../src/github.mjs';
 import {requiresSubmittedClaim,STATIC_PREFLIGHT_TITLE} from '../src/hosted-lean.mjs';
 import {fetchGitHubIdentity} from '../src/github-identity.mjs';
-import {decodeOpenSubmission,openSubmissionBlobs,shouldRequireSubmissionLicense,validateOpenArtifactBytes} from '../src/open-research.mjs';
+import {currentArtifactValidationOptions,decodeOpenSubmission,openSubmissionBlobs,shouldRequireSubmissionLicense,validateOpenArtifactBytes} from '../src/open-research.mjs';
 import {isCanonicalAncestor,pathsAbsentFromTree,readCommitTree,requiresUpToDateBranch} from '../src/canonical-ancestor.mjs';
 import {estimateBundleRisks,policyEthlibLint,policyNoSelfDefsInStatement} from '../src/full-lean.mjs';
 import {botComment,loadWorkflowOpenProblem,openTrackScope} from './open-select.mjs';
@@ -148,7 +148,7 @@ async function inspectPreflightSnapshot(pr,{github,problem,prNumber,requestedHea
  const submission=decodeOpenSubmission(recordBytes,{wallet:parsedRecord.attribution?.wallet,problem,requireLicense:shouldRequireSubmissionLicense(problem)});
  if(submission.evidence.artifact_path!==files.artifactPath)throw Error('Submission artifact_path differs from changed artifact file');
  const artifactBytes=await readImmutableBlob(github,files.artifactSha,preflightArtifactLimit(submission.evidence.kind,problem.policy.version));
- const artifactText=validateOpenArtifactBytes(artifactBytes,submission.evidence.kind,{policyVersion:problem.policy.version,ethlibLint:policyEthlibLint(problem.policy)});
+ const artifactText=validateOpenArtifactBytes(artifactBytes,submission.evidence.kind,currentArtifactValidationOptions(problem.policy));
  const bundle=submission.evidence.kind==='formal'?JSON.parse(artifactText):null;
  if(bundle)validateBundleDeps(bundle,submission.dependencies.map(dep=>dep.id),problem.policy.version);
  const diagnostics=bundle?estimateBundleRisks(bundle,{policyVersion:problem.policy.version,noSelfDefsInStatement:policyNoSelfDefsInStatement(problem.policy),ethlibLint:policyEthlibLint(problem.policy)}):null;

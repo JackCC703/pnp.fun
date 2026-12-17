@@ -37,9 +37,13 @@ function contextTitle(context){
 export function relatedRecordFromNative(id,record){
  const e=field(record,'evidence');
  if(field(record,'status')!=='credited'||field(e,'id')!==id)return null;
+ const card=field(record,'prior_card');
+ const claim=String(field(e,'claim')||field(card,'claim')||'');
+ const formalStatement=String(field(e,'formal_statement')||field(card,'formal_statement')||'');
  return {id,status:'credited',github_author_id:positive(field(e,'github_author_id')),
   evidence_kind:field(e,'evidence_kind'),title:contextTitle(field(e,'context')),
-  claim:String(field(e,'claim')||''),research_direction:String(field(e,'research_direction')||'')};
+  claim,research_direction:String(field(e,'research_direction')||''),
+  ...(formalStatement?{formal_statement:formalStatement}:{})};
 }
 
 // Index entries are newest-first. Scan the most recent credited entries. A
@@ -104,7 +108,7 @@ export function assertNoteAllowance({evidenceKind,authorId,records}){
 // 2. Remaining slots: credited records ranked by content-token overlap with the
 //    submission (ties broken by recency). Zero-overlap records are not added; the
 //    contract already supplies the 50 most recent credited records itself.
-export function selectRelatedContributions({currentId,dependencies=[],authorId,title='',claim='',researchDirection='',records=[],limit=RELATED_CONTRIBUTION_LIMIT}){
+export function selectRelatedContributions({currentId,dependencies=[],authorId,title='',claim='',researchDirection='',formalStatement='',records=[],limit=RELATED_CONTRIBUTION_LIMIT}){
  const max=Math.max(0,Math.min(Number.isSafeInteger(limit)?limit:RELATED_CONTRIBUTION_LIMIT,RELATED_CONTRIBUTION_LIMIT));
  const excluded=new Set([currentId,...(Array.isArray(dependencies)?dependencies:[])]);
  const candidates=[],seen=new Set();
@@ -115,10 +119,10 @@ export function selectRelatedContributions({currentId,dependencies=[],authorId,t
  const author=positive(authorId);
  const selected=author?candidates.filter(({record})=>positive(record.github_author_id)===author)
   .slice(0,Math.min(SAME_AUTHOR_RELATED_LIMIT,max)).map(({record})=>record.id):[];
- const wanted=contentTokens(`${title} ${claim} ${researchDirection}`);
+ const wanted=contentTokens(`${title} ${claim} ${researchDirection} ${formalStatement}`);
  const ranked=candidates.filter(({record})=>!selected.includes(record.id)).map(({record,position})=>{
   let overlap=0;
-  for(const token of contentTokens(`${record.title||''} ${record.claim||''} ${record.research_direction||''}`))if(wanted.has(token))overlap++;
+  for(const token of contentTokens(`${record.title||''} ${record.claim||''} ${record.research_direction||''} ${record.formal_statement||''}`))if(wanted.has(token))overlap++;
   return {id:record.id,overlap,position};
  }).filter(item=>item.overlap>0).sort((a,b)=>b.overlap-a.overlap||a.position-b.position);
  for(const {id} of ranked){if(selected.length>=max)break;selected.push(id);}

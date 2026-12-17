@@ -345,6 +345,20 @@ def require_no_self_defs_in_statement(env, theorem, prefix):
     )
 
 
+def require_baseline_only_statement(env, baseline, theorem):
+    target = qualified(theorem)
+    offending = sorted(
+        display_name(name)
+        for name in env.statement_constants(target)
+        if name not in baseline.constants
+    )
+    require(
+        not offending,
+        'Theorem statement references non-baseline declaration(s) forbidden by baseline_only_statement: '
+        + ', '.join(offending[:8]),
+    )
+
+
 def serialize_declaration(info):
     out = {}
     for key, value in info.items():

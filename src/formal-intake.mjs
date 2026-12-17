@@ -14,14 +14,47 @@ export function intakeEnvironment(env=process.env){
  return Object.fromEntries([...modes,...intakeSettings.filter(key=>env[key]!==undefined).map(key=>[key,env[key]])]);
 }
 
+const MACRO_SHADOW_CMD_RE=/(?:^|[\s;])(?:(?:macro_rules|macro|syntax|elab_rules|elab|notation|infixl|infixr|infix)(?=[\s:]|$)|(?:prefix|postfix)(?::(?:[0-9]+|max|lead|arg|min)\b|\s+=>))/m;
+const MACRO_SHADOW_ATTR_RE=/(?:@|(?<![.\p{L}\p{N}_'])attribute\s*)\[([^\]]*)\]/gu;
+const FORBIDDEN_SHADOW_ATTR_TOKEN_RE=/(?<![.\p{L}\p{N}_'])(?:[\p{L}\p{N}_]*macro[\p{L}\p{N}_]*|[\p{L}\p{N}_]*tactic[\p{L}\p{N}_]*)(?![\p{L}\p{N}_'])/iu;
+
+function lineOf(text,index){
+ let line=1;
+ for(let i=0;i<index;i++)if(text[i]==='\n')line++;
+ return line;
+}
+
 export function staticIntake(bundle,env){
  if(bundle?.version!==2||intakeMode('static',env)==='off')return;
- const lines=stripLeanCommentsAndStrings(bundle.source.replace(/\r\n?/g,'\n')).split('\n');
- const index=lines.findIndex(line=>/^\s*(?:import\s|(?:module|prelude)(?:\s|$))/.test(line));
- if(index<0)return {status:'pass'};
- const message=`Line ${index+1} contains a module header inside the bundle namespace. Put imports in the bundle imports array and remove the source header.`;
- if(intakeMode('static',env)==='enforce')throw Object.assign(Error('Isolated verifier rejected: '+message),{code:'INTAKE_STATIC'});
- return {status:'finding',line:index+1,message};
+ const stripped=stripLeanCommentsAndStrings(bundle.source.replace(/\r\n?/g,'\n'));
+ const lines=stripped.split('\n');
+ const headerIndex=lines.findIndex(line=>/^\s*(?:import\s|(?:module|prelude)(?:\s|$))/.test(line));
+ if(headerIndex>=0){
+  const message=`Line ${headerIndex+1} contains a module header inside the bundle namespace. Put imports in the bundle imports array and remove the source header.`;
+  if(intakeMode('static',env)==='enforce')throw Object.assign(Error('Isolated verifier rejected: '+message),{code:'INTAKE_STATIC'});
+  return {status:'finding',line:headerIndex+1,message};
+ }
+ let shadowLine=null;
+ const cmdMatch=MACRO_SHADOW_CMD_RE.exec(stripped);
+ if(cmdMatch){
+  const kwOffset=cmdMatch.index+(cmdMatch[0].match(/^[\s;]+/)?.[0].length??0);
+  shadowLine=lineOf(stripped,kwOffset);
+ }
+ MACRO_SHADOW_ATTR_RE.lastIndex=0;
+ let attrMatch;
+ while((attrMatch=MACRO_SHADOW_ATTR_RE.exec(stripped))!==null){
+  if(FORBIDDEN_SHADOW_ATTR_TOKEN_RE.test(attrMatch[1])){
+   const line=lineOf(stripped,attrMatch.index);
+   if(shadowLine===null||line<shadowLine)shadowLine=line;
+   break;
+  }
+ }
+ if(shadowLine!==null){
+  const message=`Line ${shadowLine} declares Lean syntax, macro, notation, or tactic shadowing inside the bundle namespace, which is forbidden by static intake.`;
+  if(intakeMode('static',env)==='enforce')throw Object.assign(Error('Isolated verifier rejected: '+message),{code:'INTAKE_STATIC'});
+  return {status:'finding',line:shadowLine,message};
+ }
+ return {status:'pass'};
 }
 
 export function validateIntakeConfig(config){
@@ -46,10 +79,14 @@ export function assessIntake({env,config={},milestones=[],kind,statementHash,pro
  if(!probeEnabled(env))return Object.keys(result).length?result:undefined;
  result.statement_hash=statementHash;
  result.probe=probe?'available':'unavailable';
+ const targetMode=intakeMode('target',env);
+ const trivialMode=intakeMode('trivial',env);
+ if(!probe&&(targetMode==='enforce'||trivialMode==='enforce')){
+  throw Object.assign(Error('Isolated verifier rejected: Lean intake probe unavailable while enforcement is enabled.'),{code:'INTAKE_PROBE_UNAVAILABLE'});
+ }
  if(probe){
   const failures=[];
   let failureCode;
-  const targetMode=intakeMode('target',env);
   if(targetMode!=='off'){
    const reachesTarget=Object.keys(probe.target.roots).some(root=>!libraryRoots.has(root)&&
     (!config.targetRoots||config.targetRoots.includes(root)));
@@ -60,8 +97,10 @@ export function assessIntake({env,config={},milestones=[],kind,statementHash,pro
     failures.push(`Target rule failed — state a property whose root statement uses a declaration from ${target}.`);
    }
   }
-  const trivialMode=intakeMode('trivial',env);
-  if(trivialMode!=='off'&&probe.parts){
+  const validParts=Boolean(probe.parts&&typeof probe.parts==='object'&&
+   Number.isSafeInteger(probe.parts.total)&&probe.parts.total>0&&
+   Number.isSafeInteger(probe.parts.fallen)&&probe.parts.fallen>=0&&probe.parts.fallen<=probe.parts.total);
+  if(trivialMode!=='off'&&validParts){
    const milestone=milestones.find(m=>!m.retired&&m.statement_hash===statementHash);
    const exempt=milestone?.id;
    const setting=(env??process.env).OPEN_INTAKE_TRIVIAL_THRESHOLD?.trim();
@@ -76,6 +115,10 @@ export function assessIntake({env,config={},milestones=[],kind,statementHash,pro
    }
   }else if(trivialMode!=='off'){
    result.parts={status:'unavailable'};
+   if(trivialMode==='enforce'){
+    failureCode??='INTAKE_PROBE_UNAVAILABLE';
+    failures.push('Triviality probe unavailable while triviality enforcement is enabled.');
+   }
   }
   if(failures.length)throw Object.assign(Error('Isolated verifier rejected: '+failures.join(' ')),{code:failureCode});
   if(!result.target){

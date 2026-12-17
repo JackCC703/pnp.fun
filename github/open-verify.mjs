@@ -15,7 +15,7 @@ import {fetchGitHubIdentity,validateGitHubIdentityEvidence} from '../src/github-
 import {canonical,digest,message} from '../src/security.mjs';
 import {
  decodeOpenSubmission,openSubmissionBlobs,parseProblemJSON,requireOpenConfiguration,sha256,shouldRequireSubmissionLicense,stableJSON,
- validateOpenArtifactBytes,validateOpenClaim,verifyOpenCheckout,readOpenRecordInheritance,openLedgerPolicies,acceptedOpenClaimPin,retiredOpenComment,
+ currentArtifactValidationOptions,validateOpenArtifactBytes,validateOpenClaim,verifyOpenCheckout,readOpenRecordInheritance,openLedgerPolicies,acceptedOpenClaimPin,retiredOpenComment,
 } from '../src/open-research.mjs';
 import {CanonicalMergeMismatch,isCanonicalAncestor,pathsAbsentFromTree,requiresUpToDateBranch,verifyCanonicalMergeCommit} from '../src/canonical-ancestor.mjs';
 import {STUDIO_READ_BUSY,STUDIO_READ_EXIT,studioRead} from './studio-overload.mjs';
@@ -436,7 +436,7 @@ export async function verifyOpenAttestation(attestation,{problem,claim,authorId,
  const artifactText=e.evidence_kind==='ratchet'?validateRatchetSummary(e.proof,e)&&e.proof:
   (e.evidence_kind==='formal'&&problem.policy.version>=7&&isFormalBundleSummary(e.proof))
    ?validateFormalBundleSummary(e.proof,e)&&e.proof
-   :validateOpenArtifactBytes(Buffer.from(e.proof),e.evidence_kind,{policyVersion:problem.policy.version,ethlibLint:policyEthlibLint(problem.policy)});
+   :validateOpenArtifactBytes(Buffer.from(e.proof),e.evidence_kind,currentArtifactValidationOptions(problem.policy));
  const recordBytes=Buffer.from(e.submission_text);
  ensure(sha256(recordBytes)===claim.submission_hash,'Attested submission bytes differ from signed record');
  const submission=decodeOpenSubmission(recordBytes,{wallet:claim.wallet,problem,requireLicense:shouldRequireSubmissionLicense(problem,e.worker_commit)});
@@ -610,7 +610,7 @@ async function main(){
  const {artifactBytes,recordBytes,submission}=await readOpenBlobs(github,claim,problem);
  await requireOpenPathsAbsent({github,claim,canonicalHead,artifactPath:submission.evidence.artifact_path});
  const kind=submission.evidence.kind;
- const artifactText=validateOpenArtifactBytes(artifactBytes,kind,{policyVersion:problem.policy.version,ethlibLint:policyEthlibLint(problem.policy)});
+ const artifactText=validateOpenArtifactBytes(artifactBytes,kind,currentArtifactValidationOptions(problem.policy));
  const formalV2=kind==='formal'&&[6,7].includes(problem.policy.version)&&JSON.parse(artifactText).version===2;
  const staticCheck=formalV2?staticIntake(JSON.parse(artifactText)):undefined;
  const dependencies=await resolveOpenDependencies({github,problem,claim,submission,artifactText,

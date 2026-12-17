@@ -123,6 +123,9 @@ export function validateFullLeanBundle(bundle,{policyVersion=6,ethlibLint=false}
 export function policyNoSelfDefsInStatement(policy){
  return Boolean(policy&&(policy.noSelfDefsInStatement===true||policy.no_self_defs_in_statement===true));
 }
+export function policyBaselineOnlyStatement(policy){
+ return Boolean(policy&&policy.baselineOnlyStatement===true);
+}
 export function fullLeanTheorem(bundle,hash){
  return `B_${hash}.${bundle.version===2?bundle.theorem:'result'}`;
 }

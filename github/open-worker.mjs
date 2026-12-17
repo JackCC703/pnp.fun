@@ -105,13 +105,35 @@ const objectiveOnlyPredecessor=new Map([
  ['dc6cc95455727b481bfeec9c98fd4eda9dd5b797de2e347e6db824aea6cc6e04','77580ddfcdad10983a0187bbc05913dd7728cb05bf148fc46fa6c280e8c1b08b'],
 ]);
 
+function cachedHasIntakeAutomation(cached){
+ try{
+  const parsed=JSON.parse(cached);
+  const ctx=typeof parsed?.context==='string'?JSON.parse(parsed.context):null;
+  return Boolean(ctx&&Object.hasOwn(ctx,'intake_automation'));
+ }catch{return false;}
+}
+
+export function formatIntakeAutomation(intake){
+ if(!intake||typeof intake!=='object'||intake.probe!=='available')return null;
+ const parts=intake.parts;
+ if(!parts||typeof parts!=='object'||!Number.isSafeInteger(parts.fallen)||!Number.isSafeInteger(parts.total)||parts.total<=0)return null;
+ const tactics=parts.by_tactic&&typeof parts.by_tactic==='object'
+  ?Object.keys(parts.by_tactic).filter(k=>parts.by_tactic[k]>0).sort()
+  :[];
+ const detail=tactics.length?` (${tactics.join(', ')})`:'';
+ return `${parts.fallen}/${parts.total} closed${detail}`.slice(0,160);
+}
+
 export async function openEvidenceJSON({attestation,problem,candidate,authorId,cached,relatedContributions=[]}){
  const {claim,id,commentId,createdAt}=candidate;
  const {evidence:e,submission:s}=await verifyOpenAttestation(attestation,{problem,claim,authorId,commentId,createdAt});
+ const intakeAutomation=e.evidence_kind==='formal'&&(cached===undefined||cachedHasIntakeAutomation(cached))
+  ?formatIntakeAutomation(e.intake):null;
  const context=JSON.stringify({
   title:s.title,novelty:s.novelty,prior_art:s.prior_art,dependencies:s.dependencies,
   attribution:s.attribution.contributions,limitations:s.limitations,
   scope_note:'Contribution scope and novelty are separate merit questions. A GitHub author may control multiple agent wallets.',
+  ...(intakeAutomation?{intake_automation:intakeAutomation}:{}),
  });
  if(context.length>12000)throw Error('Research context exceeds the contract limit');
  const evidenceJSON=JSON.stringify({

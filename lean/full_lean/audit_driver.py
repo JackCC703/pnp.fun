@@ -10,8 +10,8 @@ from problem_check import require, stable_json
 from full_lean.bundle import ALLOWED_AXIOMS
 from full_lean.export import (
     Export, MAX_EXPORT, MAX_NODES, V7_MAX_EXPORT, V7_MAX_NODES,
-    audit, bundle_closure_hash, reachable_axioms, require_no_self_defs_in_statement,
-    semantics, proof_references, qualified,
+    audit, bundle_closure_hash, reachable_axioms, require_baseline_only_statement,
+    require_no_self_defs_in_statement, semantics, proof_references, qualified,
 )
 
 
@@ -27,6 +27,8 @@ def run(plan, base=Path('/input')):
     require(type(policy_version) is int and policy_version in (6, 7), 'Unsupported policy version in audit plan')
     no_self_defs = plan.get('no_self_defs_in_statement', False)
     require(type(no_self_defs) is bool, 'Boolean no_self_defs_in_statement flag required')
+    baseline_only = plan.get('baseline_only_statement', False)
+    require(type(baseline_only) is bool, 'Boolean baseline_only_statement flag required')
     if policy_version < 7:
         # Exact commit 5318706 v6 execution path — zero behavioral or schema changes unless no_self_defs_in_statement is explicitly set.
         baseline = Export.read(base / 'baseline.ndjson')
@@ -46,6 +48,8 @@ def run(plan, base=Path('/input')):
         trusted, _, axioms = audit(candidate, baseline, plan['theorem'], ALLOWED_AXIOMS, list(dependencies.values()))
         if no_self_defs:
             require_no_self_defs_in_statement(candidate, plan['theorem'], _bundle_prefix(plan))
+        if baseline_only:
+            require_baseline_only_statement(candidate, baseline, plan['theorem'])
         statement, statement_hash, definition_hash, canonical = semantics(candidate, plan['theorem'], trusted)
         wanted = {qualified(item['theorem']) for item in plan['direct']}
         references = proof_references(candidate, plan['theorem'], trusted, wanted) if wanted else set()
@@ -134,6 +138,8 @@ def run(plan, base=Path('/input')):
     )
     if no_self_defs:
         require_no_self_defs_in_statement(candidate, plan['theorem'], root_prefix)
+    if baseline_only:
+        require_baseline_only_statement(candidate, baseline, plan['theorem'])
     for dep_id, dep_prefix in dep_prefixes.items():
         require(bundle_closure_hash(candidate, dep_prefix) == realized_closure_hashes[dep_id],
                 'Candidate altered dependency bundle closure')
