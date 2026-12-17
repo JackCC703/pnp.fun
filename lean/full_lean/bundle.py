@@ -16,6 +16,7 @@ V7_PREFIXES = (
     'Mathlib', 'EthLib', 'VCVio', 'ArkLib', 'QuantumFoundations', 'PolyFun',
     'CompPoly', 'FastFields', 'Statement', 'Common', 'LeanXmss', 'XmssSecurity',
     'Sphincs', 'FORS', 'LeanDa', 'PqDas', 'LeanVM', 'OptimalOTS', 'RiscvZkvm',
+    'Spec', 'Security', 'Bridge', 'Fast', 'Elf', 'RustcIngest', 'Kraken',
     'PnpTrunk',
 )
 V7_MODULE = re.compile(r'(?:' + '|'.join(V7_PREFIXES) + r')(?:\.[A-Za-z][A-Za-z0-9_]*)+')
@@ -120,6 +121,31 @@ PQ_THEORY_V7_MANIFEST_PINS = (
     ('QuantumFoundations', QUANTUM_FOUNDATIONS_COMMIT),
     ('PolyFun', PQ_THEORY_POLYFUN_COMMIT),
     ('CompPoly', PQ_THEORY_COMPPOLY_COMMIT),
+)
+# Dedicated verified-ethereum Wave 2 baseline: leanVM@1dc254984ed1 (Spec + Security + Bridge
+# + Proofs/{fast,common,elf} + Kraken@6930e39c + Mathlib/VCVio/QuantumFoundations/PolyFun/CompPoly).
+VERIFIED_ETHEREUM_LEANVM_COMMIT = '1dc254984ed1ec6e8256bced8fe210871df777e2'
+VERIFIED_ETHEREUM_KRAKEN_COMMIT = '6930e39c710ac5e5307612e985f97520858023ab'
+VERIFIED_ETHEREUM_V7_LIBRARIES = [
+    {'prefix': 'Spec', 'repository': 'leanEthereum/leanVM', 'commit': VERIFIED_ETHEREUM_LEANVM_COMMIT},
+    {'prefix': 'Security', 'repository': 'leanEthereum/leanVM', 'commit': VERIFIED_ETHEREUM_LEANVM_COMMIT},
+    {'prefix': 'Bridge', 'repository': 'leanEthereum/leanVM', 'commit': VERIFIED_ETHEREUM_LEANVM_COMMIT},
+    {'prefix': 'Kraken', 'repository': 'kevaundray/kraken', 'commit': VERIFIED_ETHEREUM_KRAKEN_COMMIT},
+    {'prefix': 'VCVio', 'repository': 'Verified-zkEVM/VCVio', 'commit': VCVIO_COMMIT},
+    {'prefix': 'QuantumFoundations', 'repository': 'lean-crypto-foundations/QuantumFoundations', 'commit': QUANTUM_FOUNDATIONS_COMMIT},
+    {'prefix': 'PolyFun', 'repository': 'Verified-zkEVM/PolyFun', 'commit': POLYFUN_COMMIT},
+    {'prefix': 'CompPoly', 'repository': 'Verified-zkEVM/CompPoly', 'commit': COMPPOLY_COMMIT},
+]
+VERIFIED_ETHEREUM_V7_MANIFEST_PINS = (
+    ('mathlib', MATHLIB_COMMIT),
+    ('VCVio', VCVIO_COMMIT),
+    ('QuantumFoundations', QUANTUM_FOUNDATIONS_COMMIT),
+    ('PolyFun', POLYFUN_COMMIT),
+    ('CompPoly', COMPPOLY_COMMIT),
+)
+VERIFIED_ETHEREUM_V7_EXTRA_REPO_PINS = (
+    ('/opt/leanvm', VERIFIED_ETHEREUM_LEANVM_COMMIT),
+    ('/opt/leanvm/formal/Bridge/.lake/packages/Kraken', VERIFIED_ETHEREUM_KRAKEN_COMMIT),
 )
 ALLOWED_AXIOMS = ['propext', 'Classical.choice', 'Quot.sound']
 

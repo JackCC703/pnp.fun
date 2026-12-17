@@ -17,8 +17,11 @@ from problem_check import sha, stable_json
 from full_lean.bundle import (
     parse_bundle, load_closure, assemble, theorem, ALLOWED_AXIOMS, MATHLIB_COMMIT, PRIOR_ETHLIB_COMMIT, LEGACY_ETHLIB_COMMIT,
     ARKLIB_COMMIT, PQ_THEORY_VCVIO_COMMIT, PQ_THEORY_VCVIO_PR1547_COMMIT,
+    VERIFIED_ETHEREUM_LEANVM_COMMIT,
     V7_LIBRARIES, PRIOR_V7_LIBRARIES, LEGACY_V7_LIBRARIES, PQ_THEORY_V7_LIBRARIES,
+    VERIFIED_ETHEREUM_V7_LIBRARIES,
     V7_MANIFEST_PINS, PRIOR_V7_MANIFEST_PINS, LEGACY_V7_MANIFEST_PINS, PQ_THEORY_V7_MANIFEST_PINS,
+    VERIFIED_ETHEREUM_V7_MANIFEST_PINS, VERIFIED_ETHEREUM_V7_EXTRA_REPO_PINS,
     V7_EXTRA_REPO_PINS, PRIOR_V7_EXTRA_REPO_PINS,
     lint_ethlib_source, require_ethlib_contributing, strip_lean_comments_and_strings,
 )
@@ -964,6 +967,7 @@ class FullLeanDataTests(unittest.TestCase):
                 (PRIOR_V7_LIBRARIES, 'prior-v7-policy.json'),
                 (LEGACY_V7_LIBRARIES, 'legacy-v7-policy.json'),
                 (PQ_THEORY_V7_LIBRARIES, 'pq-theory-v7-policy.json'),
+                (VERIFIED_ETHEREUM_V7_LIBRARIES, 'verified-ethereum-v7-policy.json'),
             ):
                 alt_policy = copy.deepcopy(policy)
                 alt_policy['libraries'] = copy.deepcopy(expected_libs)
@@ -1088,6 +1092,79 @@ class FullLeanDataTests(unittest.TestCase):
             self.assertNotIn('leansphincs', pq_baseline_cmds[0])
             for pkg, rev in PQ_THEORY_V7_MANIFEST_PINS:
                 self.assertIn(f'.lake/packages/{pkg} rev-parse HEAD)" = {rev}', pq_baseline_cmds[0])
+
+            # verified-ethereum Wave 2 tracks (leanVM@1dc254984ed1 + Kraken@6930e39c + Mathlib/VCVio/PolyFun/CompPoly)
+            # verify against VERIFIED_ETHEREUM_V7_MANIFEST_PINS and VERIFIED_ETHEREUM_V7_EXTRA_REPO_PINS
+            # with /opt/extra-lean/lib on LEAN_PATH and without EthLib/leansphincs.
+            ve_file = root_dir / 'verified-ethereum-v7-policy.json'
+            ve_args = copy.copy(args)
+            ve_args.policy = str(ve_file)
+            ve_args.policy_hash = sha(ve_file.read_bytes())
+            ve_args.syntax_only = False
+            ve_baseline_cmds = []
+            orig_export, orig_run, orig_env = verifier.export_candidate, verifier.run_container, os.environ.get('TRUSTED_LEAN_IMAGE')
+            os.environ['TRUSTED_LEAN_IMAGE'] = pinned_image
+            try:
+                def fake_ve_export(items, image, stage_dir, deadline, maximum=None, policy_version=6, check_kernels=True):
+                    stage_dir.mkdir(parents=True, exist_ok=True)
+                    out = stage_dir / 'proof.ndjson'; out.write_bytes(b'{"meta":{}}\n')
+                    src, imps = assemble(items, policy_version=policy_version)
+                    return out, src, imps
+                def fake_ve_run(directory, image, command, output, deadline, maximum=verifier.MAX_LOG, writable=False, trusted_code=False, policy_version=6):
+                    if output.name == 'modules.frames':
+                        script = (directory / 'run.sh').read_text()
+                        with open(output, 'wb') as out:
+                            for line in script.splitlines():
+                                if line.startswith('emit '):
+                                    data = b'{"meta":{}}\n' if line.split()[1].endswith('.ndjson') else b'olean'
+                                    out.write(line.split()[1].encode() + b' ' + str(len(data)).encode() + b'\n' + data)
+                    elif output.name == 'baseline.ndjson':
+                        ve_baseline_cmds.append(command[-1])
+                        output.write_bytes(b'{}')
+                    elif output.name == 'audit.json':
+                        output.write_text(json.dumps({
+                            'formal_statement': 'theorem : True',
+                            'statement_hash': '1' * 64,
+                            'definition_closure_hash': '2' * 64,
+                            'canonical_semantics': {'version': 1, 'type': '3' * 64, 'definitions': [], 'levelParams': []},
+                            'axioms': [],
+                            'proof_body_uses': ['dep-0'],
+                            'declaration_axioms': {},
+                            'export_closure_hash': '4' * 64,
+                            'dependency_statement_hashes': {'dep-0': '5' * 64},
+                            'dependency_export_closure_hashes': {'dep-0': '6' * 64},
+                        }))
+                verifier.export_candidate = fake_ve_export
+                verifier.run_container = fake_ve_run
+                ve_res = verifier.verify(ve_args)
+            finally:
+                verifier.export_candidate = orig_export
+                verifier.run_container = orig_run
+                if orig_env is None: os.environ.pop('TRUSTED_LEAN_IMAGE', None)
+                else: os.environ['TRUSTED_LEAN_IMAGE'] = orig_env
+            self.assertEqual(ve_res['full_kernel']['libraries'], VERIFIED_ETHEREUM_V7_LIBRARIES)
+            self.assertEqual(len(ve_baseline_cmds), 1)
+            self.assertIn(f'git -C /opt/full-lean rev-parse HEAD)" = {VERIFIED_ETHEREUM_LEANVM_COMMIT}', ve_baseline_cmds[0])
+            self.assertIn('/opt/extra-lean/lib', ve_baseline_cmds[0])
+            self.assertNotIn(verifier.ETHLIB_COMMIT, ve_baseline_cmds[0])
+            self.assertNotIn('leansphincs', ve_baseline_cmds[0])
+            for pkg, rev in VERIFIED_ETHEREUM_V7_MANIFEST_PINS:
+                self.assertIn(f'.lake/packages/{pkg} rev-parse HEAD)" = {rev}', ve_baseline_cmds[0])
+            for repo_dir, rev in VERIFIED_ETHEREUM_V7_EXTRA_REPO_PINS:
+                self.assertIn(f'git -C {repo_dir} rev-parse HEAD)" = {rev}', ve_baseline_cmds[0])
+            ve_src, ve_imps = assemble([{
+                'bundle_hash': 'e' * 64,
+                'bundle': {
+                    'version': 2,
+                    'imports': ['Spec.Schemes.LeanXmss', 'Security.Theorems', 'Bridge.SphincsAsm.Statement.X64', 'Fast.Keccak', 'Elf.X64', 'RustcIngest.Generate', 'Kraken.Basic'],
+                    'source': 'theorem result : True := trivial\n',
+                    'theorem': 'result',
+                    'dependencies': [],
+                },
+            }], policy_version=7)
+            self.assertIn('Spec.Schemes.LeanXmss', ve_imps)
+            self.assertIn('Security.Theorems', ve_imps)
+            self.assertIn('Bridge.SphincsAsm.Statement.X64', ve_imps)
 
     def test_no_self_defs_in_statement_rejects_candidate_type_defs_and_allows_proof_helpers_and_deps(self):
         with tempfile.TemporaryDirectory() as temp:
