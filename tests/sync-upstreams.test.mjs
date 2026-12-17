@@ -225,6 +225,7 @@ test('syncUpstreams fetches merged PRs via GitHub API, skips already-recorded PR
       repos: ['ethereum/EthLib', 'leanEthereum/leanVM'],
       fetchImpl,
       logger: {warn() {}},
+      includeSurface: false,
     });
     assert.equal(res.promoted, 0);
     assert.equal(res.added, 1);
@@ -256,6 +257,7 @@ test('syncUpstreams degrades gracefully on network errors and rate limits withou
       repos: ['ethereum/EthLib'],
       fetchImpl: async () => { throw new TypeError('fetch failed'); },
       logger: {warn: msg => netWarnings.push(msg)},
+      includeSurface: false,
     });
     assert.equal(netRes.changed, false);
     assert.equal(netRes.warnings.length, 1);
@@ -272,6 +274,7 @@ test('syncUpstreams degrades gracefully on network errors and rate limits withou
         return {ok: false, status: 403, headers: new Map([['x-ratelimit-remaining', '0']])};
       },
       logger: {warn() {}},
+      includeSurface: false,
     });
     assert.equal(rateCalls, 1, 'stops immediately after hitting rate limit');
     assert.equal(rateRes.changed, false);
