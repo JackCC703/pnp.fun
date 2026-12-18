@@ -19,7 +19,7 @@ import {serialize,deserialize} from 'node:v8';
 import {privateKeyToAccount} from 'viem/accounts';
 import {abi} from 'genlayer-js';
 import {canonical,digest,message} from '../src/security.mjs';
-import {FULL_LEAN} from '../src/full-lean.mjs';
+import {FULL_LEAN,PRIOR_V7_LIBRARIES,PQ_THEORY_V7_LIBRARIES,VERIFIED_ETHEREUM_V7_LIBRARIES,V7_LIBRARIES} from '../src/full-lean.mjs';
 import {sha256,openNativeConfiguration} from '../src/open-research.mjs';
 import {readOpenClaimComment} from '../github/open-select.mjs';
 import {drainClaimExecutor,drainOpenClaimPipeline} from '../github/open-batch-drain.mjs';
@@ -39,13 +39,14 @@ const attestationDomain='Open Mathematics open research attestation v5\n';
 const formalBundle=()=>({version:1,definitions:[],statement:'∀ n : Nat, n = n',proof:'by\n  intro n\n  rfl',dependencies:[]});
 
 // The signed claim and verifier attestation of a formal fixture (as in open-worker.test.mjs).
-async function fixture(large,signedPolicy){
+async function fixture(large,signedPolicy,{v7=false,v7Image}={}){
  const policy={version:5,problem:'p-vs-np',repository:'Owner/problem',branch:'research',
   objective:'Explore useful work on either side of the P versus NP research problem.',
   toolchain:'lean4:4.19.0',allowed_axioms:['propext','Quot.sound'],admission:'open',
   notes:'Research notes are reviewed arguments and have no kernel proof status.'};
- if(large)Object.assign(policy,{version:6,toolchain:FULL_LEAN.toolchain,allowed_axioms:FULL_LEAN.axioms,
-  mathlib:{repository:'leanprover-community/mathlib4',commit:FULL_LEAN.mathlibCommit},checker:FULL_LEAN.checker});
+ if(large||v7)Object.assign(policy,{version:v7?7:6,toolchain:FULL_LEAN.toolchain,allowed_axioms:FULL_LEAN.axioms,
+  mathlib:{repository:'leanprover-community/mathlib4',commit:FULL_LEAN.mathlibCommit},checker:FULL_LEAN.checker,
+  ...(v7?{libraries:PRIOR_V7_LIBRARIES}:{})});
  const policyHash=signedPolicy??digest(json(policy));
  const deployment={protocolVersion:5,problem:policy.problem,repository:policy.repository,branch:policy.branch,chainId:61999,
   contract:address('9'),origin:'https://example.test',verifier:verifier.address,executor:address('2'),
@@ -63,7 +64,7 @@ async function fixture(large,signedPolicy){
  const recordBytes=Buffer.from(json(submission));
  // A long binder exercises a large source and its printed statement with compact canonical semantics.
  const binder=large?'n'.repeat(14_550):'n',statement=`∀ (${binder} : Nat), ${binder} = 0 → True`;
- const bundle=large?{version:2,imports:[],source:`theorem result : ${statement} := by intros; trivial`,theorem:'result',dependencies:[]}:formalBundle();
+ const bundle=(large||v7)?{version:2,imports:[],source:`theorem result : ${statement} := by intros; trivial`,theorem:'result',dependencies:[]}:formalBundle();
  const artifactText=json(bundle),artifactBytes=Buffer.from(artifactText);
  const claim={version:4,domain:deployment.origin,chainId:61999,problem:policy.problem,repository:policy.repository,
   pr:PR,head:commit('8'),base:commit('9'),branch:policy.branch,contract:deployment.contract,policy:policyHash,
@@ -84,12 +85,14 @@ async function fixture(large,signedPolicy){
   bundle_hash:digest(artifactBytes),artifact_hash:digest(artifactBytes),assembly_hash:hash('2'),
   toolchain:policy.toolchain,image:'sha256:'+hash('3'),proof_hash:sha256(formalBundle().proof),theorem:`B_${digest(artifactBytes)}.result`,
   dependency_bundle_hashes:{},dependency_artifact_hashes:{},axioms:[],sorry:false,proof_body_uses:[],verified_dependencies:[]};
- if(large){
+ if(large||v7){
   const semantics={type:['forall','Nat',['implies',['Eq','Nat',0,'zero'],'True']],definitions:[]};
   Object.assign(result,{formal_statement:statement,proposition_hash:sha256(statement),canonical_semantics:semantics,
    statement_hash:sha256(semantics),proof_hash:sha256(bundle.source),legacy_adapters:{},
+   ...(v7?{image:v7Image??'ghcr.io/muncleuscles/open-math-full-lean-v7@sha256:ba418ed153df7860f7e42dd2d1bac0f94513c6b27a8518174c01b3e24521de2b',
+    export_closure_hash:hash('e'),dependency_statement_hashes:{},dependency_export_closure_hashes:{}}:{}),
    full_kernel:{version:1,lean_commit:FULL_LEAN.leanCommit,mathlib_commit:FULL_LEAN.mathlibCommit,export_hash:hash('a'),
-    baseline_hash:hash('b'),checker_set:['leanchecker','leanchecker-paranoid','lean4lean','nanoda','con-leche','con-ron']}});
+    baseline_hash:hash('b'),...(v7?{libraries:PRIOR_V7_LIBRARIES}:{}),checker_set:['leanchecker','leanchecker-paranoid','lean4lean','nanoda','con-leche','con-ron']}});
  }
  const evidence={...result,chainId:61999,contract:claim.contract,branch:claim.branch,worker_commit:protocol_commit,
   wallet:claim.wallet,pr:PR,claim_digest:digest(claim),github_author_id:AUTHOR,comment_id:COMMENT,comment_created_at:CREATED,
@@ -113,8 +116,8 @@ const REJECTION='statement already reserved or credited';
 
 // A ResearchV6 world: a claim whose saved report already holds the verifier attestation and
 // its evidence bytes, and no `register` stage, so the pass goes straight to registration.
-async function acceptedWorld({large=false,signedPolicy}={}){
- const f=await fixture(large,signedPolicy),{problem:base,claim,candidate,attestation}=f;
+async function acceptedWorld({large=false,signedPolicy,v7=false,v7Image}={}){
+ const f=await fixture(large,signedPolicy,{v7,v7Image}),{problem:base,claim,candidate,attestation}=f;
  // The worker checks that it runs from the track's pinned commit of the contract source.
  const temp=fs.mkdtempSync(path.join(os.tmpdir(),'open-accepted-')),root=path.join(temp,'protocol');
  fs.mkdirSync(path.join(root,'contracts'),{recursive:true});
@@ -433,6 +436,38 @@ test('a failed registration never resumes on the strength of a historical proof'
  w.state.fail.register=true;
  await w.run();
  assert.equal(w.saved().status,'rejected');
+ assert.deepEqual(w.since().filter(e=>e.startsWith('write:')),[]);
+});
+
+const wave2Rotations=[
+ ['92c7cb7f6d4a11a52128ba14e170d1c0bd4e890fd4cc8c449d64ef56602cf675','45d4a2302eabcd74b2006f870648a4b384f046eacd43843e38ade2c5e69e8795',PQ_THEORY_V7_LIBRARIES,'ghcr.io/muncleuscles/open-math-pq-theory-v7@sha256:f6831fe20870b17f374e9cab73a66cb295d28f0c515f34cb009074186186530c'],
+ ['70093dfc64fbd3586dc6f61b60e143eb2f8cde52a6041531ad22af8082c18d90','760769f149db5a1595a397dd256ee5618eac861c667f58d0096f9c9695ddb1c7',VERIFIED_ETHEREUM_V7_LIBRARIES,'ghcr.io/muncleuscles/open-math-verified-ethereum-v7@sha256:8a3ef58bbdd89eb43b1ec551c8828f8d1d3a709bc376877ee95ecc275a1b7b0c'],
+ ['dc6cc95455727b481bfeec9c98fd4eda9dd5b797de2e347e6db824aea6cc6e04','ce21d03b3a0834b187ef10d12de70951d59b05217d25208f78b828c0ba7f44ea',V7_LIBRARIES,'ghcr.io/muncleuscles/open-math-full-lean-v7@sha256:ad058a60f04bc578a3703cd623e110478786d696c7fe480a7fca23871ae12b52'],
+];
+
+for(const [before,after,libraries,image] of wave2Rotations)test('resume registered v7 proof after Wave 2 rotation '+after.slice(0,8),async t=>{
+ const {w}=await acceptedPass(t,{signedPolicy:before,v7:true});
+ w.script('register',['FINALIZED'],{now:true});
+ w.script('adjudicate',['FINALIZED'],{now:true});
+ w.problem.deployment.priorPolicyHashes=[before];
+ w.problem.policy={...w.problem.policy,libraries,image,objective:'Wave 2 updated libraries and merit objective.'};
+ w.problem.deployment.policyHash=w.problem.policyHash=after;
+ w.tx('adjudicate').deadline=Math.floor(Date.now()/1000)-5;
+ const result=await w.run({env:{OPEN_WORKER_SHORT_RECEIPTS:'on'}});
+ assert.equal(result.status,'credited',result.failure);
+ assert.deepEqual(w.since().filter(e=>e.startsWith('write:')),['write:confirm_merge']);
+});
+
+test('Wave 2 historical settlement rejects an unreviewed pre-rotation image digest',async t=>{
+ const [before,after,libraries,image]=wave2Rotations[1];
+ const {w}=await acceptedPass(t,{signedPolicy:before,v7:true,v7Image:'ghcr.io/muncleuscles/open-math-full-lean-v7@sha256:'+'f'.repeat(64)});
+ w.script('register',['FINALIZED'],{now:true});
+ w.script('adjudicate',['FINALIZED'],{now:true});
+ w.problem.deployment.priorPolicyHashes=[before];
+ w.problem.policy={...w.problem.policy,libraries,image};
+ w.problem.deployment.policyHash=w.problem.policyHash=after;
+ const outcome=await w.run();
+ assert.match(outcome.error,/Isolated production proof verification required/);
  assert.deepEqual(w.since().filter(e=>e.startsWith('write:')),[]);
 });
 
