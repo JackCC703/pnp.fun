@@ -658,6 +658,7 @@ export function legacyRegistrationFence(report){
 }
 
 export const REGISTRATION_WAIT_MS=150*60_000;
+export const MERGE_RETRY_BACKOFF_MS=15*60_000;
 
 export function eligibleOpenClaim({candidate,pr,deployment,canonicalHead,report,entries=[],explicit=false,baseEligible}){
  if(entries.some(e=>e.id===candidate.id&&(terminalEntry(e)||(!explicit&&e.status==='credited'&&e.needsResume!==true))))return false;
@@ -1221,9 +1222,11 @@ async function scanOpenClaim({github,problem,event={},eventName,readEvidence,int
   }
   return null;
  }
- // Finality and deferred impact can outlast a sweep. Try new contributor requests first.
+ // Finality, deferred impact, and recent post-finalization merge failures yield
+ // to new contributor requests so one stuck merge cannot head-of-line block a track.
  const waitsForFinality=entry=>entry.creditFinalityDeferred===true||
-  (entry.registrationPendingSince&&Date.now()-Date.parse(entry.registrationPendingSince)<REGISTRATION_WAIT_MS);
+  (entry.registrationPendingSince&&Date.now()-Date.parse(entry.registrationPendingSince)<REGISTRATION_WAIT_MS)||
+  (typeof entry.mergeFailedAt==='string'&&Date.now()-Date.parse(entry.mergeFailedAt)<MERGE_RETRY_BACKOFF_MS);
  const waiting=new Set(entries.filter(waitsForFinality).map(entry=>entry.commentId));
  const active=await firstResumable(resumable.filter(entry=>entry.status!=='credited'&&!waiting.has(entry.commentId)));
  if(active)return active;
