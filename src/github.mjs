@@ -98,13 +98,23 @@ function parseRetryAfter(raw){
 
 async function classifyGitHubError(r){
   const err=Error(`GitHub ${r.status}`);
-  if(r.status!==403&&r.status!==429)return {err,secondary:false};
+  if(r.status!==403&&r.status!==429){
+    if(r.status===405||r.status===422){
+      const detail=typeof r.text==='function'?(await r.text().catch(()=>'')).replace(/\s+/g,' ').slice(0,300):'';
+      if(detail)console.error(`GitHub ${r.status} detail:`,detail);
+    }
+    return {err,secondary:false};
+  }
   const retryAfterHeader=r.headers?.get?.('retry-after');
   const remainingHeader=r.headers?.get?.('x-ratelimit-remaining');
   const hasRetryAfter=typeof retryAfterHeader==='string'&&retryAfterHeader.trim()!=='';
   const bodyText=typeof r.text==='function'?(await r.text().catch(()=>'')).slice(0,512):'';
   const isRateLimit=r.status===429||remainingHeader==='0'||hasRetryAfter||/rate limit|abuse detection/i.test(bodyText);
-  if(!isRateLimit)return {err,secondary:false};
+  if(!isRateLimit){
+    const detail=bodyText.replace(/\s+/g,' ').slice(0,300);
+    if(detail)console.error(`GitHub ${r.status} detail:`,detail);
+    return {err,secondary:false};
+  }
   err.code='GITHUB_RATE_LIMIT';
   const retryAfter=parseRetryAfter(retryAfterHeader);
   if(retryAfter!==null){

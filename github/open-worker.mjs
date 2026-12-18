@@ -325,7 +325,8 @@ export async function recordOpenFailure({report,error,failure=String(error.messa
  }
  // This marker comes only from this run's verified native decision and check
  // publication, never from a saved report. Stale-claim expiry still revokes it.
- const preserveFinalized=!registrationRejection&&finalizedCheck&&['approved','credited'].includes(report.record?.status);
+ // On ResearchV6 an approved claim stays 'provisional' on-chain until confirm_merge.
+ const preserveFinalized=!registrationRejection&&finalizedCheck&&!report.mergeCommit&&['approved','credited','provisional'].includes(report.record?.status);
  report.error=failure;
  report.temporaryFailure=temporaryResearchFailure(error);
  if(status==='invalid'&&!report.temporaryFailure&&!report.blockedConsensus&&error?.fatal!==true&&!FATAL_WORKER_ERROR_RE.test(failure)){
@@ -336,8 +337,10 @@ export async function recordOpenFailure({report,error,failure=String(error.messa
  if((releaseOnly||releaseUnfinished(report))&&(!report.temporaryFailure||/^Ambiguous broadcast for journal stage /.test(String(error?.message))))
   report.releaseFailedAt=new Date().toISOString();
  if(preserveFinalized){
+  const nowIso=new Date().toISOString();
+  report.mergeFailedAt=nowIso;
   report.operationalErrors??=[];
-  report.operationalErrors.push({stage:'post-finalization',message:failure,at:new Date().toISOString(),
+  report.operationalErrors.push({stage:'post-finalization',message:failure,at:nowIso,
    finalizedCheck,recordStatus:report.record.status});
  }
  await save();
@@ -1234,6 +1237,7 @@ export function openIndexEntry({report,problem,claim,id,commentId,reportPath=`re
   impact:report.impact?Object.fromEntries(['downstream','status','budget','band_points','paid_points','returned_points','allocations','reason'].map(key=>[key,report.impact[key]])):null,
   dependencies:report.record?.evidence?.dependencies||[],report:reportPath,run:report.run,updatedAt:report.updatedAt,commentId,
   ...(report.registrationPendingSince?{registrationPendingSince:report.registrationPendingSince}:{}),
+  ...(report.mergeFailedAt&&!report.completedAt&&!report.mergeCommit?{mergeFailedAt:report.mergeFailedAt}:{}),
   ...(creditDueAt!==undefined?{creditDueAt,...(report.transactions.merge.finalityDeferredAt?{creditFinalityDeferred:true}:{})}:{}),
   ...(cap.enabled&&positiveId(authorId)?{githubAuthorId:authorId}:{}),
   ...(cap.enabled&&prCreatedAt?{prCreatedAt}:{}),
@@ -1763,7 +1767,7 @@ async function main(){
   // The published check is also on GitHub, bound to the native receipt. A fresh pass
   // can publish it again. Only the durable intent allows recovery of a missing commit.
   finalizedCheck:async check=>{finalizedCheck=check;report.finalizedCheck=check;await save();},
-  record:async(_,sha)=>{report.mergeCommit=sha;await save();},
+  record:async(_,sha)=>{report.mergeCommit=sha;delete report.mergeFailedAt;await save();},
  };
  const completeContribution=(deferredImpact=false)=>completeOpenContribution({report,claim,native,save,github,problem,deferredImpact,readEvidence:async file=>(await getFile(file))?.data});
  async function recordState({settledImpact}={}){

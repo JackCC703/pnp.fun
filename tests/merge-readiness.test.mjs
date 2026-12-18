@@ -264,3 +264,18 @@ test('mergeable_state blocked and dirty do not pass stateReady and preserve fina
     assert.equal(report.operationalErrors.length,1);
   }
 });
+
+test('ResearchV6 provisional post-finalization merge errors preserve finalized check and set mergeFailedAt backoff',async()=>{
+  const marker={id:42,head,receiptHash};
+  const report={id:'claim',transactions:{},attestation:{},record:{status:'provisional'}};
+  const checks=[];let saved=0;
+  await recordOpenFailure({report,error:Error('GitHub 403'),finalizedCheck:marker,
+    save:async()=>{saved++;},check:async(...args)=>checks.push(args)});
+  assert.equal(report.status,'provisional');
+  assert.equal(report.error,'GitHub 403');
+  assert.deepEqual(checks,[],'ResearchV6 provisional finalized check must not be overwritten on post-finalization merge failure');
+  assert.equal(report.operationalErrors.length,1);
+  assert.equal(report.operationalErrors[0].recordStatus,'provisional');
+  assert.equal(typeof report.mergeFailedAt,'string');
+  assert.equal(saved,1);
+});
