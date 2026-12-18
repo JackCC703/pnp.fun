@@ -656,6 +656,9 @@ def prove_equivalent(ref_code, cand_code, anvil=None, limits=None, *, target_id=
         ref = S.execute(ref_code, shared, 'reference', limits)
         shared.share_reference()
         cand = S.execute(cand_code, shared, 'candidate', limits)
+    if target_id == 'ethfalcon-core-evm' and not shared.sym_hashes:
+        from .falcon_squares import reduce_candidate
+        reduce_candidate(cand, shared.calldata)
     t1 = time.monotonic()
     axioms = shared.axioms()
     pairs = {'bv': 0, 'int': 0, 'skipped': 0, 'refined': 0}
