@@ -17,6 +17,7 @@ import {EvidenceChangedElsewhere,gitBlobSha,readEvidenceFile,serializeEvidenceFi
 import {StudioAuthority,StudioAuthorityV6,verifyFinalizedOutcome} from '../src/studio.mjs';
 import {ratchetBeats} from '../src/ratchet.mjs';
 import {canonical,digest} from '../src/security.mjs';
+import {PRIOR_V7_LIBRARIES} from '../src/full-lean.mjs';
 import {verifyOpenCheckout,withPolicyGrace} from '../src/open-research.mjs';
 import {legacyRegistrationFence,REGISTRATION_WAIT_MS,exactOpenReport,loadWorkflowOpenProblem,openIndexScope,openTrackScope,positiveId,botComment,readOpenClaimComment,requireClaimAuthor,selectOpenRecoveryClaim,releaseUnfinished,staleOpenRecoveryPR,openClaimLive,advancedBranchHint,slugCollisionHint,requestPages,MAX_OPEN_PR_PAGES} from './open-select.mjs';
 import {CanonicalMergeMismatch,isCanonicalAncestor,openClaimStillMergeable,pathsCollide,requiresUpToDateBranch,submissionSlugCandidatePaths} from '../src/canonical-ancestor.mjs';
@@ -97,12 +98,22 @@ function cachedRelatedContributions(cached){
  catch{return undefined;}
 }
 
-// Only the merit objective changed in verified-ethereum#1038 and
-// pq-evm-blueprints#1159. A registered proof retains its signed policy identity.
+// Reviewed predecessor policies whose already-registered formal proofs may
+// finish settlement after a rotation without weakening verifier soundness:
+// - verified-ethereum#1038 & pq-evm-blueprints#1159: objective-only rotations.
+// - Wave 2 rotations (pq-theory#2133, verified-ethereum#3221, pq-evm-blueprints#3672):
+//   upgraded pinned v7 Lean libraries/images and merit objectives while keeping
+//   the same 6-checker Lean kernel rules; only finalized pre-rotation formal
+//   registrations verified under PRIOR_V7_LIBRARIES and the pinned pre-Wave-2
+//   image may settle.
 // Retained policy history alone does not establish equivalent proof rules.
-const objectiveOnlyPredecessor=new Map([
- ['70093dfc64fbd3586dc6f61b60e143eb2f8cde52a6041531ad22af8082c18d90','4c12f3a1927907dc5b7c2f3e2a118f92573a3ccdfa3b9efb8fea01a349547e50'],
- ['dc6cc95455727b481bfeec9c98fd4eda9dd5b797de2e347e6db824aea6cc6e04','77580ddfcdad10983a0187bbc05913dd7728cb05bf148fc46fa6c280e8c1b08b'],
+const PRE_WAVE2_V7_IMAGE='ghcr.io/muncleuscles/open-math-full-lean-v7@sha256:ba418ed153df7860f7e42dd2d1bac0f94513c6b27a8518174c01b3e24521de2b';
+const reviewedHistoricalPredecessor=new Map([
+ ['70093dfc64fbd3586dc6f61b60e143eb2f8cde52a6041531ad22af8082c18d90',{policyHash:'4c12f3a1927907dc5b7c2f3e2a118f92573a3ccdfa3b9efb8fea01a349547e50'}],
+ ['dc6cc95455727b481bfeec9c98fd4eda9dd5b797de2e347e6db824aea6cc6e04',{policyHash:'77580ddfcdad10983a0187bbc05913dd7728cb05bf148fc46fa6c280e8c1b08b'}],
+ ['45d4a2302eabcd74b2006f870648a4b384f046eacd43843e38ade2c5e69e8795',{policyHash:'92c7cb7f6d4a11a52128ba14e170d1c0bd4e890fd4cc8c449d64ef56602cf675',libraries:PRIOR_V7_LIBRARIES,image:PRE_WAVE2_V7_IMAGE}],
+ ['760769f149db5a1595a397dd256ee5618eac861c667f58d0096f9c9695ddb1c7',{policyHash:'70093dfc64fbd3586dc6f61b60e143eb2f8cde52a6041531ad22af8082c18d90',libraries:PRIOR_V7_LIBRARIES,image:PRE_WAVE2_V7_IMAGE}],
+ ['ce21d03b3a0834b187ef10d12de70951d59b05217d25208f78b828c0ba7f44ea',{policyHash:'dc6cc95455727b481bfeec9c98fd4eda9dd5b797de2e347e6db824aea6cc6e04',libraries:PRIOR_V7_LIBRARIES,image:PRE_WAVE2_V7_IMAGE}],
 ]);
 
 function cachedHasIntakeAutomation(cached){
@@ -1806,9 +1817,9 @@ async function main(){
  async function processPrimary(){
   const attestation=report.attestation||await serviceStep('isolated proof verification',freshClaim);
   report.evidenceKind=attestation.evidence?.evidence_kind||report.evidenceKind;
-  const previous=objectiveOnlyPredecessor.get(problem.policyHash);
+  const previous=reviewedHistoricalPredecessor.get(problem.policyHash);
   const historicProof=d.protocolVersion===6&&!candidate.recoveryOnly&&previous!==undefined&&
-   d.priorPolicyHashes?.includes(previous)&&attestation.evidence?.policy===previous&&
+   d.priorPolicyHashes?.includes(previous.policyHash)&&attestation.evidence?.policy===previous.policyHash&&
    attestation.evidence.evidence_kind==='formal'&&typeof report.evidenceJSON==='string'&&
    /^0x[0-9a-f]{64}$/.test(report.transactions.register?.hash);
   if(historicProof){
@@ -1832,9 +1843,18 @@ async function main(){
   }
   if(releaseOnly)savedRegisteredEvidence({report,candidate,deployment:d});
   else{
-   // Override only the expected signed identity, never the active verifier
-   // rules, merit objective, wallet intake, or claim registration policy.
-   const proofProblem=historicProof?{...problem,policyHash:previous}:problem;
+   // Override only the expected signed identity (and reviewed pre-rotation v7
+   // library/image pins when settling a finalized Wave 2 predecessor), never the
+   // active verifier rules, merit objective, wallet intake, or claim registration policy.
+   const proofProblem=historicProof?{
+    ...problem,
+    policyHash:previous.policyHash,
+    policy:previous.libraries||previous.image!==undefined?{
+     ...problem.policy,
+     ...(previous.libraries?{libraries:previous.libraries}:{}),
+     ...(previous.image!==undefined?{image:previous.image}:{}),
+    }:problem.policy,
+   }:problem;
    report.evidenceJSON=await openEvidenceJSON({attestation,problem:proofProblem,candidate,authorId:pr.user.id,cached:report.evidenceJSON,relatedContributions});
   }
   report.attestation=attestation;
